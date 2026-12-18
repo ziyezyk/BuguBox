@@ -1,0 +1,31 @@
+# 铃儿响叮当
+# 旋律：James Lord Pierpont《Jingle Bells》副歌（1857 年，公有领域）
+# 本谱面由 xbgd-studio 自行整理的 7 键简化版（副歌，节奏适度规整），可自由修改与再分发
+# 范围：do–sol（1–5 级），以 mi 反复与跳进为主
+#
+# step: 4 → 每格四分音符；乐句尾 `~` 延长按住
+
+title: 铃儿响叮当
+bpm: 112
+step: 4
+lead: 2000ms
+offset: 0ms
+builtin: jingle-bells
+
+# ── Jingle bells, jingle bells ──
+3 3 3~ 3 3 3~
+
+# ── Jingle all the way ──
+3 5 1 2 3~
+
+# ── Oh what fun it is to ride in a one-horse open sleigh ──
+4 4 4 4 4 3 3 3 3 2 2 3 2 5~
+
+# ── Jingle bells, jingle bells ──
+3 3 3~ 3 3 3~
+
+# ── Jingle all the way ──
+3 5 1 2 3~
+
+# ── Oh what fun it is to ride in a one-horse open sleigh ──
+4 4 4 4 4 3 3 3 3 5 5 4 2 1~

@@ -1,0 +1,14 @@
+# 行尾策略：文本一律 LF 入库、LF 检出；批处理强制 CRLF（cmd.exe 按 CRLF 解析）。
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 谱面按逐字节往返（序列化后要与原文件一致），禁掉任何行尾转换。
+*.xbgd -text
+
+# 二进制产物不参与差异比较（本来也被 .gitignore 挡住）。
+*.exe binary
+*.png binary
+
+# MIDI 测试样本按逐字节入库（含 0x0D/0x0A 字节，禁止行尾转换）。
+*.mid binary

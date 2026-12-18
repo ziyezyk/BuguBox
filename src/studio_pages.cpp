@@ -1,0 +1,2215 @@
+// studio_pages.cpp —— Studio 主界面外壳与三个页面（谱面选择 / 谱面编辑 / 设置）
+//
+// 页面层只负责"按当前模型状态把界面画出来，并把可点击区域登记到 c.hits"；
+// 点击后的状态迁移由 studio_shell.cpp 统一分发。
+#include "studio_ui_internal.h"
+#include "key_fold.h"
+#include "score.h"
+#include "auto_play_notice.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cwchar>
+#include <functional>
+#include <unordered_map>
+
+using namespace Gdiplus;
+
+namespace studio {
+namespace ui {
+namespace {
+
+// ---------------------------------------------------------------- 小工具
+Color mixc(const Color& a, const Color& b, float t) {
+    return rgb((int)std::lround(a.GetR() * t + b.GetR() * (1.0f - t)),
+               (int)std::lround(a.GetG() * t + b.GetG() * (1.0f - t)),
+               (int)std::lround(a.GetB() * t + b.GetB() * (1.0f - t)));
+}
+
+std::wstring ms_text_us(int64_t us) {
+    // 事件表统一显示整毫秒（四舍五入），不再出现 235.4 这类小数
+    return std::to_wstring((long long)std::llround(static_cast<double>(us) / 1000.0));
+}
+
+std::wstring format_duration(int sec) {
+    if (sec <= 0) return L"—";
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%d:%02d", sec / 60, sec % 60);
+    return buf;
+}
+
+// 预览进度条时间：m:ss.t（十分之一秒）
+std::wstring clock_tenths_us(int64_t us) {
+    if (us < 0) us = 0;
+    const int64_t ds = us / 100000;
+    const int64_t m = ds / 600;
+    const int s = (int)((ds / 10) % 60);
+    const int t = (int)(ds % 10);
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%lld:%02d.%d", (long long)m, s, t);
+    return buf;
+}
+
+// 缩放窗口范围标题：m:ss（不足一分钟也显示 0:ss）
+std::wstring clock_min_us(int64_t us) {
+    if (us < 0) us = 0;
+    const int64_t sec = us / 1000000;
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%lld:%02d", (long long)(sec / 60), (int)(sec % 60));
+    return buf;
+}
+
+std::wstring meta_line(const ChartSummary& ch) {
+    if (ch.draft) return L"0 音符 · 等待录入";
+    return std::to_wstring(ch.note_count) + L" 音符 · " + std::to_wstring(ch.bpm) +
+           L" BPM · " + format_duration(ch.duration_sec);
+}
+
+void divider(Ctx& c, float x1, float x2, float y) {
+    Pen pen(pal::border, 1.0f);
+    c.g.DrawLine(&pen, x1, y, x2, y);
+}
+
+// 带图标的按钮（主按钮/次按钮），内部自算图标+文字整体居中
+void icon_button(Ctx& c, const std::wstring& id, const RectF& r, Icon ic,
+                 const std::wstring& label, const ButtonStyle& st, float px = 12.5f) {
+    const bool hov = hovered(c, id);
+    round_fill(c.g, r, 10.0f, hov ? st.hover_bg : st.bg);
+    if (st.has_border) round_stroke(c.g, r, 10.0f, st.border, 1.0f);
+    const float tw = text_w(c.g, c.family, label, px, 600);
+    const float total = 16.0f + 7.0f + tw;
+    const float sx = r.X + (r.Width - total) * 0.5f;
+    draw_icon(c.g, ic, RectF(sx, r.Y + (r.Height - 16.0f) * 0.5f, 16.0f, 16.0f), st.text, 1.7f);
+    draw_text(c.g, c.family, label, RectF(sx + 23.0f, r.Y, tw + 8.0f, r.Height),
+              px, 600, st.text, 0, false);
+    c.hits.push_back({id, r});
+}
+
+// 按字符折行（中文没有空格，GDI+ 默认换行不靠谱，这里自己量宽度）。
+// 逐字测量是 O(n²)，而界面每帧都会重画同一段文案，因此按（字体/字号/粗细/宽度/行数/文本）缓存折行结果。
+struct WrapCacheKey {
+    const void* fam = nullptr;
+    float px = 0.0f;
+    float w = 0.0f;
+    int weight = 0;
+    int max_lines = 0;
+    std::wstring text;
+    bool operator==(const WrapCacheKey& o) const {
+        return fam == o.fam && px == o.px && w == o.w && weight == o.weight &&
+               max_lines == o.max_lines && text == o.text;
+    }
+};
+struct WrapCacheHash {
+    size_t operator()(const WrapCacheKey& k) const {
+        size_t h = std::hash<const void*>{}(k.fam);
+        h = h * 131u + std::hash<float>{}(k.px);
+        h = h * 131u + std::hash<float>{}(k.w);
+        h = h * 131u + std::hash<int>{}(k.weight);
+        h = h * 131u + std::hash<int>{}(k.max_lines);
+        h = h * 131u + std::hash<std::wstring>{}(k.text);
+        return h;
+    }
+};
+
+std::vector<std::wstring> wrap_text_cached(Graphics& g, FontFamily& fam, const std::wstring& s,
+                                           float px, int weight, float w, int max_lines) {
+    if (s.empty() || w <= 0 || max_lines <= 0) return {};
+    static std::unordered_map<WrapCacheKey, std::vector<std::wstring>, WrapCacheHash> cache;
+    WrapCacheKey key{&fam, px, w, weight, max_lines, s};
+    const auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+
+    std::vector<std::wstring> out;
+    std::wstring rest = s;
+    for (int line = 0; line < max_lines && !rest.empty(); ++line) {
+        size_t cut = rest.size();
+        const bool last = (line == max_lines - 1);
+        if (text_w(g, fam, rest, px, weight) > w) {
+            cut = 1;
+            while (cut < rest.size() && text_w(g, fam, rest.substr(0, cut + 1), px, weight) <= w)
+                ++cut;
+            if (last) {
+                std::wstring shown = rest.substr(0, cut);
+                while (!shown.empty() && text_w(g, fam, shown + L"…", px, weight) > w)
+                    shown.pop_back();
+                out.push_back(shown + L"…");
+                break;
+            }
+        }
+        out.push_back(rest.substr(0, cut));
+        if (cut >= rest.size()) break;
+        rest = rest.substr(cut);
+    }
+    if (cache.size() >= 256) cache.clear();   // 简单上限：面板文案数量有限，满了整体重建
+    const auto ins = cache.emplace(std::move(key), out);
+    return ins.first->second;
+}
+
+void wrapped_text(Ctx& c, const std::wstring& s, float x, float y, float w,
+                  float px, int weight, const Color& col, int max_lines, float line_h) {
+    if (s.empty() || w <= 0) return;
+    const std::vector<std::wstring> lines =
+        wrap_text_cached(c.g, c.family, s, px, weight, w, max_lines);
+    for (size_t line = 0; line < lines.size(); ++line) {
+        draw_text(c.g, c.family, lines[line], RectF(x, y + (float)line * line_h, w, line_h + 2.0f),
+                  px, weight, col, 0, false);
+    }
+}
+
+void segmented2(Ctx& c, const std::wstring& id0, const std::wstring& id1,
+                const RectF& box, const std::wstring& l0, const std::wstring& l1,
+                int selected, float px = 12.5f) {
+    round_fill(c.g, box, 9.0f, pal::segBg);
+    const float pad = 3.0f;
+    const float w = (box.Width - pad * 2.0f) * 0.5f;
+    RectF r0(box.X + pad, box.Y + pad, w, box.Height - pad * 2.0f);
+    RectF r1(r0.X + w, r0.Y, w, r0.Height);
+    seg_button(c, id0, r0, l0, selected == 0, px);
+    seg_button(c, id1, r1, l1, selected == 1, px);
+}
+
+// ---------------------------------------------------------------- 外壳
+void nav_item(Ctx& c, const std::wstring& id, const std::wstring& label, Icon ic,
+              float y, bool active) {
+    const RectF r(16.0f, y, (float)kSidebarW - 32.0f, 46.0f);
+    const bool hov = hovered(c, id);
+    if (active) round_fill(c.g, r, 10.0f, pal::sidebarAct);
+    else if (hov) round_fill(c.g, r, 10.0f, pal::sidebarHov);
+    if (active) round_fill(c.g, RectF(16.0f, y + 13.0f, 3.0f, 20.0f), 1.5f, pal::sidebarIconAct);
+    const Color ic_col = active ? pal::sidebarIconAct
+                                : (hov ? rgb(214, 223, 238) : pal::sidebarText);
+    draw_icon(c.g, ic, RectF(16.0f + 17.0f, y + 14.0f, 18.0f, 18.0f), ic_col, 1.7f);
+    draw_text(c.g, c.family, label, RectF(16.0f + 46.0f, y, 140.0f, 46.0f),
+              active ? 13.5f : 13.0f, active ? 600 : 500,
+              active ? pal::white : (hov ? rgb(228, 234, 245) : pal::sidebarText), 0, false);
+    c.hits.push_back({id, r});
+}
+
+void draw_sidebar(Ctx& c) {
+    Graphics& g = c.g;
+    SolidBrush sidebarBrush(pal::sidebarBg);
+    g.FillRectangle(&sidebarBrush, 0.0f, 0.0f, (float)kSidebarW, (float)c.H);
+
+    // 品牌区
+    gray_mix(g, RectF(24.0f, 26.0f, 36.0f, 36.0f), 10.0f,
+             rgb(90, 140, 250), rgb(52, 98, 224));
+    draw_icon(g, Icon::Music, RectF(32.0f, 34.0f, 20.0f, 20.0f), pal::white, 1.9f);
+    draw_text(g, c.family, L"7 键音阶", RectF(70.0f, 22.0f, 140.0f, 22.0f), 15.5f, 600, pal::white, 0);
+    draw_text(g, c.family, L"S T U D I O", RectF(71.0f, 45.0f, 140.0f, 14.0f), 9.0f, 600,
+              pal::sidebarDim, 0);
+
+    // 导航
+    draw_text(g, c.family, L"工作台", RectF(28.0f, 108.0f, 140.0f, 16.0f), 10.5f, 600,
+              pal::sidebarDim, 0);
+    nav_item(c, ids::kNavLibrary, L"谱面选择", Icon::Library, 134.0f, c.m.page == Page::Library);
+    nav_item(c, ids::kNavEditor, L"谱面编辑", Icon::Editor, 188.0f, c.m.page == Page::Editor);
+    nav_item(c, ids::kNavSettings, L"设置", Icon::Settings, 242.0f, c.m.page == Page::Settings);
+
+    // 底部状态卡
+    const float cy = (float)c.H - 128.0f;
+    round_fill(g, RectF(16.0f, cy, 196.0f, 96.0f), 12.0f, pal::sidebarItem);
+    fill_circle(g, 34.0f, cy + 24.0f, 4.0f, pal::success);
+    draw_text(g, c.family, L"跟弹 · 编谱", RectF(46.0f, cy + 10.0f, 150.0f, 28.0f),
+              12.0f, 600, rgb(233, 238, 247), 0);
+    draw_text(g, c.family, L"曲库来自 charts 目录", RectF(28.0f, cy + 42.0f, 170.0f, 18.0f),
+              10.5f, 400, pal::sidebarDim, 0);
+    divider(c, 28.0f, 200.0f, cy + 66.0f);
+    draw_text(g, c.family, L"v" + studio::kAppVersion + L" · 简体中文", RectF(28.0f, cy + 70.0f, 170.0f, 16.0f),
+              10.0f, 400, rgb(96, 110, 134), 0);
+}
+
+void draw_toast(Ctx& c) {
+    if (c.m.toast.empty()) return;
+    const float px = 12.5f;
+    const float tw = text_w(c.g, c.family, c.m.toast, px, 500);
+    const float maxw = (float)c.W - (float)kSidebarW - 72.0f;
+    const float w = std::min(tw + 48.0f, maxw);
+    const float x = (float)kSidebarW + ((float)(c.W - kSidebarW) - w) * 0.5f;
+    const RectF r(x, (float)c.H - 64.0f, w, 38.0f);
+    round_fill(c.g, r, 19.0f, rgb(31, 38, 51));
+    fill_circle(c.g, r.X + 18.0f, r.Y + 19.0f, 3.0f, rgb(122, 160, 255));
+    draw_text(c.g, c.family, c.m.toast, RectF(r.X + 29.0f, r.Y, w - 42.0f, 38.0f),
+              px, 500, pal::white, 0, true);
+}
+
+// ---------------------------------------------------------------- 谱面选择
+// 评分徽标颜色：金色 S / 银色 S / A 绿 / B 蓝 / C 灰。
+Color rating_ink(chart_rating::Grade g) {
+    switch (g) {
+    case chart_rating::Grade::SGold:   return rgb(196, 139, 10);
+    case chart_rating::Grade::SSilver: return rgb(112, 124, 145);
+    case chart_rating::Grade::A:       return rgb(42, 148, 97);
+    case chart_rating::Grade::B:       return rgb(61, 111, 232);
+    case chart_rating::Grade::C:       return rgb(120, 130, 148);
+    default:                           return pal::inkSecond;
+    }
+}
+
+// 缩略图内容：已评分谱面把音符换成评分字母（S 金/银、A/B/C），
+// 未评分保持音符图标，草稿保持加号。图标尺寸 / 描边由两处调用各自给出。
+void draw_chart_thumb_art(Ctx& c, const RectF& th, const ChartSummary& ch,
+                          float icon_size, float stroke, const Color& icon_color) {
+    if (!ch.draft && chart_rating::rated(ch.rating)) {
+        draw_text(c.g, c.family, chart_rating::label(ch.rating),
+                  RectF(th.X, th.Y - 0.5f, th.Width, th.Height), th.Height * 0.54f, 700,
+                  rating_ink(ch.rating), 1, false);
+        return;
+    }
+    draw_icon(c.g, ch.draft ? Icon::Plus : Icon::Music,
+              RectF(th.X + (th.Width - icon_size) * 0.5f,
+                    th.Y + (th.Height - icon_size) * 0.5f, icon_size, icon_size),
+              icon_color, stroke);
+}
+
+void draw_chart_row(Ctx& c, const RectF& row, int global_idx, const ChartSummary& ch) {
+    const std::wstring id = ids::kChartPrefix + std::to_wstring(global_idx);
+    const bool selected = c.m.selected_chart() == global_idx;
+    const bool hov = hovered(c, id);
+    if (selected) {
+        round_fill(c.g, row, 10.0f, pal::accentSoft);
+        round_stroke(c.g, row, 10.0f, pal::accentSoftB, 1.0f);
+        round_fill(c.g, RectF(row.X, row.Y + 16.0f, 3.0f, row.Height - 32.0f), 1.5f, pal::accent);
+    } else if (hov) {
+        round_fill(c.g, row, 10.0f, pal::rowHover);
+    }
+
+    // 缩略图
+    const RectF th(row.X + 14.0f, row.Y + 11.0f, 42.0f, 42.0f);
+    const Color lc = ch.draft ? pal::inkDim : pal::lane[ch.accent % 7];
+    round_fill(c.g, th, 11.0f, mixc(lc, pal::white, 0.16f));
+    draw_chart_thumb_art(c, th, ch, 20.0f, 1.8f,
+                         ch.draft ? pal::inkSecond : mixc(lc, pal::ink, 0.72f));
+
+    // 右侧标签与箭头
+    const float chx = row.X + row.Width - 28.0f;
+    draw_icon(c.g, Icon::ChevronRight, RectF(chx, row.Y + 24.0f, 16.0f, 16.0f), pal::inkDim, 1.6f);
+    float tag_left = chx - 8.0f;
+    if (!ch.tags.empty()) {
+        const std::wstring& tag = ch.tags.front();
+        const float pw = pill_w(c.g, c.family, tag, 10.5f, 500);
+        const RectF pr(tag_left - pw, row.Y + (row.Height - 22.0f) * 0.5f, pw, 22.0f);
+        const bool hot = (tag == L"内置");
+        draw_pill(c.g, c.family, pr, tag, hot ? pal::accentSoft : pal::softBg,
+                  hot ? pal::accentText : pal::inkSecond, 10.5f, 500);
+        tag_left = pr.X - 8.0f;
+    }
+
+    // 标题与元数据
+    const float tx = row.X + 70.0f;
+    const float tw = std::max(40.0f, tag_left - tx);
+    draw_text(c.g, c.family, ch.title, RectF(tx, row.Y + 9.0f, tw, 22.0f), 13.5f, 600,
+              pal::ink, 0, true);
+    draw_text(c.g, c.family, meta_line(ch), RectF(tx, row.Y + 32.0f, tw, 18.0f), 11.5f, 400,
+              pal::inkDim, 0, true);
+
+    c.hits.push_back({id, row});
+}
+
+void draw_library_detail(Ctx& c, const RectF& card) {
+    round_fill(c.g, card, 14.0f, pal::card);
+    round_stroke(c.g, card, 14.0f, pal::border, 1.0f);
+    const float dx = card.X + 22.0f;
+    const float dw = card.Width - 44.0f;
+    const ChartSummary* sel = c.m.selected_summary();
+    if (!sel) {
+        draw_text(c.g, c.family, L"没有选中的谱面", RectF(card.X, card.Y + card.Height * 0.42f,
+                  card.Width, 24.0f), 14.0f, 600, pal::inkSecond, 1);
+        draw_text(c.g, c.family, L"清空搜索词或切换筛选条件后再试",
+                  RectF(card.X + 20.0f, card.Y + card.Height * 0.42f + 28.0f, card.Width - 40.0f, 20.0f),
+                  11.5f, 400, pal::inkDim, 1);
+        return;
+    }
+    const ChartSummary& ch = *sel;
+
+    // 标题区：右侧留给「删除」操作，其下为「收藏」切换；内置谱面同样可删，标签在来源行照常显示。
+    const float actW = 58.0f;
+    const RectF actR(card.GetRight() - 22.0f - actW, card.Y + 22.0f, actW, 28.0f);
+    button(c, ids::kLibDelete, actR, L"删除", style_danger(), 11.5f, 8.0f);
+    // 收藏按钮：放在删除正下方，与删除同宽；普通谱与折叠谱都可收藏。
+    const RectF favR(actR.X, actR.GetBottom() + 8.0f, actW, 26.0f);
+    button(c, ids::kLibFavorite, favR, ch.favorite ? L"已收藏" : L"收藏",
+           ch.favorite ? style_soft() : style_secondary(), 11.5f, 8.0f);
+    const float reserveW = actW + 10.0f;
+
+    const RectF th(dx, card.Y + 22.0f, 54.0f, 54.0f);
+    const Color lc = ch.draft ? pal::inkDim : pal::lane[ch.accent % 7];
+    round_fill(c.g, th, 14.0f, mixc(lc, pal::white, 0.16f));
+    draw_chart_thumb_art(c, th, ch, 24.0f, 1.9f,
+                         ch.draft ? pal::inkSecond : mixc(lc, pal::ink, 0.72f));
+    const float textW = std::max(40.0f, dw - 68.0f - reserveW);
+    draw_text(c.g, c.family, ch.title, RectF(dx + 68.0f, card.Y + 20.0f, textW, 28.0f),
+              18.0f, 600, pal::ink, 0, true);
+    draw_text(c.g, c.family, ch.source, RectF(dx + 68.0f, card.Y + 50.0f, textW, 18.0f),
+              11.5f, 400, pal::inkDim, 0, true);
+
+    // 描述（最多两行）
+    wrapped_text(c, ch.description, dx, card.Y + 90.0f, dw, 12.0f, 400, pal::inkSecond, 2, 19.0f);
+
+    // 统计块
+    const RectF st(dx, card.Y + 150.0f, dw, 78.0f);
+    round_fill(c.g, st, 12.0f, pal::softBg);
+    const float colW = dw / 3.0f;
+    const std::wstring vals[3] = {
+        std::to_wstring(ch.note_count),
+        ch.draft ? L"—" : std::to_wstring(ch.bpm),
+        format_duration(ch.duration_sec),
+    };
+    const wchar_t* labs[3] = {L"音符数", L"BPM", L"时长"};
+    for (int i = 0; i < 3; ++i) {
+        const float cx = dx + colW * i + 14.0f;
+        if (i > 0) {
+            Pen pen(pal::border, 1.0f);
+            c.g.DrawLine(&pen, dx + colW * i, st.Y + 18.0f, dx + colW * i, st.GetBottom() - 18.0f);
+        }
+        draw_text(c.g, c.family, labs[i], RectF(cx, st.Y + 11.0f, colW - 20.0f, 16.0f),
+                  10.5f, 400, pal::inkDim, 0);
+        draw_text(c.g, c.family, vals[i], RectF(cx, st.Y + 30.0f, colW - 20.0f, 30.0f),
+                  17.0f, 600, pal::ink, 0);
+    }
+
+    // 标签
+    float tagX = dx;
+    for (size_t i = 0; i < ch.tags.size() && i < 3; ++i) {
+        const float pw = pill_w(c.g, c.family, ch.tags[i], 11.0f, 500);
+        if (tagX + pw > dx + dw) break;
+        draw_pill(c.g, c.family, RectF(tagX, card.Y + 244.0f, pw, 24.0f), ch.tags[i],
+                  pal::softBg, pal::inkSecond, 11.0f, 500);
+        tagX += pw + 8.0f;
+    }
+
+    // 底部操作区（固定贴底）
+    const float btnX = dx;
+    const float btnW = dw;
+    const RectF editR(btnX, card.GetBottom() - 22.0f - 42.0f, btnW, 42.0f);
+    icon_button(c, ids::kLibEdit, editR, Icon::Editor, L"进入编辑器", style_primary(), 13.0f);
+    const RectF playR(btnX, editR.Y - 10.0f - 40.0f, btnW, 40.0f);
+    icon_button(c, ids::kLibPlay, playR, Icon::Play, L"开始跟弹", style_secondary(), 12.5f);
+    const std::wstring play_hint =
+        ch.chart_file.empty()
+            ? std::wstring(L"草稿尚未保存 · 进入编辑器按 Ctrl+S 保存为 .xbgd 后可跟弹")
+            : (L"读取 " + ch.chart_file + L" · 先对齐，按播放键开始 · 难度 / 显示 / 键位在设置页");
+    draw_text(c.g, c.family, play_hint,
+              RectF(dx, playR.Y - 34.0f, dw, 18.0f), 10.5f, 400, pal::inkDim, 1, true);
+}
+
+} // namespace
+
+// 偏移量的统一显示格式（设置页步进器与外壳 toast 共用）
+std::wstring offset_text(int ms) {
+    if (ms == 0) return L"0 ms";
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%+d ms", ms);
+    return buf;
+}
+
+void draw_library(Ctx& c, const RectF& a) {
+    Graphics& g = c.g;
+    const float tbY = a.Y;
+
+    // 搜索框
+    const RectF sr(a.X, tbY, 260.0f, 40.0f);
+    const bool sf = c.search_focus;
+    round_fill(g, sr, 10.0f, pal::white);
+    round_stroke(g, sr, 10.0f, (sf || hovered(c, ids::kLibSearch)) ? pal::accent : pal::border,
+                 sf ? 1.5f : 1.0f);
+    draw_icon(g, Icon::Search, RectF(sr.X + 12.0f, sr.Y + 11.0f, 18.0f, 18.0f),
+              sf ? pal::accent : pal::inkDim, 1.7f);
+    const RectF txtR(sr.X + 38.0f, sr.Y, sr.Width - 52.0f, sr.Height);
+    if (c.m.search().empty()) {
+        draw_text(g, c.family, L"搜索标题或拼音首字母…", txtR, 12.5f, 400, pal::inkDim, 0, true);
+    } else {
+        const float tw = text_w(g, c.family, c.m.search(), 12.5f, 500);
+        draw_text(g, c.family, c.m.search(), txtR, 12.5f, 500, pal::ink, 0, true);
+        if (sf && ((int)(c.now_ms / 530.0) % 2 == 0) && tw < txtR.Width - 4.0f) {
+            const float cx = txtR.X + tw + 2.0f;
+            Pen pen(pal::accent, 1.4f);
+            g.DrawLine(&pen, cx, sr.Y + 11.0f, cx, sr.GetBottom() - 11.0f);
+        }
+    }
+    if (sf && c.m.search().empty() && ((int)(c.now_ms / 530.0) % 2 == 0)) {
+        Pen pen(pal::accent, 1.4f);
+        g.DrawLine(&pen, sr.X + 39.0f, sr.Y + 11.0f, sr.X + 39.0f, sr.GetBottom() - 11.0f);
+    }
+    c.hits.push_back({ids::kLibSearch, sr});
+
+    // 筛选
+    const wchar_t* filterLabels[3] = {L"全部", L"多键折叠库", L"收藏"};
+    const int curFilter = (int)c.m.filter();
+    float fx = sr.GetRight() + 14.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float w = std::max(54.0f, text_w(g, c.family, filterLabels[i], 12.0f, 500) + 26.0f);
+        const RectF fr(fx, tbY + 4.0f, w, 32.0f);
+        const std::wstring id = ids::kLibFilterPrefix + std::to_wstring(i);
+        const bool sel = (i == curFilter);
+        if (sel) {
+            round_fill(g, fr, 16.0f, pal::accent);
+            draw_text(g, c.family, filterLabels[i], fr, 12.0f, 600, pal::white, 1);
+        } else {
+            round_fill(g, fr, 16.0f, hovered(c, id) ? pal::softHover : pal::white);
+            round_stroke(g, fr, 16.0f, pal::border, 1.0f);
+            draw_text(g, c.family, filterLabels[i], fr, 12.0f, 500, pal::inkSecond, 1);
+        }
+        c.hits.push_back({id, fr});
+        fx += w + 8.0f;
+    }
+
+    // 右侧按钮
+    const RectF newR(a.GetRight() - 116.0f, tbY, 116.0f, 40.0f);
+    icon_button(c, ids::kLibNew, newR, Icon::Plus, L"新建谱面", style_primary(), 12.5f);
+    const RectF impR(newR.X - 8.0f - 112.0f, tbY, 112.0f, 40.0f);
+    icon_button(c, ids::kLibImport, impR, Icon::Import, L"导入谱面", style_secondary(), 12.5f);
+
+    // 列表 + 详情
+    const float listY = a.Y + 56.0f;
+    const float gap = 18.0f;
+    const float listW = std::floor((a.Width - gap) * 0.585f);
+    const RectF listR(a.X, listY, listW, a.GetBottom() - listY);
+    const RectF detR(a.X + listW + gap, listY, a.Width - listW - gap, a.GetBottom() - listY);
+
+    round_fill(g, listR, 14.0f, pal::card);
+    round_stroke(g, listR, 14.0f, pal::border, 1.0f);
+    draw_text(g, c.family, L"谱面列表", RectF(listR.X + 20.0f, listR.Y + 14.0f, 180.0f, 24.0f),
+              14.0f, 600, pal::ink, 0);
+    const std::wstring cnt = std::to_wstring(c.m.visible().size()) + L" 首";
+    draw_text(g, c.family, cnt, RectF(listR.GetRight() - 100.0f, listR.Y + 14.0f, 80.0f, 24.0f),
+              11.5f, 400, pal::inkDim, 2);
+    divider(c, listR.X + 18.0f, listR.GetRight() - 18.0f, listR.Y + 50.0f);
+
+    // 多键折叠库：按折叠类型（键数 1..6）分类筛选；不选任何类型 = 全部折叠谱。
+    // 类型互斥，再次点击已选中的类型取消筛选。
+    float rowsTop = listR.Y + 58.0f;
+    if (c.m.filter() == Filter::Folded) {
+        const float padX = 16.0f;
+        const float gapT = 8.0f;
+        const float ty = listR.Y + 60.0f;
+        const float th = 32.0f;
+        const float bw = (listR.Width - padX * 2.0f - gapT * 5.0f) / 6.0f;
+        for (int n = 1; n <= 6; ++n) {
+            const RectF r(listR.X + padX + (bw + gapT) * (float)(n - 1), ty, bw, th);
+            const std::wstring id = ids::kLibFoldtypePrefix + std::to_wstring(n);
+            const bool sel = c.m.fold_type() == n;
+            const bool hov = hovered(c, id);
+            if (sel) {
+                round_fill(g, r, 9.0f, pal::accentSoft);
+                round_stroke(g, r, 9.0f, pal::accent, 1.4f);
+            } else {
+                round_fill(g, r, 9.0f, hov ? pal::rowHover : pal::softBg);
+                round_stroke(g, r, 9.0f, hov ? pal::borderStrong : pal::border, 1.0f);
+            }
+            draw_text(g, c.family, std::to_wstring(n) + L" 键", r, 12.0f, sel ? 600 : 500,
+                      sel ? pal::accentText : pal::inkSecond, 1);
+            c.hits.push_back({id, r});
+        }
+        rowsTop = ty + th + 12.0f;
+    }
+
+    if (c.m.visible().empty()) {
+        draw_text(g, c.family, L"没有匹配的谱面", RectF(listR.X, listR.Y + listR.Height * 0.42f,
+                  listR.Width, 24.0f), 14.0f, 600, pal::inkSecond, 1);
+        draw_text(g, c.family,
+                  c.m.filter() == Filter::Folded && c.m.fold_type() != 0
+                      ? L"试试切换其它键数类型、再点已选类型看全部，或清空搜索词"
+                      : L"试试清空搜索词或切换筛选条件",
+                  RectF(listR.X + 20.0f, listR.Y + listR.Height * 0.42f + 28.0f,
+                        listR.Width - 40.0f, 20.0f), 11.5f, 400, pal::inkDim, 1);
+    } else {
+        const float rowX = listR.X + 10.0f;
+        const float rowW = listR.Width - 34.0f;   // 右侧留出滚动条
+        const float rowH = 64.0f;
+        const float rowStep = 70.0f;
+        const float viewH = std::max(1.0f, listR.GetBottom() - 34.0f - rowsTop);
+        const int total = (int)c.m.visible().size();
+        const float contentH = (float)(total - 1) * rowStep + rowH;
+        const float maxScroll = std::max(0.0f, contentH - viewH);
+        double& scrollRef = c.m.library_scroll;
+        if (scrollRef < 0.0) scrollRef = 0.0;
+        if (scrollRef > (double)maxScroll) scrollRef = (double)maxScroll;
+        const float scroll = (float)scrollRef;
+
+        // 列表可视区登记（滚轮滚动与滚动条拖动换算用）
+        c.hits.push_back({ids::kLibList, RectF(rowX, rowsTop, rowW, viewH)});
+
+        // 只画/命中可视区内的行；越界部分裁剪，滚动后不会盖住标题区与底部提示
+        Region clip(Rect((INT)listR.X, (INT)rowsTop, (INT)std::ceil(listR.Width),
+                         (INT)std::ceil(viewH)));
+        g.SetClip(&clip);
+        for (size_t vi = 0; vi < c.m.visible().size(); ++vi) {
+            const float ry = rowsTop + (float)vi * rowStep - scroll;
+            if (ry + rowH <= rowsTop || ry >= rowsTop + viewH) continue;
+            const int idx = c.m.visible()[vi];
+            const RectF rr(rowX, ry, rowW, rowH);
+            draw_chart_row(c, rr, idx, c.m.charts()[idx]);
+            // draw_chart_row 最后压入的就是整行命中矩形：裁剪到可视区，避免点到被裁掉的部分
+            const float hx0 = std::max(rr.X, listR.X);
+            const float hy0 = std::max(ry, rowsTop);
+            const float hx1 = std::min(rr.X + rr.Width, listR.X + listR.Width);
+            const float hy1 = std::min(ry + rowH, rowsTop + viewH);
+            if (hx1 <= hx0 || hy1 <= hy0) c.hits.pop_back();
+            else c.hits.back().rect = RectF(hx0, hy0, hx1 - hx0, hy1 - hy0);
+        }
+        g.ResetClip();
+
+        // 滚动条：内容超出可视区时显示，可拖动滑块 / 点击轨道快速滑动
+        if (maxScroll > 0.0f) {
+            const float trackX = listR.GetRight() - 14.0f;
+            const float trackTop = rowsTop + 2.0f;
+            const float trackH = std::max(1.0f, viewH - 4.0f);
+            round_fill(g, RectF(trackX, trackTop, 4.0f, trackH), 2.0f, pal::softBg);
+            const float thumbH = std::min(trackH, std::max(24.0f, trackH * viewH / contentH));
+            const float ratio = scroll / maxScroll;
+            const float thumbY = trackTop + (trackH - thumbH) * ratio;
+            const bool sbHov = hovered(c, ids::kLibScroll);
+            round_fill(g, RectF(trackX, thumbY, 4.0f, thumbH), 2.0f,
+                       sbHov ? pal::accent : pal::borderStrong);
+            c.hits.push_back({ids::kLibScroll, RectF(trackX - 7.0f, trackTop, 18.0f, trackH)});
+        }
+        draw_text(c.g, c.family, L"滚轮滑动列表 · 双击谱面或按 Enter 进入编辑",
+                  RectF(rowX + 8.0f, listR.GetBottom() - 28.0f, rowW - 16.0f, 18.0f),
+                  10.5f, 400, pal::inkDim, 0);
+    }
+
+    draw_library_detail(c, detR);
+}
+
+// ---------------------------------------------------------------- 谱面编辑
+// 按键记录中：事件表换成实时状态面板（首次按键才起表，记录真实按下/松开时刻）
+void draw_recording_panel(Ctx& c, const RectF& card) {
+    Graphics& g = c.g;
+    const float ix = card.X + 22.0f;
+    const float iw = card.Width - 44.0f;
+    const bool blink = ((int)(c.now_ms / 600.0) % 2) == 0;
+
+    const RectF banner(ix, card.Y + 18.0f, iw, 54.0f);
+    round_fill(g, banner, 12.0f, pal::dangerSoft);
+    round_stroke(g, banner, 12.0f, pal::danger, 1.0f);
+    if (blink) fill_circle(g, banner.X + 26.0f, banner.Y + 27.0f, 9.0f, pal::danger);
+    draw_text(g, c.family, L"按键记录中", RectF(banner.X + 46.0f, banner.Y + 8.0f, 170.0f, 22.0f),
+              16.0f, 700, pal::danger, 0);
+    draw_text(g, c.family,
+              c.m.record_notes == 0 && c.m.record_held == 0
+                  ? L"等待第一次按键…（此时刻记为 0 ms）"
+                  : L"1–7 或 A S D F J K L 按键 · 松开记时长 · 间隔按真实时间",
+              RectF(banner.X + 46.0f, banner.Y + 30.0f, iw - 70.0f, 18.0f),
+              11.0f, 400, pal::inkSecond, 0, true);
+
+    const RectF stats(ix, card.Y + 88.0f, iw, 96.0f);
+    round_fill(g, stats, 12.0f, pal::softBg);
+    const float cw = iw / 3.0f;
+    int held_count = 0;
+    for (int lane = 0; lane < 7; ++lane)
+        if (c.m.record_held & (1 << lane)) ++held_count;
+    const std::wstring vals[3] = {
+        clock_tenths_us((int64_t)c.m.record_elapsed_ms * 1000),
+        std::to_wstring(c.m.record_notes),
+        std::to_wstring(held_count),
+    };
+    const wchar_t* labs[3] = {L"已录时长", L"完成音符", L"正按住"};
+    for (int i = 0; i < 3; ++i) {
+        const float x = stats.X + cw * i;
+        if (i) {
+            Pen pen(pal::border, 1.0f);
+            g.DrawLine(&pen, x, stats.Y + 20.0f, x, stats.GetBottom() - 20.0f);
+        }
+        draw_text(g, c.family, labs[i], RectF(x + 12.0f, stats.Y + 12.0f, cw - 20.0f, 16.0f),
+                  10.5f, 400, pal::inkDim, 0);
+        draw_text(g, c.family, vals[i], RectF(x + 12.0f, stats.Y + 34.0f, cw - 20.0f, 34.0f),
+                  22.0f, 600, pal::ink, 0, true);
+    }
+
+    draw_text(g, c.family, L"当前按住的轨道", RectF(ix, stats.GetBottom() + 22.0f, iw, 20.0f),
+              11.0f, 600, pal::inkSecond, 0);
+    float lx = ix;
+    for (int lane = 0; lane < 7; ++lane) {
+        const std::wstring label = std::to_wstring(lane + 1) + L" · " + lane_key_w(lane);
+        const float pw = pill_w(g, c.family, label, 11.0f, 600) + 14.0f;
+        if (lx + pw > ix + iw) break;
+        const bool down = (c.m.record_held & (1 << lane)) != 0;
+        const Color lc = pal::lane[lane];
+        draw_pill(g, c.family, RectF(lx, stats.GetBottom() + 48.0f, pw, 28.0f), label,
+                  down ? lc : mixc(lc, pal::white, 0.86f),
+                  down ? pal::white : mixc(lc, pal::ink, 0.62f), 11.0f, 600);
+        lx += pw + 8.0f;
+    }
+    draw_text(g, c.family,
+              L"结束记录会把这次录制插入到选中音符之后（可 Ctrl+Z 撤销）；重叠按住会截到下一音前，保证可保存。",
+              RectF(ix, card.GetBottom() - 58.0f, iw, 36.0f), 11.0f, 400, pal::inkDim, 0, true);
+}
+
+void draw_editor_table(Ctx& c, const RectF& card) {
+    Graphics& g = c.g;
+    round_fill(g, card, 14.0f, pal::card);
+    round_stroke(g, card, 14.0f, pal::border, 1.0f);
+    if (c.m.recording) {
+        draw_recording_panel(c, card);
+        return;
+    }
+    const float ix = card.X + 18.0f;
+    const float iw = card.Width - 36.0f;
+    draw_text(g, c.family, L"事件表", RectF(ix, card.Y + 14.0f, 160.0f, 24.0f), 14.0f, 600,
+              pal::ink, 0);
+
+    const xg::Chart& ch = c.m.editor_chart();
+    const bool loaded = c.m.editor_loaded();
+    const int noteTotal = loaded ? (int)ch.notes.size() : 0;
+    const std::vector<StudioModel::EditorViewRow> vrows =
+        loaded ? c.m.editor_view_rows() : std::vector<StudioModel::EditorViewRow>();
+    const int total = (int)vrows.size();
+    const std::wstring meta = loaded
+        ? (L"事件模型 · 共 " + std::to_wstring(noteTotal) + L" 个音符" +
+           (total != noteTotal ? L" · " + std::to_wstring(total) + L" 行" : std::wstring()))
+        : L"事件模型 · 未打开谱面";
+    draw_text(g, c.family, meta, RectF(card.GetRight() - 230.0f, card.Y + 14.0f, 212.0f, 24.0f),
+              11.0f, 400, pal::inkDim, 2, true);
+
+    const bool folded = c.m.editor_is_folded();
+    if (!loaded || total == 0) {
+        draw_text(g, c.family, loaded ? L"还没有音符" : L"未打开谱面",
+                  RectF(card.X, card.Y + card.Height * 0.42f, card.Width, 24.0f), 14.0f, 600,
+                  pal::inkSecond, 1);
+        draw_text(g, c.family,
+                  folded ? L"折叠谱不增删音符；先「还原普通谱」或在 7 键谱面录入后再折叠"
+                         : L"按 1–7 在选中位置之后插入音符（1 = A do … 7 = L ti）",
+                  RectF(card.X + 20.0f, card.Y + card.Height * 0.42f + 28.0f, card.Width - 40.0f,
+                        20.0f), 11.5f, 400, pal::inkDim, 1, true);
+        return;
+    }
+
+    // 表头
+    const float headY = card.Y + 50.0f;
+    round_fill(g, RectF(ix, headY, iw, 30.0f), 8.0f, pal::tableHead);
+    const float colX[5] = {ix + 12.0f, ix + 44.0f, ix + 178.0f, ix + 282.0f, ix + 368.0f};
+    // 折叠谱在「间隔 ms」表头旁标注多选区域（该列及其右侧）；普通谱无多选。
+    const std::wstring heads[5] = {
+        L"#", L"键位", L"起始 ms", L"按下 ms",
+        folded ? L"间隔 ms（点此区域实现多选）" : L"间隔 ms"};
+    for (int i = 0; i < 5; ++i) {
+        const float w = (i < 4 ? colX[i + 1] - colX[i] - 6.0f : ix + iw - colX[i] - 4.0f);
+        draw_text(g, c.family, heads[i], RectF(colX[i], headY, w, 30.0f), 11.0f, 600,
+                  pal::inkDim, 0, i == 4);
+    }
+
+    const float rowStart = headY + 36.0f;
+    const float rowH = 32.0f;
+    const int maxRows = std::max(1, (int)((card.GetBottom() - 14.0f - rowStart) / rowH));
+    const int selRow = std::max(0, std::min(total - 1, c.m.editor_row));
+    const int field = c.m.editor_field;
+    int first = std::max(0, c.m.editor_scroll);
+    if (first > total - 1) first = std::max(0, total - 1);
+
+    for (int r = 0; r < maxRows; ++r) {
+        const int i = first + r;
+        if (i >= total) break;
+        const StudioModel::EditorViewRow& vr = vrows[(size_t)i];
+        const RectF rr(ix, rowStart + r * rowH, iw, rowH);
+        const std::wstring rid = ids::kEditorRowPrefix + std::to_wstring(i);
+        const bool selected = c.m.editor_is_selected(i);
+        const bool active = (i == selRow);
+        const bool hov = hovered(c, rid);
+        if (selected) {
+            round_fill(g, rr, 8.0f, pal::accentSoft);
+            round_fill(g, RectF(rr.X, rr.Y + 7.0f, 3.0f, 18.0f), 1.5f, pal::accent);
+        } else if (hov) {
+            round_fill(g, rr, 8.0f, pal::rowHover);
+        }
+        // 选择框（当前行）独立于多选选中集合：折叠谱下两者可以不在同一行。
+        if (active) round_stroke(g, rr, 8.0f, pal::accent, 1.0f);
+
+        const Color ink = active ? pal::ink : pal::inkSecond;
+        draw_text(g, c.family, std::to_wstring(i + 1), RectF(colX[0], rr.Y, 28.0f, rowH),
+                  11.5f, 500, pal::inkDim, 0);
+
+        // 键位胶囊：折叠谱点击循环改显示轨（合并行整组），普通谱点击循环改键位。
+        // 折叠谱点击「间隔 ms」列及其右侧区域切换多选，点其余区域移动选择框并清空多选；合并行显示「合N」。
+        const int lane = std::max(0, std::min(6, vr.lane));   // 原始音级
+        const int viewLane = folded ? std::max(0, std::min(6, vr.view)) : lane;
+        const std::wstring keyLabel = folded
+            ? (vr.group >= 0 ? (L"合" + std::to_wstring(viewLane + 1))
+                             : (L"轨 " + std::to_wstring(viewLane + 1)))
+            : (std::to_wstring(lane + 1) + L"  " + lane_solfege_w(lane));
+        const RectF kp(colX[1], rr.Y + 5.0f, 58.0f, 22.0f);
+        const std::wstring pillId = folded ? (ids::kEditorViewPrefix + std::to_wstring(i))
+                                           : (ids::kEditorLanePrefix + std::to_wstring(i));
+        const bool pillHov = hovered(c, pillId);
+        const Color lc = folded ? pal::lane[xg::fold_view_color(viewLane, c.m.editor_fold_keys())]
+                                : pal::lane[lane];   // 折叠谱按显示轨（对应按键色）统一着色
+        draw_pill(g, c.family, kp, keyLabel, mixc(lc, pal::white, 0.15f),
+                  mixc(lc, pal::ink, 0.72f), 11.0f, 600);
+        if (pillHov) round_stroke(g, kp, 11.0f, pal::accent, 1.6f);
+        else if (folded && selected) round_stroke(g, kp, 11.0f, pal::accent, 1.2f);
+        if (folded) {
+            draw_text(g, c.family, L"原" + std::to_wstring(lane + 1),
+                      RectF(kp.GetRight() + 6.0f, rr.Y, 32.0f, rowH), 10.0f, 500, pal::inkDim, 0);
+        } else {
+            draw_text(g, c.family, lane_key_w(lane), RectF(kp.GetRight() + 8.0f, rr.Y, 22.0f, rowH),
+                      11.5f, 600, pal::inkDim, 0);
+        }
+
+        // 起始 / 按下 / 间隔：按显示行计（合并行按下=末音结束−首音起始）
+        const RectF cells[3] = {
+            RectF(colX[2] - 6.0f, rr.Y + 4.0f, colX[3] - colX[2], rowH - 8.0f),
+            RectF(colX[3] - 6.0f, rr.Y + 4.0f, colX[4] - colX[3], rowH - 8.0f),
+            RectF(colX[4] - 6.0f, rr.Y + 4.0f, ix + iw - colX[4] + 4.0f, rowH - 8.0f),
+        };
+        const RectF texts[3] = {
+            RectF(colX[2], rr.Y, colX[3] - colX[2] - 6.0f, rowH),
+            RectF(colX[3], rr.Y, colX[4] - colX[3] - 6.0f, rowH),
+            RectF(colX[4], rr.Y, ix + iw - colX[4] - 4.0f, rowH),
+        };
+        const int64_t gap = (i + 1 < total)
+                                ? (vrows[(size_t)i + 1].at - vrows[(size_t)i].end)
+                                : -1;
+        std::wstring vals[3] = {ms_text_us(vrows[(size_t)i].at), ms_text_us(vrows[(size_t)i].hold),
+                                gap == -1 ? std::wstring(L"—") : ms_text_us(gap)};
+        if (gap != -1 && gap < 0) vals[2] = L"重叠";
+        const bool editing = c.m.editor_edit_active && active && vrows[(size_t)i].group < 0;
+        const int editField = editing ? c.m.editor_field : -1;
+        if (editing) vals[editField] = c.m.editor_edit_buf;
+
+        for (int f = 0; f < 3; ++f) {
+            if (!folded && active && field == f && !(f == 2 && gap == -1)) {
+                round_fill(g, cells[f], 6.0f, pal::white);
+                round_stroke(g, cells[f], 6.0f, pal::accent, 1.4f);
+            }
+            const Color col = (f == 2 && gap < 0) ? pal::danger : ink;
+            draw_text(g, c.family, vals[f], texts[f], 12.0f, f == editField ? 600 : 500,
+                      col, 0);
+            if (f == editField && ((int)(c.now_ms / 530.0) % 2 == 0)) {
+                const float cx = texts[f].X + text_w(g, c.family, vals[f], 12.0f, 600) + 2.0f;
+                Pen pen(pal::accent, 1.5f);
+                g.DrawLine(&pen, cx, rr.Y + 8.0f, cx, rr.GetBottom() - 8.0f);
+            }
+        }
+
+        c.hits.push_back({rid, rr});   // 整行：普通谱单选该行；折叠谱移动选择框并清空多选
+        // 命中后进先出：数值格 / 多选区与键位胶囊优先于整行。
+        // 折叠谱的时值列只读供参考，不注册数值格命中；仅「间隔 ms」列及右侧区域
+        // 切换多选，点其余区域（序号 / 键位 / 起始 / 按下）移动选择框并清空多选。
+        if (!folded) {
+            const wchar_t* cell_ids[3] = {ids::kEditorAtPrefix, ids::kEditorHoldPrefix, ids::kEditorGapPrefix};
+            for (int f = 0; f < 3; ++f)
+                c.hits.push_back({std::wstring(cell_ids[f]) + std::to_wstring(i), texts[f]});
+        } else {
+            c.hits.push_back({ids::kEditorMultiPrefix + std::to_wstring(i),
+                              RectF(colX[4] - 6.0f, rr.Y, ix + iw - colX[4] + 6.0f, rowH)});
+        }
+        c.hits.push_back({pillId, kp});   // 折叠谱=循环改显示轨；普通谱=循环改键位
+    }
+
+    // 滚动条：行数超出可视区时显示，可拖动滑块 / 点击轨道快速滑动
+    if (total > maxRows) {
+        const float trackX = card.GetRight() - 11.0f;
+        const float trackTop = rowStart + 2.0f;
+        const float trackH = std::max(1.0f, (float)maxRows * rowH - 4.0f);
+        const float maxScroll = (float)std::max(1, total - maxRows);
+        round_fill(g, RectF(trackX, trackTop, 4.0f, trackH), 2.0f, pal::softBg);
+        const float thumbH = std::min(trackH, std::max(24.0f, trackH * (float)maxRows / (float)total));
+        const float ratio = (float)first / maxScroll;
+        const float thumbY = trackTop + (trackH - thumbH) * ratio;
+        const bool sbHov = hovered(c, ids::kEditorScroll);
+        round_fill(g, RectF(trackX, thumbY, 4.0f, thumbH), 2.0f,
+                   sbHov ? pal::accent : pal::borderStrong);
+        c.hits.push_back({ids::kEditorScroll, RectF(trackX - 7.0f, trackTop, 18.0f, trackH)});
+    }
+}
+
+void draw_editor_preview(Ctx& c, const RectF& card) {
+    Graphics& g = c.g;
+    round_fill(g, card, 14.0f, pal::card);
+    round_stroke(g, card, 14.0f, pal::border, 1.0f);
+    draw_text(g, c.family, L"轨道预览", RectF(card.X + 18.0f, card.Y + 10.0f, 90.0f, 24.0f),
+              14.0f, 600, pal::ink, 0);
+
+    if (!c.m.settings.show_track_preview) {
+        draw_text(g, c.family, L"轨道预览已关闭", RectF(card.X, card.Y + card.Height * 0.45f,
+                  card.Width, 24.0f), 13.5f, 600, pal::inkSecond, 1);
+        draw_text(g, c.family, L"可在 设置 → 高级 中重新开启",
+                  RectF(card.X + 16.0f, card.Y + card.Height * 0.45f + 28.0f, card.Width - 32.0f, 20.0f),
+                  11.0f, 400, pal::inkDim, 1, true);
+        return;
+    }
+
+    // 头部右侧：− [缩放倍率] + [适应]
+    const float hy = card.Y + 10.0f;
+    const RectF fitR(card.GetRight() - 16.0f - 46.0f, hy, 46.0f, 24.0f);
+    const RectF plusR(fitR.X - 4.0f - 24.0f, hy, 24.0f, 24.0f);
+    const float zr = plusR.X - 4.0f;
+    const float zl = zr - 40.0f;
+    const RectF minusR(zl - 4.0f - 24.0f, hy, 24.0f, 24.0f);
+    auto mini_btn = [&](const std::wstring& id, const RectF& r, const std::wstring& label,
+                        bool enabled) {
+        const bool hov = enabled && hovered(c, id);
+        round_fill(g, r, 7.0f, hov ? pal::softHover : pal::softBg);
+        round_stroke(g, r, 7.0f, hov ? pal::borderStrong : pal::border, 1.0f);
+        draw_text(g, c.family, label, r, 12.0f, 600, enabled ? pal::inkSecond : pal::inkDim, 1);
+        if (enabled) c.hits.push_back({id, r});
+    };
+    const double zoom = std::max(1.0, std::min(16.0, c.m.preview_zoom));
+    mini_btn(ids::kEditorZoomOut, minusR, L"−", zoom > 1.001);
+    mini_btn(ids::kEditorZoomIn, plusR, L"+", zoom < 15.999);
+    mini_btn(ids::kEditorZoomFit, fitR, L"适应", zoom > 1.001);
+    {
+        wchar_t zbuf[24];
+        swprintf(zbuf, 24, L"%.1f×", zoom);
+        draw_text(g, c.family, zbuf, RectF(zl, hy, 40.0f, 24.0f), 10.5f, 600, pal::accentText, 1);
+    }
+
+    const xg::Chart& ch = c.m.editor_chart();
+    const bool loaded = c.m.editor_loaded();
+    const int64_t lead_us = xg::effective_lead_us(ch);
+    const double total_us = (double)(lead_us + ch.end_us());
+    const double win = 1.0 / zoom;   // 判定线上方可视时长占比：1× = 整曲铺满
+    const double pos = std::max(0.0, std::min(1.0, c.m.preview_pos));
+    const double now_us = pos * total_us;
+
+    // 头部副标题：缩放时显示判定线上方的可见时间窗，否则显示说明
+    {
+        std::wstring sub = L"7 键 · 垂直时间轴";
+        if (zoom > 1.001 && total_us > 1.0) {
+            const int64_t t0 = (int64_t)std::llround(std::min(total_us, now_us));
+            const int64_t t1 = (int64_t)std::llround(std::min(total_us, now_us + win * total_us));
+            sub = clock_min_us(t0) + L"–" + clock_min_us(t1) + L" / " +
+                  clock_min_us((int64_t)total_us);
+        }
+        const float sx = card.X + 82.0f;
+        const float sw = std::max(0.0f, minusR.X - 8.0f - sx);
+        if (sw > 30.0f)
+            draw_text(g, c.family, sub, RectF(sx, card.Y + 11.0f, sw, 22.0f), 10.5f, 400,
+                      pal::inkDim, 0, true);
+    }
+
+    const float seekH = 34.0f;
+    const RectF cv(card.X + 16.0f, card.Y + 44.0f, card.Width - 32.0f,
+                   std::max(1.0f, card.Height - 44.0f - seekH));
+    if (cv.Height <= 40.0f) return;
+    round_fill(g, cv, 10.0f, pal::softBg);
+
+    const bool foldedView = c.m.editor_is_folded();
+    const int nkeys = foldedView ? c.m.editor_fold_keys() : 7;
+    const float laneW = cv.Width / (float)nkeys;
+    for (int i = 1; i < nkeys; ++i) {
+        Pen pen(rgb(233, 237, 246), 1.0f);
+        g.DrawLine(&pen, cv.X + laneW * i, cv.Y + 8.0f, cv.X + laneW * i, cv.GetBottom() - 8.0f);
+    }
+    for (int i = 0; i < nkeys; ++i) {
+        draw_text(g, c.family, foldedView ? (L"轨" + std::to_wstring(i + 1)) : lane_key_w(i),
+                  RectF(cv.X + laneW * i, cv.Y + 4.0f, laneW, 14.0f), 8.5f, 600,
+                  rgb(176, 184, 198), 1);
+    }
+
+    const float topY = cv.Y + 22.0f;
+    const float judgeY = cv.GetBottom() - 20.0f;
+    const float span = std::max(1.0f, judgeY - topY);
+    if (!loaded || ch.notes.empty() || judgeY - topY < 8.0f) {
+        draw_text(g, c.family, loaded ? L"暂无音符" : L"未打开谱面",
+                  RectF(cv.X, cv.Y + cv.Height * 0.42f, cv.Width, 22.0f), 13.0f, 600,
+                  pal::inkSecond, 1);
+        draw_text(g, c.family, foldedView ? L"方块位置=操作轨，颜色=对应按键色；点「折叠」面板可改轨 / 合并"
+                                          : L"按 1–7 录入后这里会显示轨道分布",
+                  RectF(cv.X + 10.0f, cv.Y + cv.Height * 0.42f + 24.0f, cv.Width - 20.0f, 18.0f),
+                  10.5f, 400, pal::inkDim, 1);
+        return;
+    }
+    c.hits.push_back({ids::kEditorTrack, RectF(cv.X, topY, cv.Width, span)});
+
+    // 下落式预览：判定线（底部蓝线）固定为当前时刻 now，整张谱面随时间从上往下平移。
+    // 音符时刻 t 的底边落在 judgeY - (t - now) * ppu；未来的音在上方，越过的音沉到线下被裁剪。
+    const double window_us = std::max(1000.0, win * total_us);
+    const double ppu = (double)span / window_us;   // 像素 / 微秒
+
+    Region clip(Rect((INT)cv.X, (INT)topY, (INT)std::ceil(cv.Width), (INT)std::ceil(span)));
+    g.SetClip(&clip);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < (int)ch.notes.size(); ++i) {
+            const int rowOfNote = c.m.editor_view_row_of_note(i);
+            const bool sel = rowOfNote >= 0 && c.m.editor_is_selected(rowOfNote);
+            if ((pass == 1) != sel) continue;
+            const xg::Note& n = ch.notes[i];
+            if (n.lane < 0 || n.lane >= 7) continue;
+            const int posLane = foldedView ? std::max(0, std::min(nkeys - 1, xg::note_view(n)))
+                                           : n.lane;
+            const double t0 = (double)lead_us + (double)n.at;
+            const double t1 = t0 + (double)std::max<int64_t>(0, n.hold);
+            const float bottomY = judgeY - (float)((t0 - now_us) * ppu);
+            const float bh = std::max(5.0f, (float)((t1 - t0) * ppu));
+            const float by = bottomY - bh;
+            if (by >= judgeY || bottomY <= topY) continue;   // 已越过判定线或仍在画布上方
+            const float bw = std::min(laneW * 0.54f, 26.0f);
+            const float bx = cv.X + (posLane + 0.5f) * laneW - bw * 0.5f;
+            const RectF blk(bx, by, bw, bh);
+            round_fill(g, blk, 5.0f,
+                       pal::lane[(foldedView ? xg::fold_view_color(posLane, nkeys) : n.lane) % 7]);
+            if (sel) round_stroke(g, blk, 5.0f, pal::ink, 1.8f);
+            if (foldedView && xg::note_merged(n)) round_stroke(g, blk, 5.0f, pal::accent, 1.2f);
+        }
+    }
+    g.ResetClip();
+
+    // 固定判定线（底部蓝线）：即当前播放时刻，不移动
+    round_fill(g, RectF(cv.X + 8.0f, judgeY - 1.0f, cv.Width - 16.0f, 2.0f), 1.0f,
+               rgb(118, 154, 240));
+
+    // 底部进度条：可拖动定位，松手后按需续播
+    {
+        const float rowY = card.GetBottom() - 26.0f;
+        const int64_t total_i = (int64_t)std::llround(total_us);
+        const std::wstring cur = clock_tenths_us((int64_t)std::llround(pos * (double)total_i));
+        const std::wstring tot = clock_tenths_us(total_i);
+        draw_text(g, c.family, cur, RectF(card.X + 16.0f, rowY - 2.0f, 58.0f, 22.0f),
+                  10.5f, 600, pal::inkSecond, 0);
+        draw_text(g, c.family, tot,
+                  RectF(card.GetRight() - 16.0f - 58.0f, rowY - 2.0f, 58.0f, 22.0f),
+                  10.5f, 600, pal::inkDim, 2);
+        const float lx = card.X + 16.0f + 58.0f + 6.0f;
+        const float rx = card.GetRight() - 16.0f - 58.0f - 6.0f;
+        const float trackW = std::max(40.0f, rx - lx);
+        const float barY = rowY + 10.0f;
+        round_fill(g, RectF(lx, barY - 3.0f, trackW, 6.0f), 3.0f, pal::softHover);
+        const float fillW = trackW * (float)pos;
+        if (fillW > 0.5f)
+            round_fill(g, RectF(lx, barY - 3.0f, std::max(6.0f, fillW), 6.0f), 3.0f,
+                       pal::accent);
+        const float tx = lx + trackW * (float)pos;
+        const bool seekHov = hovered(c, ids::kEditorSeek);
+        const float rad = seekHov ? 7.0f : 6.0f;
+        fill_circle(g, tx, barY, rad, pal::white);
+        Pen tp(pal::accent, 1.6f);
+        g.DrawEllipse(&tp, tx - rad - 0.8f, barY - rad - 0.8f, rad * 2.0f + 1.6f,
+                      rad * 2.0f + 1.6f);
+        c.hits.push_back({ids::kEditorSeek, RectF(lx, barY - 12.0f, trackW, 24.0f)});
+    }
+}
+
+void draw_editor_info(Ctx& c, const RectF& card) {
+    Graphics& g = c.g;
+    round_fill(g, card, 14.0f, pal::card);
+    round_stroke(g, card, 14.0f, pal::border, 1.0f);
+    // 标题独占第一行；字段名移到第二行上方，避免与「谱面信息」标题重叠
+    draw_text(g, c.family, L"谱面信息", RectF(card.X + 18.0f, card.Y + 8.0f, 140.0f, 20.0f),
+              13.0f, 600, pal::ink, 0);
+
+    const ChartSummary* ed = c.m.editing_summary();
+    const bool loaded = c.m.editor_loaded();
+    const xg::Chart& ch = c.m.editor_chart();
+    const std::wstring tag = !loaded ? L"未打开"
+                              : (c.m.editor_dirty() ? L"未保存修改"
+                                                    : (ed && ed->draft ? L"草稿" : L"已保存"));
+    draw_text(g, c.family, tag, RectF(card.GetRight() - 100.0f, card.Y + 9.0f, 82.0f, 20.0f),
+              10.5f, 500, c.m.editor_dirty() ? pal::warning : pal::inkDim, 2, true);
+
+    const float ix = card.X + 18.0f;
+    const float iw = card.Width - 36.0f;
+    const float gap = 8.0f;
+    const float smallW = 66.0f;
+    const float titleW = std::max(60.0f, iw - smallW * 2.0f - gap * 2.0f);
+    const float fy = card.Y + 54.0f;
+    const RectF boxes[3] = {
+        RectF(ix, fy, titleW, 32.0f),
+        RectF(ix + titleW + gap, fy, smallW, 32.0f),
+        RectF(ix + titleW + gap + smallW + gap, fy, smallW, 32.0f),
+    };
+    const wchar_t* labels[3] = {L"标题", L"BPM", L"步进"};
+    const wchar_t* hit_ids[3] = {ids::kEditorMetaTitle, ids::kEditorMetaBpm, ids::kEditorMetaStep};
+    const int hit_fields[3] = {2, 0, 1};   // 字段编号：标题 2，BPM 0，步进 1
+    // 折叠谱：标题与 BPM 仍可改（BPM 等比缩放整曲快慢）；步进只读，与原 7 键谱保持一致
+    const bool metaFolded = c.m.editor_is_folded();
+    std::wstring values[3] = {L"—", L"—", L"—"};
+    if (loaded) {
+        values[0] = xg::from_u8(ch.title);
+        if (values[0].empty()) values[0] = L"未命名";
+        wchar_t bbuf[32];
+        if (std::fabs(ch.bpm - std::floor(ch.bpm + 0.5)) < 0.05) swprintf(bbuf, 32, L"%.0f", ch.bpm);
+        else swprintf(bbuf, 32, L"%.1f", ch.bpm);
+        values[1] = bbuf;
+        values[2] = L"1/" + std::to_wstring(ch.step);
+    }
+    for (int i = 0; i < 3; ++i) {
+        draw_text(g, c.family, labels[i], RectF(boxes[i].X, fy - 15.0f, boxes[i].Width, 13.0f),
+                  10.0f, 500, pal::inkDim, 0);
+        round_fill(g, boxes[i], 8.0f, pal::fieldBg);
+        round_stroke(g, boxes[i], 8.0f, pal::border, 1.0f);
+        const bool metaHere = loaded && c.m.meta_edit_active && c.m.meta_edit_field == hit_fields[i];
+        const bool metaLocked = loaded && metaFolded && hit_fields[i] == 1;
+        if (metaHere) values[i] = c.m.meta_edit_buf;
+        draw_text(g, c.family, values[i],
+                  RectF(boxes[i].X + 9.0f, boxes[i].Y, boxes[i].Width - 16.0f, boxes[i].Height),
+                  12.0f, 500, metaHere ? pal::ink : (metaLocked ? pal::inkDim : pal::ink), 0, true);
+        if (metaHere && ((int)(c.now_ms / 530.0) % 2 == 0)) {
+            const float cx = std::min(
+                boxes[i].GetRight() - 8.0f,
+                boxes[i].X + 9.0f + text_w(g, c.family, values[i], 12.0f, 500) + 1.0f);
+            Pen pen(pal::accent, 1.4f);
+            g.DrawLine(&pen, cx, boxes[i].Y + 7.0f, cx, boxes[i].GetBottom() - 7.0f);
+        }
+        if (!metaLocked) {
+            if (hovered(c, hit_ids[i])) round_stroke(g, boxes[i], 8.0f, pal::accent, 1.2f);
+            c.hits.push_back({hit_ids[i], boxes[i]});
+        }
+    }
+
+    std::wstring foot;
+    if (loaded) {
+        if (ed && !ed->chart_file.empty()) {
+            foot = L"文件：" + ed->chart_file +
+                   (c.m.editor_dirty() ? L" · 有未保存修改" : L" · 已写入磁盘");
+        } else {
+            foot = c.m.editor_dirty()
+                       ? L"新谱面尚未保存 · Ctrl+S 写入 charts 目录"
+                       : L"新谱面 · 按 1–7 录入音符，Ctrl+S 保存到 charts 目录";
+        }
+    } else {
+        foot = L"从谱面库打开一首谱面，或在谱面选择页点「新建谱面」";
+    }
+    draw_text(g, c.family, foot, RectF(ix, fy + 42.0f, iw, 18.0f), 10.5f, 400, pal::inkDim, 0,
+              true);
+}
+
+void draw_editor(Ctx& c, const RectF& a) {
+    Graphics& g = c.g;
+    const ChartSummary* ed = c.m.editing_summary();
+
+    // 工具栏
+    const float ty = a.Y;
+    const RectF backR(a.X, ty + 4.0f, 128.0f, 38.0f);
+    icon_button(c, ids::kEditorBack, backR, Icon::Back, L"返回谱面库", style_secondary(), 12.0f);
+
+    // 右侧操作：先算位置，谱名按剩余宽度截断（窄窗口下也不压到按钮）
+    float rx = a.GetRight();
+    const RectF saveR(rx - 84.0f, ty + 5.0f, 84.0f, 36.0f);
+    rx = saveR.X - 8.0f;
+    const bool can_prev = c.m.editor_loaded() && !c.m.editor_chart().notes.empty();
+    const bool prev_paused = !c.m.preview_playing && c.m.preview_pos > 0.0 && c.m.preview_pos < 1.0;
+    const std::wstring prevLabel = c.m.preview_playing ? L"暂停" : (prev_paused ? L"继续" : L"预览播放");
+    // 折叠谱只做折叠布局微调：不提供按键记录 / 量化 / 清空，只留折叠、撤销重做、保存与预览
+    const bool foldedEdit = c.m.editor_is_folded();
+    const float prevW = std::max(104.0f, text_w(g, c.family, prevLabel, 12.0f, 600) + 46.0f);
+    const RectF prevR(rx - prevW, ty + 5.0f, prevW, 36.0f);
+    rx = prevR.X - 8.0f;
+    std::wstring recLabel;
+    float recW = 0.0f;
+    RectF recR(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!foldedEdit) {
+        recLabel = c.m.recording ? L"停止记录" : L"按键记录";
+        recW = std::max(112.0f, text_w(g, c.family, recLabel, 12.0f, 600) + 46.0f);
+        recR = RectF(rx - recW, ty + 5.0f, recW, 36.0f);
+        rx = recR.X - 8.0f;
+    }
+    const RectF foldR(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
+    rx = foldR.X - 2.0f;
+    RectF quantR(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!foldedEdit) {
+        quantR = RectF(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
+        rx = quantR.X - 2.0f;
+    }
+    const RectF redoR(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
+    rx = redoR.X - 2.0f;
+    const RectF undoR(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
+    rx = undoR.X - 2.0f;
+    // 「撤销」左侧：普通谱是「清空」，折叠谱是单按钮「合并长按 / 拆分单元」
+    RectF clearR(0.0f, 0.0f, 0.0f, 0.0f);
+    RectF foldOpR(0.0f, 0.0f, 0.0f, 0.0f);
+    float buttonsLeftX = undoR.X;
+    if (foldedEdit) {
+        const float opW = std::max(84.0f, text_w(g, c.family, L"合并长按", 12.0f, 600) + 28.0f);
+        foldOpR = RectF(rx - opW, ty + 6.0f, opW, 34.0f);
+        buttonsLeftX = foldOpR.X;
+    } else {
+        clearR = RectF(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
+        buttonsLeftX = clearR.X;
+    }
+
+    // 当前编辑谱名 + 状态胶囊
+    float lx = backR.GetRight() + 14.0f;
+    std::wstring title;
+    if (c.m.editor_loaded()) title = xg::from_u8(c.m.editor_chart().title);
+    if (title.empty() && ed) title = ed->title;
+    if (title.empty()) title = L"未命名";
+    std::wstring pill;
+    Color pillBg = pal::accentSoft, pillFg = pal::accentText;
+    if (c.m.recording) {
+        pill = L"记录中 " + std::to_wstring(c.m.record_notes) + L" 音 · " +
+               clock_tenths_us((int64_t)c.m.record_elapsed_ms * 1000);
+        pillBg = pal::dangerSoft;
+        pillFg = pal::danger;
+    } else if (c.m.editor_loaded()) {
+        if (c.m.editor_dirty()) {
+            pill = L"未保存修改";
+            pillBg = pal::warningSoft;
+            pillFg = pal::warning;
+        } else if (ed && ed->draft) {
+            pill = L"草稿";
+        } else {
+            pill = L"已保存";
+            pillBg = pal::successSoft;
+            pillFg = pal::success;
+        }
+    }
+    const float pw = pill.empty() ? 0.0f : pill_w(g, c.family, pill, 10.5f, 500);
+    const float titleRoom = std::max(40.0f, buttonsLeftX - 12.0f - lx - pw - (pw > 0 ? 8.0f : 0.0f));
+    const float tw = std::min(text_w(g, c.family, title, 13.5f, 600), std::min(170.0f, titleRoom));
+    draw_text(g, c.family, title, RectF(lx, ty + 4.0f, tw + 8.0f, 38.0f), 13.5f, 600,
+              pal::ink, 0, true);
+    lx += tw + 12.0f;
+    if (!pill.empty())
+        draw_pill(g, c.family, RectF(lx, ty + 13.0f, pw, 22.0f), pill, pillBg, pillFg, 10.5f, 500);
+
+    button(c, ids::kEditorSave, saveR, L"保存", style_primary(), 12.5f, 9.0f);
+    ButtonStyle prevStyle = c.m.preview_playing ? style_soft() : style_secondary();
+    if (!can_prev && !c.m.preview_playing) prevStyle.text = pal::inkDim;
+    icon_button(c, ids::kEditorPreview, prevR, c.m.preview_playing ? Icon::Pause : Icon::Play,
+                prevLabel, prevStyle, 12.0f);
+    if (!foldedEdit) {
+        ButtonStyle recStyle = c.m.recording ? style_danger() : style_secondary();
+        if (!c.m.editor_loaded()) recStyle.text = pal::inkDim;
+        icon_button(c, ids::kEditorRecord, recR, c.m.recording ? Icon::Close : Icon::Dot,
+                    recLabel, recStyle, 12.0f);
+    }
+    ButtonStyle foldStyle = c.m.editor_is_folded() ? style_soft() : style_ghost();
+    if (!c.m.editor_loaded()) foldStyle.text = pal::inkDim;
+    button(c, ids::kEditorFold, foldR, L"折叠", foldStyle, 12.0f, 8.0f);
+    if (!foldedEdit) {
+        ButtonStyle quantStyle = style_ghost();
+        if (!can_prev) quantStyle.text = pal::inkDim;
+        button(c, ids::kEditorQuantize, quantR, L"量化", quantStyle, 12.0f, 8.0f);
+    }
+    ButtonStyle redoStyle = style_ghost();
+    if (!c.m.editor_can_redo()) redoStyle.text = pal::inkDim;
+    button(c, ids::kEditorRedo, redoR, L"重做", redoStyle, 12.0f, 8.0f);
+    ButtonStyle undoStyle = style_ghost();
+    if (!c.m.editor_can_undo()) undoStyle.text = pal::inkDim;
+    button(c, ids::kEditorUndo, undoR, L"撤销", undoStyle, 12.0f, 8.0f);
+    if (!foldedEdit) {
+        ButtonStyle clearStyle = style_ghost();
+        if (!can_prev) clearStyle.text = pal::inkDim;
+        button(c, ids::kEditorClear, clearR, L"清空", clearStyle, 12.0f, 8.0f);
+    } else {
+        const auto op = c.m.editor_fold_op_state();
+        const wchar_t* opLabel = op.split ? L"拆分单元" : L"合并长按";
+        ButtonStyle opStyle = op.usable ? style_secondary() : style_ghost();
+        if (!op.usable) opStyle.text = pal::inkDim;
+        button(c, ids::kEditorFoldAction, foldOpR, opLabel, opStyle, 12.0f, 8.0f);
+    }
+
+    // 工作区
+    const float workY = a.Y + 62.0f;
+    const float footerH = 28.0f;   // 与 studio_ui_internal.h 的 editor_rows_visible 保持一致
+    const float workH = std::max(120.0f, a.GetBottom() - workY - footerH);
+    const float gap = 18.0f;
+    const float leftW = std::floor((a.Width - gap) * 0.575f);
+    // 折叠谱的合并/拆分已收进工具栏，左栏事件表不再预留底部操作区
+    const RectF leftR(a.X, workY, leftW, workH);
+    const RectF rightR(a.X + leftW + gap, workY, a.Width - leftW - gap, workH);
+
+    draw_editor_table(c, leftR);
+    // 右侧：轨道预览（高度可拖分隔条调节）+ 谱面信息卡
+    float prevH = (float)(workH * c.m.preview_panel_ratio);
+    if (prevH < kEditorMinPrevH) prevH = kEditorMinPrevH;
+    const float maxPrevH = workH - kEditorRightGap - kEditorMinInfoH;
+    if (maxPrevH >= kEditorMinPrevH && prevH > maxPrevH) prevH = maxPrevH;
+    const float infoH = std::max(60.0f, workH - prevH - kEditorRightGap);
+    draw_editor_preview(c, RectF(rightR.X, rightR.Y, rightR.Width, prevH));
+    c.hits.push_back({ids::kEditorSplit, RectF(rightR.X, rightR.Y + prevH - 3.0f, rightR.Width, 16.0f)});
+    round_fill(g, RectF(rightR.X + rightR.Width * 0.5f - 20.0f, rightR.Y + prevH + 4.0f, 40.0f, 4.0f),
+               2.0f, hovered(c, ids::kEditorSplit) ? pal::accent : pal::borderStrong);
+    draw_editor_info(c, RectF(rightR.X, rightR.Y + prevH + kEditorRightGap, rightR.Width, infoH));
+
+    // 底部快捷键提示条
+    const float fy = a.GetBottom() - 18.0f;
+    const std::wstring hint =
+        c.m.recording
+            ? L"按键记录中：按 1–7 或 A S D F J K L 录入（结束插入到选中音符之后） · Esc / F2 结束 · Ctrl+Z 撤销"
+            : (foldedEdit
+                   ? L"折叠谱只调整显示轨与合并组（节奏 / 原始音级不变） · 点胶囊改显示轨 · 点间隔列及右侧多选 · "
+                     L"点行移动选择框并清空多选 · 工具栏合并/拆分 · Ctrl+Z/Y 撤销重做 · Ctrl+S 保存 · 空格 播放/暂停"
+                   : L"1–7 插入 · ↑↓ 选行 · ←→ 换列 · 点数值格输入（Enter 确认 / Esc 取消） · "
+                     L"+/− 调整（Shift 1ms / Ctrl 100ms） · Del 删除 · Ctrl+Z/Y 撤销重做 · "
+                     L"Ctrl+S 保存 · 空格 播放/暂停 · 拖动进度条定位 · "
+                     L"点 BPM / 步进可直接修改 · Q 量化 · R 还原 · F2 按键记录");
+    draw_text(g, c.family, hint, RectF(a.X + 2.0f, fy, a.Width - 4.0f, 18.0f),
+              10.5f, 400, pal::inkDim, 0, true);
+}
+
+// ---------------------------------------------------------------- 设置
+void setting_row(Ctx& c, float ix, float iw, float y, float h,
+                 const std::wstring& title, const std::wstring& sub,
+                 float reserve, bool warn = false) {
+    const float twLimit = iw - reserve - 24.0f;
+    const float realTw = std::min(text_w(c.g, c.family, title, 13.5f, 600), twLimit);
+    draw_text(c.g, c.family, title, RectF(ix, y + 8.0f, twLimit + 4.0f, 22.0f), 13.5f, 600,
+              pal::ink, 0, true);
+    if (warn) {
+        const float pw = pill_w(c.g, c.family, L"高风险", 10.0f, 600);
+        draw_pill(c.g, c.family, RectF(ix + realTw + 8.0f, y + 11.0f, pw, 18.0f), L"高风险",
+                  pal::warningSoft, pal::warning, 10.0f, 600);
+    }
+    draw_text(c.g, c.family, sub, RectF(ix, y + 31.0f, iw - reserve - 8.0f, 18.0f), 11.5f, 400,
+              pal::inkDim, 0, true);
+    divider(c, ix, ix + iw, y + h - 1.0f);
+}
+
+void draw_about_box(Ctx& c, float ix, float y, float iw, const std::wstring& heading,
+                    const std::wstring& line1, const std::wstring& line2, const std::wstring& line3) {
+    const RectF r(ix, y, iw, 104.0f);
+    round_fill(c.g, r, 12.0f, pal::softBg);
+    draw_text(c.g, c.family, heading, RectF(ix + 16.0f, y + 10.0f, iw - 32.0f, 20.0f),
+              12.0f, 600, pal::ink, 0);
+    draw_text(c.g, c.family, line1, RectF(ix + 16.0f, y + 32.0f, iw - 32.0f, 18.0f),
+              11.5f, 400, pal::inkSecond, 0, true);
+    draw_text(c.g, c.family, line2, RectF(ix + 16.0f, y + 52.0f, iw - 32.0f, 18.0f),
+              11.5f, 400, pal::inkSecond, 0, true);
+    draw_text(c.g, c.family, line3, RectF(ix + 16.0f, y + 72.0f, iw - 32.0f, 18.0f),
+              11.5f, 400, pal::inkDim, 0, true);
+}
+
+void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
+    const SettingsState& s = c.m.settings;
+    setting_row(c, ix, iw, y, 70.0f, L"判定难度",
+                L"两档只改容差，档位语义与计分权重一致，ACC 可直接对比。", 190.0f);
+    segmented2(c, ids::kSetJudge0, ids::kSetJudge1, RectF(ix + iw - 156.0f, y + 16.0f, 156.0f, 34.0f),
+               L"普通", L"简单", s.judge_mode, 12.0f);
+    y += 70.0f;
+
+    const std::wstring winText = (s.judge_mode == 0)
+        ? L"普通档　PERFECT ±45ms　·　GREAT ±85ms　·　GOOD ±135ms　·　长按余量 min(160ms, 40%)"
+        : L"简单档　PERFECT ±90ms　·　GREAT ±160ms　·　GOOD ±240ms　·　长按余量 min(300ms, 55%)";
+    round_fill(c.g, RectF(ix, y, iw, 44.0f), 10.0f, pal::accentSoft);
+    draw_text(c.g, c.family, winText, RectF(ix + 16.0f, y, iw - 32.0f, 44.0f), 11.5f, 500,
+              pal::accentText, 0, true);
+    y += 44.0f + 12.0f;
+
+    setting_row(c, ix, iw, y, 56.0f, L"演奏 HUD",
+                L"演奏时显示标题、性能、得分与难度信息；关闭后只留音符与判定环。", 80.0f);
+    toggle_switch(c, ids::kSetHudToggle, ix + iw - 42.0f, y + 16.0f, s.show_hud);
+    y += 56.0f;
+
+    setting_row(c, ix, iw, y, 56.0f, L"轨道底板（黑底）",
+                L"轨道区的半透明深色底板；关闭后底板不画，音符直接落在游戏画面上。", 80.0f);
+    toggle_switch(c, ids::kSetPanelToggle, ix + iw - 42.0f, y + 16.0f, s.show_panel);
+    y += 56.0f;
+
+    setting_row(c, ix, iw, y, 56.0f, L"视觉偏移",
+                L"只改变音符落点（t_draw），不影响判定时刻。", 170.0f);
+    stepper(c, ids::kSetVisualMinus, ids::kSetVisualPlus,
+            RectF(ix + iw - 142.0f, y + 11.0f, 142.0f, 34.0f), offset_text(s.visual_offset_ms));
+    y += 56.0f;
+
+    setting_row(c, ix, iw, y, 56.0f, L"判定偏移",
+                L"只改变按键判定时刻（Δ 与档位），不影响音符落点。", 170.0f);
+    stepper(c, ids::kSetJudgeMinus, ids::kSetJudgePlus,
+            RectF(ix + iw - 142.0f, y + 11.0f, 142.0f, 34.0f), offset_text(s.judge_offset_ms));
+    y += 56.0f;
+
+    // 多键折叠已改为在「谱面编辑」里一次性转换为折叠谱，不再有全局运行时键数设置。
+
+    const bool ackValid = studio::consent_valid(s.consent);
+    std::wstring apSub = L"按谱面自动注入按键；启用前必须阅读风险告知并留痕。";
+    if (ackValid) apSub = L"已授权（" + s.consent.date + L" · v" + s.consent.version +
+                          L"）；开启后下次跟弹生效。";
+    else if (s.consent.granted) apSub = L"授权已失效（版本或告知文案已更新），开启需重新阅读告知。";
+    setting_row(c, ix, iw, y, 56.0f, L"自动弹奏", apSub, 80.0f, true);
+    toggle_switch(c, ids::kSetAutoplayToggle, ix + iw - 42.0f, y + 16.0f, s.auto_play);
+    y += 56.0f;
+
+    // 授权留痕行：有效授权显示日期/版本/文案哈希与「撤销授权」；否则提示默认关闭
+    if (s.consent.granted || s.auto_play) {
+        std::wstring ack = L"留痕：" + (s.consent.date.empty() ? L"—" : s.consent.date) +
+                           L" · " + (s.consent.version.empty() ? L"—" : s.consent.version) +
+                           L" · " + (s.consent.doc_hash.empty() ? L"—" : s.consent.doc_hash) +
+                           (!ackValid ? L"  （已失效）" : L"");
+        draw_text(c.g, c.family, ack, RectF(ix, y, iw - 116.0f, 30.0f), 10.5f, 400,
+                  ackValid ? pal::inkDim : pal::warning, 0, true);
+        button(c, ids::kSetAutoplayRevoke, RectF(ix + iw - 108.0f, y, 108.0f, 30.0f),
+               L"撤销授权", style_ghost(), 11.0f, 7.0f);
+        y += 36.0f;
+    }
+
+    draw_text(c.g, c.family,
+              L"改动即时写入 settings.ini，下次「开始跟弹」生效；演奏中只响应「按键绑定」里绑定的按键。",
+              RectF(ix, y, iw, 18.0f), 11.0f, 400, pal::inkDim, 0, true);
+}
+
+void draw_archive_row(Ctx& c, float ix, float iw, float y, const std::wstring& name,
+                      const std::wstring& status, const Color& bg, const Color& fg) {
+    const RectF r(ix, y, iw, 46.0f);
+    round_fill(c.g, r, 9.0f, pal::softBg);
+    fill_circle(c.g, ix + 20.0f, y + 23.0f, 4.0f, fg);
+    draw_text(c.g, c.family, name, RectF(ix + 34.0f, y, iw - 150.0f, 46.0f), 12.5f, 500,
+              pal::ink, 0, true);
+    const float pw = pill_w(c.g, c.family, status, 10.5f, 600);
+    draw_pill(c.g, c.family, RectF(ix + iw - pw - 12.0f, y + 12.0f, pw, 22.0f), status, bg, fg,
+              10.5f, 600);
+}
+
+void draw_settings_target(Ctx& c, float ix, float iw, float y) {
+    Graphics& g = c.g;
+    const SettingsState& s = c.m.settings;
+
+    // ---- 目标窗口列表 ----
+    draw_text(g, c.family, L"目标窗口", RectF(ix, y, iw - 112.0f, 22.0f), 12.5f, 600,
+              pal::ink, 0);
+    draw_text(g, c.family,
+              s.targets.empty() ? L"未配置（将回退自动识别 UnityWndClass）"
+                                : L"已配置 " + std::to_wstring(s.targets.size()) + L" 个 · exe 精确 → 标题 → 类名",
+              RectF(ix, y, iw - 112.0f, 22.0f), 10.5f, 400, pal::inkDim, 2, true);
+    button(c, ids::kSetTargetAdd, RectF(ix + iw - 104.0f, y - 6.0f, 104.0f, 32.0f),
+           L"选择窗口…", style_secondary(), 11.5f);
+    y += 28.0f;
+
+    const float rowH = 30.0f;
+    if (s.targets.empty()) {
+        round_fill(g, RectF(ix, y, iw, rowH), 7.0f, pal::fieldBg);
+        draw_text(g, c.family, L"没有目标：跟弹层会尝试自动识别游戏窗口（UnityWndClass）。",
+                  RectF(ix + 10.0f, y, iw - 20.0f, rowH), 11.0f, 400, pal::inkDim, 0, true);
+        y += rowH + 6.0f;
+    } else {
+        for (size_t i = 0; i < s.targets.size(); ++i) {
+            const TargetEntry& t = s.targets[i];
+            const RectF rr(ix, y, iw, rowH);
+            round_fill(g, rr, 7.0f, hovered(c, ids::kSetTargetRowPrefix + std::to_wstring(i))
+                                       ? pal::softHover : pal::fieldBg);
+            round_stroke(g, rr, 7.0f, pal::border, 1.0f);
+            std::wstring label = t.name.empty() ? (t.exe.empty() ? t.title : t.exe) : t.name;
+            if (!t.exe.empty() && label != t.exe) label += L" · " + t.exe;
+            if (!t.title.empty()) {
+                const std::wstring ttl = t.title.size() > 22 ? t.title.substr(0, 22) + L"…" : t.title;
+                label += L" · “" + ttl + L"”";
+            }
+            if (!t.cls.empty()) label += L" · [" + t.cls + L"]";
+            draw_text(g, c.family, label, RectF(ix + 10.0f, y, iw - 60.0f, rowH),
+                      11.0f, 500, pal::ink, 0, true);
+            button(c, ids::kSetTargetDelPrefix + std::to_wstring(i),
+                   RectF(ix + iw - 48.0f, y + 3.0f, 42.0f, 24.0f), L"删除", style_ghost(), 10.5f);
+            y += rowH + 4.0f;
+        }
+        y += 6.0f;
+    }
+
+    // ---- 自动校准 / 点击穿透 ----
+    setting_row(c, ix, iw, y, 54.0f, L"自动校准",
+                L"窗口尺寸变化时重抓键帽几何；关则不抓屏、按设计尺寸启动。识别失败可回退手动档。", 84.0f);
+    toggle_switch(c, ids::kSetAutocalToggle, ix + iw - 42.0f, y + 17.0f, s.auto_calibrate);
+    y += 54.0f;
+
+    setting_row(c, ix, iw, y, 54.0f, L"演奏时点击穿透",
+                L"悬浮层覆盖游戏时鼠标仍落到游戏窗口；关则悬浮层接收鼠标。", 84.0f);
+    toggle_switch(c, ids::kSetClickthroughToggle, ix + iw - 42.0f, y + 17.0f, s.click_through);
+    y += 54.0f + 8.0f;
+
+    // ---- 对齐档案（真实 [align] 数据） ----
+    draw_text(g, c.family, L"对齐档案 [align]", RectF(ix, y, iw, 18.0f), 11.5f, 600,
+              pal::inkDim, 0);
+    y += 22.0f;
+    const ManualAlign& ma = c.m.align_profile;
+    if (ma.valid) {
+        wchar_t buf[200] = {};
+        swprintf(buf, 200, L"客户区 %d×%d · 起点 x=%.0f · 判定 y=%.0f · 间距 %.0f · 半径 %.0f",
+                 ma.client_w, ma.client_h, ma.cx0, ma.cy, ma.spacing, ma.key_r);
+        draw_archive_row(c, ix, iw, y, buf, L"已校准", pal::successSoft, pal::success);
+    } else {
+        draw_archive_row(c, ix, iw, y, L"尚无手动对齐档案（自动识别优先，失败可用 F6 微调保存）",
+                         L"未保存", pal::softBg, pal::inkDim);
+    }
+    y += 50.0f + 10.0f;
+
+    // ---- 立即重新对齐（抓屏实测） ----
+    button(c, ids::kSetRealign, RectF(ix, y, 148.0f, 36.0f), L"立即重新对齐", style_secondary(), 12.0f);
+    const MeasureResult& mr = c.m.measure_result;
+    if (!mr.done) {
+        draw_text(g, c.family, L"点一下：最小化本界面 → 抓目标窗口一帧 → 实测 7 个键帽几何并展示。",
+                  RectF(ix + 158.0f, y - 2.0f, iw - 158.0f, 40.0f), 11.0f, 400, pal::inkDim, 0, true);
+    } else if (!mr.ok) {
+        draw_text(g, c.family, L"实测失败：" + mr.message,
+                  RectF(ix + 158.0f, y - 2.0f, iw - 158.0f, 40.0f), 11.0f, 400, pal::warning, 0, true);
+    } else {
+        const std::wstring line =
+            std::wstring(L"实测 ") + (mr.client_w ? L"成功" : L"完成") + L"：x=" +
+            std::to_wstring((long long)std::llround(mr.cx0)) + L" · y=" +
+            std::to_wstring((long long)std::llround(mr.cy)) + L" · 间距 " +
+            std::to_wstring((long long)std::llround(mr.spacing)) + L" · 半径 " +
+            std::to_wstring((long long)std::llround(mr.key_r)) + L"（" +
+            (mr.by_config ? L"目标命中" : L"自动识别") + L"）";
+        draw_text(g, c.family, line,
+                  RectF(ix + 158.0f, y - 8.0f, iw - 158.0f, 30.0f), 11.0f, 500, pal::success, 0, true);
+        button(c, ids::kSetMeasureSave,
+               RectF(ix + 158.0f, y + 24.0f, 120.0f, 30.0f), L"保存为对齐档", style_primary(), 11.0f);
+    }
+}
+
+void draw_settings_advanced(Ctx& c, float ix, float iw, float y) {
+    const SettingsState& s = c.m.settings;
+    const std::wstring iniPath = c.m.base_dir() + L"\\settings.ini";
+    const std::wstring chartDir = c.m.base_dir() + L"\\charts";
+    const std::wstring logPath = c.m.base_dir() + L"\\app-run.log";
+
+    setting_row(c, ix, iw, y, 56.0f, L"显示轨道预览",
+                L"编辑页右侧的 7 轨轨道预览（可播放、缩放与拖动定位）；关闭后立即生效，写入 [editor] show_track_preview。",
+                80.0f);
+    toggle_switch(c, ids::kSetPreviewToggle, ix + iw - 42.0f, y + 17.0f, s.show_track_preview);
+    y += 56.0f;
+
+    setting_row(c, ix, iw, y, 74.0f, L"配置存储",
+                L"生效的设置与键位即时写入 settings.ini（.tmp 原子替换）：" + iniPath, 150.0f);
+    button(c, ids::kSetOpenDir, RectF(ix + iw - 96.0f, y + 7.0f, 96.0f, 28.0f),
+           L"打开目录", style_secondary(), 11.5f);
+    button(c, ids::kSetOpenIni, RectF(ix + iw - 96.0f, y + 39.0f, 96.0f, 28.0f),
+           L"打开 ini", style_secondary(), 11.5f);
+    y += 74.0f;
+
+    setting_row(c, ix, iw, y, 62.0f, L"谱面目录",
+                L"charts\\*.xbgd · 当前 " + std::to_wstring(c.m.charts().size()) + L" 首：" + chartDir,
+                122.0f);
+    button(c, ids::kSetOpenCharts, RectF(ix + iw - 96.0f, y + 14.0f, 96.0f, 34.0f),
+           L"打开目录", style_secondary(), 12.0f);
+    y += 62.0f;
+
+    setting_row(c, ix, iw, y, 62.0f, L"运行日志",
+                L"校准与跟弹运行记录：" + logPath + L"；尚未生成时会提示。", 122.0f);
+    button(c, ids::kSetOpenLog, RectF(ix + iw - 96.0f, y + 14.0f, 96.0f, 34.0f),
+           L"查看日志", style_secondary(), 12.0f);
+    y += 62.0f;
+
+    setting_row(c, ix, iw, y, 66.0f, L"恢复默认设置",
+                L"把玩法判定、显示开关、偏移、目标窗口、对齐、自动弹奏授权与键位恢复为初始值，并写回 settings.ini。",
+                122.0f);
+    button(c, ids::kSetReset, RectF(ix + iw - 96.0f, y + 16.0f, 96.0f, 34.0f),
+           L"恢复默认", style_danger(), 12.0f);
+    y += 66.0f + 14.0f;
+
+    const bool ackValid = studio::consent_valid(s.consent);
+    const std::wstring ack = !s.consent.granted ? L"未授权"
+                             : (ackValid ? L"有效（" + s.consent.date + L"）" : L"已失效（需重读告知）");
+    draw_about_box(c, ix, y, iw, L"版本与状态",
+                   L"xbgd-studio v" + studio::kAppVersion + L" · 告知文案 " + studio::kRiskDocHash,
+                   L"自动弹奏授权：" + ack + L" · 跟弹层从 settings.ini 读取同一套设置与键位。",
+                   L"配置：" + iniPath);
+}
+
+// ---------------------------------------------------------------- 设置：赞助
+void draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
+    Graphics& g = c.g;
+
+    const RectF sponsor(ix, y, iw, 150.0f);
+    round_fill(g, sponsor, 12.0f, pal::warningSoft);
+    round_stroke(g, sponsor, 12.0f, rgb(240, 214, 166), 1.0f);
+    draw_text(g, c.family, L"赞助与支持", RectF(ix + 18.0f, y + 14.0f, iw - 36.0f, 24.0f),
+              14.0f, 700, pal::ink, 0);
+    draw_text(g, c.family, L"赞助完全自愿，不影响任何功能。",
+              RectF(ix + 18.0f, y + 44.0f, iw - 36.0f, 20.0f), 12.0f, 400, pal::inkSecond, 0, true);
+    draw_text(g, c.family, L"赞助页链接尚未准备好，稍后开放。",
+              RectF(ix + 18.0f, y + 68.0f, iw - 36.0f, 20.0f), 11.5f, 400, pal::inkDim, 0, true);
+    ButtonStyle green = style_primary();
+    green.bg = pal::success;
+    green.hover_bg = rgb(38, 140, 90);
+    green.border = pal::success;
+    green.text = pal::white;
+    button(c, ids::kSetSponsorPage, RectF(ix + 18.0f, y + 96.0f, 180.0f, 36.0f),
+           L"打开赞助页", green, 12.5f, 9.0f);
+    y += 150.0f + 16.0f;
+
+    const RectF others(ix, y, iw, 120.0f);
+    round_fill(g, others, 12.0f, pal::softBg);
+    round_stroke(g, others, 12.0f, pal::border, 1.0f);
+    draw_text(g, c.family, L"主页与源码", RectF(ix + 18.0f, y + 14.0f, iw - 36.0f, 24.0f),
+              14.0f, 700, pal::ink, 0);
+    draw_text(g, c.family, L"主页、源码与发布页面还在准备中，稍后开放。",
+              RectF(ix + 18.0f, y + 44.0f, iw - 36.0f, 20.0f), 12.0f, 400, pal::inkSecond, 0, true);
+    button(c, ids::kSetSponsorHome, RectF(ix + 18.0f, y + 72.0f, 106.0f, 34.0f),
+           L"主页", style_secondary(), 12.5f, 8.0f);
+    button(c, ids::kSetSponsorGithub, RectF(ix + 132.0f, y + 72.0f, 118.0f, 34.0f),
+           L"GitHub主页", style_secondary(), 12.5f, 8.0f);
+}
+
+// ---------------------------------------------------------------- 设置：按键绑定
+// 所有跟弹层会监听的按键都在这里改：7 个轨道键 + 播放/暂停 / 重新对齐 / 手动对齐 / 退出。
+// 点击右侧按键块进入捕获态（外壳把下一次 WM_KEYDOWN 交给 bind_key 校验）。
+void draw_settings_keys(Ctx& c, float ix, float iw, float y) {
+    for (int i = 0; i < keys::Count; ++i) {
+        const float rh = 44.0f;
+        const bool cap = (c.capturing == i);
+        if (cap)
+            round_fill(c.g, RectF(ix - 10.0f, y + 2.0f, iw + 20.0f, rh - 4.0f), 9.0f,
+                       pal::accentSoft);
+        draw_text(c.g, c.family, binding_name(i), RectF(ix + (cap ? 6.0f : 0.0f), y, iw - 150.0f, rh),
+                  13.0f, cap ? 600 : 500, cap ? pal::accentText : pal::ink, 0, true);
+        const std::wstring id = ids::kKeyBindPrefix + std::to_wstring(i);
+        const RectF br(ix + iw - 112.0f, y + 6.0f, 112.0f, 32.0f);
+        button(c, id, br, cap ? L"按下新按键…" : key_label(c.m.keys.get(i)),
+               cap ? style_soft() : style_secondary(), 12.5f, 8.0f);
+        divider(c, ix, ix + iw, y + rh - 1.0f);
+        y += rh;
+    }
+    y += 8.0f;
+    if (c.capturing >= 0) {
+        draw_text(c.g, c.family,
+                  L"正在为「" + binding_name(c.capturing) + L"」改键：按下新按键，Esc 取消",
+                  RectF(ix, y + 2.0f, iw - 130.0f, 28.0f), 11.5f, 600, pal::accentText, 0, true);
+    } else {
+        draw_text(c.g, c.family,
+                  L"改动即时保存到 settings.ini；启动先对齐，按「播放 / 暂停」键开始滚动；Esc 取消改键。",
+                  RectF(ix, y + 2.0f, iw - 130.0f, 28.0f), 11.0f, 400, pal::inkDim, 0, true);
+    }
+    button(c, ids::kSetKeysReset, RectF(ix + iw - 116.0f, y, 116.0f, 32.0f), L"恢复默认按键",
+           style_secondary(), 11.5f, 8.0f);
+}
+
+void draw_settings(Ctx& c, const RectF& a) {
+    Graphics& g = c.g;
+    const float leftW = 190.0f;
+    const float gap = 18.0f;
+    const RectF navR(a.X, a.Y, leftW, 10.0f + (float)kSettingsTabCount * 44.0f + 8.0f);
+    round_fill(g, navR, 14.0f, pal::card);
+    round_stroke(g, navR, 14.0f, pal::border, 1.0f);
+
+    const wchar_t* tabs[kSettingsTabCount] = {L"玩法与判定", L"按键绑定", L"赞助",
+                                              L"目标窗口与对齐", L"高级"};
+    for (int i = 0; i < kSettingsTabCount; ++i) {
+        const std::wstring id = ids::kSetTabPrefix + std::to_wstring(i);
+        const RectF r(a.X + 10.0f, a.Y + 12.0f + i * 44.0f, leftW - 20.0f, 40.0f);
+        const bool sel = ((int)c.m.settings_tab == i);
+        const bool hov = hovered(c, id);
+        if (sel) {
+            round_fill(g, r, 9.0f, pal::accentSoft);
+            round_fill(g, RectF(r.X, r.Y + 10.0f, 3.0f, 20.0f), 1.5f, pal::accent);
+        } else if (hov) {
+            round_fill(g, r, 9.0f, pal::softHover);
+        }
+        draw_text(g, c.family, tabs[i], RectF(r.X + 16.0f, r.Y, r.Width - 24.0f, r.Height),
+                  12.5f, sel ? 600 : 500, sel ? pal::accentText : pal::inkSecond, 0, true);
+        c.hits.push_back({id, r});
+    }
+
+    const RectF card(a.X + leftW + gap, a.Y, a.Width - leftW - gap, a.Height);
+    round_fill(g, card, 14.0f, pal::card);
+    round_stroke(g, card, 14.0f, pal::border, 1.0f);
+    const float ix = card.X + 28.0f;
+    const float iw = card.Width - 56.0f;
+
+    const wchar_t* descs[kSettingsTabCount] = {
+        L"演奏悬浮层的判定档位、偏移与显示开关；改动即时保存，下次开始跟弹生效。",
+        L"轨道键与播放/暂停、重新对齐、手动对齐、退出都可改绑；同一个按键不能绑定两个动作，冲突会被拒绝。",
+        L"赞助完全自愿，不影响任何功能；外链用系统默认浏览器打开。",
+        L"目标窗口不写死；自动对齐失败时回退设计尺寸，或在跟弹层按「手动对齐」微调按键大小 / 位置 / 间距并保存。",
+        L"编辑页轨道预览、配置与日志入口、恢复默认；生效项以 settings.ini 原子替换写入程序目录。",
+    };
+    const int tab = std::max(0, std::min(kSettingsTabCount - 1, (int)c.m.settings_tab));
+    draw_text(g, c.family, tabs[tab], RectF(ix, card.Y + 20.0f, iw, 24.0f), 16.0f, 600,
+              pal::ink, 0);
+    draw_text(g, c.family, descs[tab], RectF(ix, card.Y + 48.0f, iw, 20.0f), 11.5f, 400,
+              pal::inkDim, 0, true);
+    divider(c, ix, ix + iw, card.Y + 78.0f);
+
+    const float y0 = card.Y + 90.0f;
+    switch (c.m.settings_tab) {
+    case SettingsTab::Gameplay:   draw_settings_gameplay(c, ix, iw, y0); break;
+    case SettingsTab::Keys:       draw_settings_keys(c, ix, iw, y0); break;
+    case SettingsTab::Sponsor:    draw_settings_sponsor(c, ix, iw, y0); break;
+    case SettingsTab::Target:     draw_settings_target(c, ix, iw, y0); break;
+    case SettingsTab::Advanced:   draw_settings_advanced(c, ix, iw, y0); break;
+    }
+}
+
+// ---------------------------------------------------------------- 导入失败清单
+
+// 按字符折行（只折行不绘制），返回各行文本（与 wrapped_text 共用同一份缓存实现）
+std::vector<std::wstring> wrap_lines(Graphics& g, FontFamily& fam, const std::wstring& s, float px,
+                                     int weight, float w, int max_lines) {
+    return wrap_text_cached(g, fam, s, px, weight, w, max_lines);
+}
+
+void draw_import_report(Ctx& c) {
+    const ImportOutcome::Report& rep = c.m.import_report;
+    if (!rep.visible) return;
+    Graphics& g = c.g;
+
+    // 压暗背景，卡片居中
+    SolidBrush dim(Color(132, 15, 21, 35));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
+
+    const float w = std::min(720.0f, (float)c.W - 64.0f);
+    const float innerW = w - 52.0f;
+    const std::vector<std::wstring> headLines =
+        wrap_lines(g, c.family, rep.head, 14.0f, 600, innerW, 3);
+    const int rows = (int)rep.rows.size();
+    const float listH = rows > 0 ? rows * 30.0f + 14.0f : 0.0f;
+    const bool more = rep.total > rows;
+    const float moreH = more ? 24.0f : 0.0f;
+    const float headH = (float)headLines.size() * 21.0f;
+    const float cardH = 22.0f + 26.0f + 22.0f + headH + 12.0f + listH + moreH + 58.0f;
+    const float x = ((float)c.W - w) * 0.5f;
+    const float y = ((float)c.H - cardH) * 0.5f;
+    const RectF card(x, y, w, cardH);
+
+    round_fill(g, RectF(x + 4.0f, y + 6.0f, w, cardH), 16.0f, Color(56, 10, 15, 26));
+    round_fill(g, card, 16.0f, pal::card);
+    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+
+    const float ix = x + 26.0f;
+    // 标题行
+    draw_icon(g, Icon::Warning, RectF(ix, y + 22.0f, 20.0f, 20.0f), pal::danger, 1.9f);
+    draw_text(g, c.family, rep.title.empty() ? std::wstring(L"导入失败") : rep.title,
+              RectF(ix + 30.0f, y + 20.0f, innerW - 140.0f, 26.0f), 16.0f, 600, pal::ink, 0, true);
+    if (!rep.code.empty()) {
+        const float pw = std::max(64.0f, pill_w(g, c.family, rep.code, 10.5f, 600));
+        draw_pill(g, c.family, RectF(x + w - 26.0f - pw, y + 21.0f, pw, 22.0f), rep.code,
+                  pal::dangerSoft, pal::danger, 10.5f, 600);
+    }
+    float cy = y + 54.0f;
+    if (!rep.source.empty()) {
+        draw_text(g, c.family, L"文件：" + rep.source, RectF(ix, cy, innerW, 20.0f), 11.5f, 400,
+                  pal::inkDim, 0, true);
+    }
+    cy += 24.0f;
+
+    // 首条原因（含音符序号与时刻）
+    for (size_t i = 0; i < headLines.size(); ++i) {
+        draw_text(g, c.family, headLines[i], RectF(ix, cy + (float)i * 21.0f, innerW, 21.0f),
+                  14.0f, 600, pal::danger, 0, false);
+    }
+    cy += headH + 12.0f;
+
+    // 违规音符清单（最多 10 行）
+    if (rows > 0) {
+        const RectF box(ix, cy, innerW, listH);
+        round_fill(g, box, 10.0f, pal::softBg);
+        round_stroke(g, box, 10.0f, pal::border, 1.0f);
+        for (int i = 0; i < rows; ++i) {
+            const float ry = cy + 7.0f + (float)i * 30.0f;
+            if (i > 0) divider(c, ix + 12.0f, ix + innerW - 12.0f, ry);
+            draw_text(g, c.family, rep.rows[i], RectF(ix + 14.0f, ry, innerW - 28.0f, 30.0f),
+                      12.0f, 500, pal::inkSecond, 0, true);
+        }
+        cy += listH;
+    }
+    if (more) {
+        draw_text(g, c.family,
+                  L"共 " + std::to_wstring(rep.total) + L" 个违规音符，此处列出前 " +
+                      std::to_wstring(rows) + L" 个；点「复制清单」获取完整清单",
+                  RectF(ix, cy + 4.0f, innerW, 20.0f), 11.0f, 400, pal::inkDim, 0, true);
+    }
+
+    // 底部按钮
+    const float by = y + cardH - 22.0f - 38.0f;
+    const RectF closeR(x + w - 26.0f - 96.0f, by, 96.0f, 38.0f);
+    button(c, ids::kImportClose, closeR, L"关闭", style_primary(), 12.5f, 10.0f);
+    const std::wstring copyLabel = rep.copied ? L"已复制" : L"复制清单";
+    const float cw = std::max(104.0f, text_w(g, c.family, copyLabel, 12.5f, 600) + 44.0f);
+    const RectF copyR(closeR.X - 10.0f - cw, by, cw, 38.0f);
+    button(c, ids::kImportCopy, copyR, copyLabel, style_secondary(), 12.5f, 10.0f);
+    const float hintW = copyR.X - 12.0f - ix;
+    if (hintW > 170.0f) {
+        draw_text(g, c.family, L"Esc 关闭 · Ctrl+C 复制清单", RectF(ix, by, hintW, 38.0f), 11.0f,
+                  400, pal::inkDim, 0, true);
+    }
+}
+
+void draw_quantize_panel(Ctx& c) {
+    if (!c.m.quantize_panel_visible || c.m.page != Page::Editor || c.m.editor_is_folded()) return;
+    Graphics& g = c.g;
+    SolidBrush dim(Color(132, 15, 21, 35));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
+
+    const float w = std::min(560.0f, (float)c.W - 64.0f);
+    const float cardH = 316.0f;
+    const float x = ((float)c.W - w) * 0.5f;
+    const float y = ((float)c.H - cardH) * 0.5f;
+    const RectF card(x, y, w, cardH);
+    round_fill(g, RectF(x + 4.0f, y + 6.0f, w, cardH), 16.0f, Color(56, 10, 15, 26));
+    round_fill(g, card, 16.0f, pal::card);
+    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+
+    const float ix = x + 26.0f;
+    const float iw = w - 52.0f;
+    draw_text(g, c.family, L"量化谱面", RectF(ix, y + 20.0f, iw - 80.0f, 28.0f), 16.0f, 600,
+              pal::ink, 0);
+    draw_text(g, c.family, L"Esc 取消", RectF(x + w - 26.0f - 80.0f, y + 24.0f, 80.0f, 22.0f),
+              10.5f, 400, pal::inkDim, 2);
+
+    draw_text(g, c.family, L"把音符起始向网格靠拢，强度越低改动越轻；不会制造重叠，可撤销。",
+              RectF(ix, y + 56.0f, iw, 20.0f), 11.5f, 400, pal::inkSecond, 0, true);
+
+    draw_text(g, c.family, L"网格", RectF(ix, y + 92.0f, 120.0f, 20.0f), 12.0f, 600, pal::ink, 0);
+    const int grids[4] = {4, 8, 16, 32};
+    const float gw = (iw - 3.0f * 8.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        const RectF r(ix + i * (gw + 8.0f), y + 118.0f, gw, 36.0f);
+        const std::wstring id = ids::kQuantGridPrefix + std::to_wstring(grids[i]);
+        const bool sel = c.m.quantize_grid == grids[i];
+        if (sel) {
+            round_fill(g, r, 8.0f, pal::accentSoft);
+            round_stroke(g, r, 8.0f, pal::accent, 1.4f);
+        } else {
+            round_fill(g, r, 8.0f, hovered(c, id) ? pal::softHover : pal::fieldBg);
+            round_stroke(g, r, 8.0f, pal::border, 1.0f);
+        }
+        draw_text(g, c.family, L"1/" + std::to_wstring(grids[i]), r, 12.5f, sel ? 600 : 500,
+                  sel ? pal::accentText : pal::inkSecond, 1);
+        c.hits.push_back({id, r});
+    }
+
+    draw_text(g, c.family, L"强度", RectF(ix, y + 174.0f, 120.0f, 20.0f), 12.0f, 600, pal::ink, 0);
+    const int strengths[4] = {25, 50, 75, 100};
+    for (int i = 0; i < 4; ++i) {
+        const RectF r(ix + i * (gw + 8.0f), y + 200.0f, gw, 36.0f);
+        const std::wstring id = ids::kQuantStrengthPrefix + std::to_wstring(strengths[i]);
+        const bool sel = c.m.quantize_strength == strengths[i];
+        if (sel) {
+            round_fill(g, r, 8.0f, pal::accentSoft);
+            round_stroke(g, r, 8.0f, pal::accent, 1.4f);
+        } else {
+            round_fill(g, r, 8.0f, hovered(c, id) ? pal::softHover : pal::fieldBg);
+            round_stroke(g, r, 8.0f, pal::border, 1.0f);
+        }
+        draw_text(g, c.family, std::to_wstring(strengths[i]) + L"%", r, 12.5f, sel ? 600 : 500,
+                  sel ? pal::accentText : pal::inkSecond, 1);
+        c.hits.push_back({id, r});
+    }
+
+    const RectF note(ix, y + 252.0f, iw, 20.0f);
+    draw_text(g, c.family,
+              L"当前：1/" + std::to_wstring(c.m.quantize_grid) + L" 网格 · " +
+                  std::to_wstring(c.m.quantize_strength) + L"% 强度" +
+                  (c.m.quantize_strength < 100 ? L"（保留真实时值，以事件行保存）"
+                                               : L"（可写回网格谱）"),
+              note, 11.0f, 400, pal::inkDim, 0, true);
+
+    const RectF cancelR(x + w - 26.0f - 88.0f, y + cardH - 52.0f, 88.0f, 34.0f);
+    button(c, ids::kQuantCancel, cancelR, L"取消", style_ghost(), 12.0f, 8.0f);
+    const RectF applyR(cancelR.X - 10.0f - 96.0f, cancelR.Y, 96.0f, 34.0f);
+    button(c, ids::kQuantApply, applyR, L"应用量化", style_primary(), 12.0f, 8.0f);
+}
+
+void draw_fold_panel(Ctx& c) {
+    if (!c.m.fold_panel_visible || c.m.page != Page::Editor) return;
+    Graphics& g = c.g;
+    SolidBrush dim(Color(132, 15, 21, 35));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
+
+    const float w = std::min(580.0f, (float)c.W - 64.0f);
+    const float cardH = 230.0f;
+    const float x = ((float)c.W - w) * 0.5f;
+    const float y = ((float)c.H - cardH) * 0.5f;
+    const RectF card(x, y, w, cardH);
+    round_fill(g, RectF(x + 4.0f, y + 6.0f, w, cardH), 16.0f, Color(56, 10, 15, 26));
+    round_fill(g, card, 16.0f, pal::card);
+    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+
+    const float ix = x + 26.0f;
+    const float iw = w - 52.0f;
+    draw_text(g, c.family, L"多键折叠", RectF(ix, y + 18.0f, iw - 80.0f, 28.0f), 16.0f, 600,
+              pal::ink, 0);
+    draw_text(g, c.family, L"Esc 关闭", RectF(x + w - 26.0f - 80.0f, y + 22.0f, 80.0f, 22.0f),
+              10.5f, 400, pal::inkDim, 2);
+
+    const bool folded = c.m.editor_is_folded();
+    const std::wstring status = folded
+        ? (L"当前：折叠谱 · " + std::to_wstring(c.m.editor_fold_keys()) + L" 键")
+        : L"当前：普通 7 键谱";
+    draw_text(g, c.family, status, RectF(ix, y + 50.0f, iw, 20.0f), 12.0f, 600,
+              folded ? pal::accentText : pal::inkSecond, 0, true);
+    draw_text(g, c.family,
+              folded ? L"折叠谱只微调折叠布局：改显示轨 / 合并长按，节奏与原始音级不变；改节奏请到 7 键原谱。"
+                     : L"复制新谱（原名-Nk）并保存，原谱不动；按按键频率生成 交互 / 楼梯 / 纵连 / 散键。",
+              RectF(ix, y + 72.0f, iw, 20.0f), 11.0f, 400, pal::inkSecond, 0, true);
+
+    draw_text(g, c.family, L"转换为折叠谱（选键数）", RectF(ix, y + 100.0f, iw, 20.0f), 12.0f, 600, pal::ink, 0);
+    const int keys[6] = {1, 2, 3, 4, 5, 6};
+    const float kw = (iw - 5.0f * 7.0f) / 6.0f;
+    for (int i = 0; i < 6; ++i) {
+        const RectF r(ix + i * (kw + 7.0f), y + 124.0f, kw, 36.0f);
+        const std::wstring id = ids::kFoldKeysPrefix + std::to_wstring(keys[i]);
+        const bool sel = c.m.fold_panel_keys == keys[i];
+        if (sel) {
+            round_fill(g, r, 8.0f, pal::accentSoft);
+            round_stroke(g, r, 8.0f, pal::accent, 1.4f);
+        } else {
+            round_fill(g, r, 8.0f, hovered(c, id) ? pal::softHover : pal::fieldBg);
+            round_stroke(g, r, 8.0f, pal::border, 1.0f);
+        }
+        draw_text(g, c.family, std::to_wstring(keys[i]) + L" 键", r, 12.0f, sel ? 600 : 500,
+                  sel ? pal::accentText : pal::inkSecond, 1);
+        c.hits.push_back({id, r});
+    }
+
+    const RectF closeR(x + w - 26.0f - 88.0f, y + cardH - 46.0f, 88.0f, 32.0f);
+    button(c, ids::kFoldClose, closeR, L"关闭", style_ghost(), 12.0f, 8.0f);
+    const RectF convertR(closeR.X - 10.0f - 128.0f, closeR.Y, 128.0f, 32.0f);
+    button(c, ids::kFoldApply, convertR, L"复制并转换", style_primary(), 12.0f, 8.0f);
+    const RectF unfoldR(convertR.X - 10.0f - 88.0f, convertR.Y, 88.0f, 32.0f);
+    ButtonStyle unStyle = folded ? style_secondary() : style_ghost();
+    if (!folded) unStyle.text = pal::inkDim;
+    button(c, ids::kFoldUnfold, unfoldR, L"还原普通谱", unStyle, 11.5f, 6.0f);
+}
+
+void draw_target_picker(Ctx& c) {
+    if (!c.m.target_picker_visible || c.m.page != Page::Settings) return;
+    Graphics& g = c.g;
+    SolidBrush dim(Color(132, 15, 21, 35));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
+
+    const float w = std::min(660.0f, (float)c.W - 64.0f);
+    const float cardH = std::min(560.0f, (float)c.H - 80.0f);
+    const float x = ((float)c.W - w) * 0.5f;
+    const float y = ((float)c.H - cardH) * 0.5f;
+    const RectF card(x, y, w, cardH);
+    round_fill(g, RectF(x + 4.0f, y + 6.0f, w, cardH), 16.0f, Color(56, 10, 15, 26));
+    round_fill(g, card, 16.0f, pal::card);
+    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+
+    const float ix = x + 24.0f;
+    const float iw = w - 48.0f;
+    draw_text(g, c.family, L"选择目标窗口", RectF(ix, y + 18.0f, iw - 90.0f, 26.0f),
+              16.0f, 600, pal::ink, 0);
+    draw_text(g, c.family, L"Esc 取消", RectF(x + w - 24.0f - 80.0f, y + 22.0f, 80.0f, 22.0f),
+              10.5f, 400, pal::inkDim, 2);
+    draw_text(g, c.family,
+              L"列出当前可见窗口（前台 / 大面积优先）。点一行即加入目标列表，写进 settings.ini。",
+              RectF(ix, y + 52.0f, iw, 20.0f), 11.0f, 400, pal::inkDim, 0, true);
+
+    const float listY = y + 82.0f;
+    const float listH = cardH - 82.0f - 58.0f;
+    round_fill(g, RectF(ix, listY, iw, listH), 8.0f, pal::fieldBg);
+    const float rowH = 40.0f;
+    const int visibleRows = std::max(1, (int)(listH / rowH));
+    const int count = (int)c.m.window_picks.size();
+    for (int i = 0; i < std::min(count, visibleRows); ++i) {
+        const WindowPickItem& it = c.m.window_picks[(size_t)i];
+        const RectF rr(ix + 4.0f, listY + 4.0f + i * rowH, iw - 8.0f, rowH - 3.0f);
+        const std::wstring id = ids::kPickRowPrefix + std::to_wstring(i);
+        if (hovered(c, id)) {
+            round_fill(g, rr, 6.0f, pal::accentSoft);
+            round_stroke(g, rr, 6.0f, pal::accent, 1.2f);
+        }
+        std::wstring label = it.exe.empty() ? it.title : (it.exe + L" · " + it.title);
+        if (label.empty()) label = it.cls;
+        if (label.size() > 46) label = label.substr(0, 46) + L"…";
+        draw_text(g, c.family, label, RectF(rr.X + 10.0f, rr.Y + 2.0f, rr.Width - 90.0f, 20.0f),
+                  11.5f, 500, pal::ink, 0, true);
+        draw_text(g, c.family,
+                  std::to_wstring(it.w) + L"×" + std::to_wstring(it.h) +
+                      (it.foreground ? L" · 前台" : L"") + (it.cls.empty() ? L"" : L" · " + it.cls),
+                  RectF(rr.X + 10.0f, rr.Y + 20.0f, rr.Width - 20.0f, 16.0f),
+                  10.0f, 400, pal::inkDim, 0, true);
+        c.hits.push_back({id, rr});
+    }
+    if (count == 0) {
+        draw_text(g, c.family, L"没有可选择的窗口（最小化 / 不可见 / 过小的窗口已排除）。",
+                  RectF(ix + 12.0f, listY + 12.0f, iw - 24.0f, 30.0f),
+                  11.0f, 400, pal::inkDim, 0, true);
+    } else if (count > visibleRows) {
+        draw_text(g, c.family, L"还有 " + std::to_wstring(count - visibleRows) + L" 个窗口未显示（关掉一些窗口再试）。",
+                  RectF(ix, listY + listH - 20.0f, iw, 18.0f), 10.0f, 400, pal::inkDim, 2, true);
+    }
+
+    const RectF cancelR(x + w - 24.0f - 88.0f, y + cardH - 48.0f, 88.0f, 34.0f);
+    button(c, ids::kPickCancel, cancelR, L"取消", style_ghost(), 12.0f);
+    draw_text(g, c.family, L"取前台窗口另存为自定义目标：",
+              RectF(ix, y + cardH - 44.0f, 220.0f, 30.0f), 10.5f, 400, pal::inkDim, 0, true);
+    button(c, ids::kPickForeground, RectF(ix + 224.0f, y + cardH - 48.0f, 132.0f, 34.0f),
+           L"拾取当前前台", style_secondary(), 11.5f);
+}
+
+// ---------------------------------------------------------------- 自动弹奏风险告知弹窗
+namespace {
+struct NoticeStyle {
+    float px;
+    int weight;
+    float lh;
+    Color col;
+};
+
+NoticeStyle risk_notice_style(int kind) {
+    switch (kind) {
+    case 1: return {15.0f, 700, 30.0f, pal::danger};
+    case 2: return {13.5f, 700, 27.0f, pal::ink};
+    case 3: return {12.5f, 500, 22.0f, pal::inkSecond};
+    case 4: return {11.5f, 400, 24.0f, pal::inkDim};
+    default: return {12.5f, 400, 22.0f, pal::inkSecond};
+    }
+}
+
+struct RiskLine {
+    std::wstring text;
+    int kind;
+    float h;
+};
+
+// 正文区矩形（绘制与滚动上限共用同一套卡片几何）
+RectF risk_body_rect(int W, int H) {
+    const float w = std::min(760.0f, (float)W - 56.0f);
+    const float cardH = std::min(588.0f, (float)H - 56.0f);
+    const float x = ((float)W - w) * 0.5f;
+    const float y = ((float)H - cardH) * 0.5f;
+    const float ix = x + 28.0f;
+    const float iw = w - 56.0f;
+    return RectF(ix, y + 70.0f, iw - 18.0f, cardH - 70.0f - 92.0f);
+}
+
+// 每段折行并记录样式高度（绘制与滚动范围共用同一份排版）
+std::vector<RiskLine> risk_layout_lines(Ctx& c, const RectF& body) {
+    std::vector<RiskLine> laid;
+    const float bodyW = body.Width - 28.0f;
+    for (const studio::NoticeLine& nl : studio::risk_notice_lines()) {
+        const NoticeStyle st = risk_notice_style(nl.kind);
+        const float indent = (nl.kind == 3) ? 16.0f : 0.0f;
+        const std::vector<std::wstring> rows =
+            wrap_lines(c.g, c.family, nl.text, st.px, st.weight, bodyW - indent, 64);
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const std::wstring txt = (nl.kind == 3 && r == 0) ? L"• " + rows[r] : rows[r];
+            laid.push_back({txt, nl.kind, st.lh});
+        }
+        laid.push_back({L"", 0, nl.kind == 1 ? 6.0f : 10.0f});   // 段间距
+    }
+    return laid;
+}
+
+float risk_max_scroll(const std::vector<RiskLine>& laid, const RectF& body) {
+    float totalH = 14.0f;
+    for (const RiskLine& ln : laid) totalH += ln.h;
+    return std::max(0.0f, totalH - body.Height);
+}
+} // namespace
+
+// 外壳在绘制前调用：按当前字号/宽度同步滚动上限并夹紧当前滚动量，
+// draw_risk_dialog 本身只读模型状态。
+void sync_risk_scroll(Ctx& c) {
+    if (!c.m.risk_dialog_visible) return;
+    const RectF body = risk_body_rect(c.W, c.H);
+    const float maxScroll = risk_max_scroll(risk_layout_lines(c, body), body);
+    c.m.risk_scroll_max = maxScroll;
+    if (c.m.risk_scroll < 0.0f) c.m.risk_scroll = 0.0f;
+    if (c.m.risk_scroll > maxScroll) c.m.risk_scroll = maxScroll;
+}
+
+void draw_risk_dialog(Ctx& c) {
+    if (!c.m.risk_dialog_visible) return;
+    Graphics& g = c.g;
+    SolidBrush dim(Color(150, 12, 18, 32));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
+
+    const float w = std::min(760.0f, (float)c.W - 56.0f);
+    const float cardH = std::min(588.0f, (float)c.H - 56.0f);
+    const float x = ((float)c.W - w) * 0.5f;
+    const float y = ((float)c.H - cardH) * 0.5f;
+    const RectF card(x, y, w, cardH);
+    round_fill(g, RectF(x + 5.0f, y + 7.0f, w, cardH), 16.0f, Color(60, 10, 15, 26));
+    round_fill(g, card, 16.0f, pal::card);
+    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+
+    const float ix = x + 28.0f;
+    const float iw = w - 56.0f;
+
+    // 红色警示标题
+    draw_icon(g, Icon::Warning, RectF(ix, y + 24.0f, 22.0f, 22.0f), pal::danger, 2.0f);
+    draw_text(g, c.family, L"自动弹奏 · 风险告知",
+              RectF(ix + 32.0f, y + 21.0f, iw - 140.0f, 28.0f), 17.0f, 700, pal::danger, 0, true);
+    const std::wstring ver = L"v" + studio::kAppVersion;
+    draw_text(g, c.family, ver, RectF(x + w - 28.0f - 72.0f, y + 24.0f, 72.0f, 22.0f),
+              10.5f, 500, pal::inkDim, 2);
+    divider(c, ix, ix + iw, y + 58.0f);
+
+    // ---- 正文区（裁剪 + 滚动）----
+    const RectF body = risk_body_rect(c.W, c.H);
+    const float bodyH = body.Height;
+    round_fill(g, body, 8.0f, pal::fieldBg);
+
+    // 折行与滚动上限由共享布局函数生成（外壳已先 sync_risk_scroll 同步模型，绘制保持只读）
+    const std::vector<RiskLine> laid = risk_layout_lines(c, body);
+    const float maxScroll = risk_max_scroll(laid, body);
+    const float scroll = std::max(0.0f, std::min(c.m.risk_scroll, maxScroll));
+
+    // 裁剪到正文区绘制可见行
+    Region clip(Rect((INT)body.X, (INT)body.Y, (INT)body.Width, (INT)body.Height));
+    g.SetClip(&clip);
+    float cy = body.Y + 12.0f - scroll;
+    for (const RiskLine& ln : laid) {
+        if (cy + ln.h >= body.Y && cy <= body.Y + body.Height && !ln.text.empty()) {
+            const NoticeStyle st = risk_notice_style(ln.kind);
+            draw_text(g, c.family, ln.text, RectF(body.X + 14.0f, cy, body.Width - 28.0f, ln.h),
+                      st.px, st.weight, st.col, 0, false);
+        }
+        cy += ln.h;
+    }
+    g.ResetClip();
+
+    // 滚动条（右侧）：轨道 + 滑块
+    const float sbX = body.GetRight() - 10.0f;
+    const float sbTop = body.Y + 4.0f;
+    const float sbH = body.Height - 8.0f;
+    round_fill(g, RectF(sbX, sbTop, 6.0f, sbH), 3.0f, pal::border);
+    if (maxScroll > 0.5f) {
+        const float totalH = maxScroll + bodyH;
+        const float thumbH = std::max(28.0f, sbH * (bodyH / totalH));
+        const float thumbY = sbTop + (sbH - thumbH) * (scroll / maxScroll);
+        round_fill(g, RectF(sbX, thumbY, 6.0f, thumbH), 3.0f,
+                   hovered(c, ids::kRiskScroll) ? pal::accentHover : pal::accent);
+        c.hits.push_back({ids::kRiskScroll, RectF(sbX - 6.0f, sbTop, 18.0f, sbH)});
+    }
+
+    // ---- 底部：条件提示 + 按钮 ----
+    const float by = y + cardH - 74.0f;
+    divider(c, ix, ix + iw, by - 12.0f);
+    const unsigned long long elapsed = c.now_ms > (double)c.m.risk_open_ms
+                                           ? (unsigned long long)(c.now_ms - (double)c.m.risk_open_ms)
+                                           : 0ULL;
+    const bool timeOk = elapsed >= 3000ULL;
+    const bool atBottom = c.m.risk_at_bottom();
+    const bool canAck = timeOk && atBottom;
+
+    std::wstring hint;
+    if (!atBottom && !timeOk)
+        hint = L"请向下阅读至底部，并等待 3 秒后方可确认";
+    else if (!atBottom)
+        hint = L"请向下滚动阅读至底部后再确认";
+    else if (!timeOk)
+        hint = L"请稍候 " + std::to_wstring((3000ULL - elapsed + 999ULL) / 1000ULL) + L" 秒";
+    else
+        hint = L"你已阅读全部内容，可自行决定是否开启";
+    draw_text(g, c.family, hint, RectF(ix, by, iw - 220.0f, 40.0f), 11.5f, 500,
+              canAck ? pal::success : pal::warning, 0, true);
+
+    const RectF cancelR(x + w - 28.0f - 96.0f, by, 96.0f, 40.0f);
+    button(c, ids::kRiskCancel, cancelR, L"取消", style_ghost(), 12.5f, 9.0f);
+    const RectF ackR(cancelR.X - 12.0f - 152.0f, by, 152.0f, 40.0f);
+    if (canAck) {
+        button(c, ids::kRiskAck, ackR, L"我已知晓 · 开启", style_danger(), 12.5f, 9.0f);
+    } else {
+        round_fill(g, ackR, 9.0f, pal::softBg);
+        round_stroke(g, ackR, 9.0f, pal::border, 1.0f);
+        draw_text(g, c.family, L"我已知晓 · 开启", ackR, 12.5f, 600, pal::inkDim, 1);
+    }
+}
+
+// ---------------------------------------------------------------- 启动欢迎弹窗
+void draw_welcome(Ctx& c) {
+    if (!c.m.welcome_visible) return;
+    Graphics& g = c.g;
+    SolidBrush dim(Color(170, 18, 24, 36));
+    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
+
+    const float w = std::min(560.0f, (float)c.W - 56.0f);
+    const float h = std::min(396.0f, (float)c.H - 56.0f);
+    const float x = ((float)c.W - w) * 0.5f;
+    const float y = ((float)c.H - h) * 0.5f;
+    const RectF card(x, y, w, h);
+    round_fill(g, RectF(x + 5.0f, y + 7.0f, w, h), 16.0f, Color(60, 10, 15, 26));
+    round_fill(g, card, 16.0f, pal::card);
+    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+
+    const float ix = x + 30.0f;
+    const float iw = w - 60.0f;
+
+    round_fill(g, RectF(ix, y + 24.0f, 40.0f, 40.0f), 12.0f, pal::accentSoft);
+    draw_icon(g, Icon::Music, RectF(ix + 10.0f, y + 34.0f, 20.0f, 20.0f), pal::accentText, 2.0f);
+    draw_text(g, c.family, L"xbgd-studio",
+              RectF(ix + 52.0f, y + 22.0f, iw - 52.0f, 28.0f), 19.0f, 700, pal::ink, 0, true);
+    draw_text(g, c.family, L"v" + studio::kAppVersion + L" · 本地谱面练习工具",
+              RectF(ix + 52.0f, y + 50.0f, iw - 52.0f, 18.0f), 11.5f, 400, pal::inkDim, 0, true);
+    divider(c, ix, ix + iw, y + 78.0f);
+
+    const RectF notice(ix, y + 94.0f, iw, 64.0f);
+    round_fill(g, notice, 10.0f, pal::warningSoft);
+    round_stroke(g, notice, 10.0f, rgb(240, 214, 166), 1.0f);
+    draw_text(g, c.family, L"本软件免费开源，没有付费版本，作者从未销售本软件。",
+              RectF(ix + 14.0f, y + 103.0f, iw - 28.0f, 22.0f), 11.5f, 600, pal::ink, 0, true);
+    draw_text(g, c.family, L"若为付费购买，请立即申请退款并举报卖家。",
+              RectF(ix + 14.0f, y + 128.0f, iw - 28.0f, 22.0f), 11.5f, 600, pal::ink, 0, true);
+
+    draw_text(g, c.family, L"三步上手", RectF(ix, y + 176.0f, iw, 22.0f), 13.0f, 700, pal::ink, 0);
+    const wchar_t* steps[3] = {
+        L"1. 在谱面库导入 .xbgd / MIDI，或选择已有谱面。",
+        L"2. 进入编辑器改键位、整理音符；多键折叠会生成副本。",
+        L"3. 点「开始跟弹」先对齐，再按播放键；自动弹奏需授权。",
+    };
+    for (int i = 0; i < 3; ++i)
+        draw_text(g, c.family, steps[i], RectF(ix, y + 206.0f + i * 30.0f, iw, 24.0f),
+                  12.0f, 400, pal::inkSecond, 0, true);
+    draw_text(g, c.family, L"自动弹奏需先在[设置-玩法与判定]中阅读风险告知并授权",
+              RectF(ix, y + 302.0f, iw, 18.0f), 10.5f, 400, pal::inkDim, 0, true);
+
+    divider(c, ix, ix + iw, y + h - 66.0f);
+    const float linkW = std::min(96.0f, (iw - 112.0f - 3.0f * 8.0f) / 3.0f);
+    const float linkY = y + h - 52.0f;
+    const ButtonStyle linkStyle = style_secondary();
+    button(c, ids::kWelcomeHome, RectF(ix, linkY, linkW, 36.0f),
+           L"主页", linkStyle, 13.0f, 9.0f);
+    button(c, ids::kWelcomeSponsor, RectF(ix + linkW + 8.0f, linkY, linkW, 36.0f),
+           L"赞助", linkStyle, 13.0f, 9.0f);
+    button(c, ids::kWelcomeDownload, RectF(ix + 2.0f * (linkW + 8.0f), linkY, linkW, 36.0f),
+           L"下载页", linkStyle, 13.0f, 9.0f);
+    ButtonStyle okStyle = style_primary();
+    okStyle.bg = pal::success;
+    okStyle.hover_bg = rgb(38, 140, 90);
+    okStyle.border = pal::success;
+    okStyle.text = pal::white;
+    button(c, ids::kWelcomeOk, RectF(x + w - 30.0f - 112.0f, y + h - 52.0f, 112.0f, 36.0f),
+           L"知道了", okStyle, 12.5f, 9.0f);
+}
+
+// ---------------------------------------------------------------- 外壳入口
+void draw_shell(Ctx& c) {
+    Graphics& g = c.g;
+    SolidBrush mainBrush(pal::mainBg);
+    g.FillRectangle(&mainBrush, 0.0f, 0.0f, (float)c.W, (float)c.H);
+    draw_sidebar(c);
+
+    const RectF area = content_rect(c.W, c.H);
+    const wchar_t* title = L"";
+    std::wstring sub;
+    switch (c.m.page) {
+    case Page::Library:
+        title = L"谱面选择";
+        sub = L"挑选一首谱面开始练习，或进入编辑继续打磨。";
+        break;
+    case Page::Editor: {
+        title = L"谱面编辑";
+        const ChartSummary* ed = c.m.editing_summary();
+        if (ed) {
+            std::wstring st;
+            if (c.m.editor_dirty()) st = L"  ·  未保存修改";
+            else if (ed->draft) st = L"  ·  草稿";
+            else if (!ed->chart_file.empty()) st = L"  ·  " + ed->chart_file;
+            sub = L"正在编辑：" + ed->title + st + L"；1–7 录入、Ctrl+S 保存";
+        } else {
+            sub = L"尚未选择谱面";
+        }
+        break;
+    }
+    case Page::Settings:
+        title = L"设置";
+        sub = L"玩法判定、按键绑定、目标窗口与高级选项；改动即时写入 settings.ini，下次开始跟弹生效。";
+        break;
+    }
+    draw_text(g, c.family, title, RectF(area.X, 22.0f, 420.0f, 30.0f), 22.0f, 600,
+              pal::ink, 0);
+    draw_text(g, c.family, sub, RectF(area.X, 57.0f, area.Width - 210.0f, 20.0f), 12.0f, 400,
+              pal::inkSecond, 0, true);
+
+    // 右上角状态胶囊
+    std::wstring pill = L"charts 目录 · " + std::to_wstring(c.m.charts().size()) + L" 首谱面";
+    if (c.m.page == Page::Editor) pill = L"编谱器 · 事件表";
+    else if (c.m.page == Page::Settings) pill = L"设置即时保存";
+    const float pw = text_w(g, c.family, pill, 11.0f, 500) + 36.0f;
+    const RectF pr(area.GetRight() - pw, 32.0f, pw, 28.0f);
+    round_fill(g, pr, 14.0f, pal::card);
+    round_stroke(g, pr, 14.0f, pal::border, 1.0f);
+    fill_circle(g, pr.X + 13.0f, pr.Y + 14.0f, 3.0f, pal::accent);
+    draw_text(g, c.family, pill, RectF(pr.X + 22.0f, pr.Y, pw - 26.0f, 28.0f), 11.0f, 500,
+              pal::inkSecond, 0, false);
+
+    switch (c.m.page) {
+    case Page::Library:  draw_library(c, area); break;
+    case Page::Editor:   draw_editor(c, area); break;
+    case Page::Settings: draw_settings(c, area); break;
+    }
+
+    draw_import_report(c);
+    draw_quantize_panel(c);
+    draw_fold_panel(c);
+    draw_target_picker(c);
+    draw_risk_dialog(c);
+    draw_welcome(c);
+    draw_toast(c);
+}
+
+} // namespace ui
+} // namespace studio

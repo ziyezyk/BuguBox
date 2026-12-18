@@ -1,0 +1,2222 @@
+// studio_shell.cpp —— Studio 主界面窗口外壳、消息循环与交互分发
+//
+// 负责：普通 Win32 窗口（可缩放/可拖动）、GDI+ 双缓冲绘制、鼠标命中与悬停、
+// 双击/键盘/搜索输入、toast 与预览播放计时。页面布局全部在 studio_pages.cpp。
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <commdlg.h>
+#include "studio_ui.h"
+#include "studio_ui_internal.h"
+#include "settings_store.h"
+#include "preview_audio.h"
+#include "key_fold.h"
+#include "target_finder.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <memory>
+#include <vector>
+
+using namespace Gdiplus;
+
+namespace studio {
+namespace {
+
+using ui::Ctx;
+using ui::Hit;
+using ui::RectF;
+
+constexpr UINT_PTR kTimerId = 1;
+constexpr UINT kTimerMs = 50;
+
+bool starts_with(const std::wstring& s, const wchar_t* prefix) {
+    const size_t n = wcslen(prefix);
+    return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+
+// 取动态 id 里 prefix 后的十进制下标；前缀长度自动计算，非纯数字/空/过大返回 -1。
+int id_number(const std::wstring& id, const wchar_t* prefix) {
+    const size_t n = wcslen(prefix);
+    if (id.size() <= n || id.compare(0, n, prefix) != 0) return -1;
+    int v = 0;
+    for (size_t i = n; i < id.size(); ++i) {
+        const wchar_t ch = id[i];
+        if (ch < L'0' || ch > L'9') return -1;
+        const int d = static_cast<int>(ch - L'0');
+        if (v > (100000000 - d) / 10) return -1;
+        v = v * 10 + d;
+    }
+    return v;
+}
+
+std::wstring module_dir() {
+    wchar_t exe[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return L".";
+    std::wstring dir(exe);
+    const size_t slash = dir.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring(L".") : dir.substr(0, slash);
+}
+
+bool path_exists(const std::wstring& p) {
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// 软件图标：圆角蓝底 + 白色音符，窗口标题栏与任务栏共用。
+HICON make_note_icon() {
+    constexpr int S = 32;
+    Bitmap bmp(S, S, PixelFormat32bppARGB);
+    Graphics g(&bmp);
+    g.SetSmoothingMode(SmoothingModeHighQuality);
+    g.Clear(Color(0, 0, 0, 0));
+    ui::round_fill(g, RectF(1.0f, 1.0f, 30.0f, 30.0f), 7.0f, ui::pal::accent);
+
+    SolidBrush white(Color(255, 255, 255, 255));
+    g.FillEllipse(&white, 8.0f, 19.0f, 10.0f, 7.0f);
+    g.FillRectangle(&white, 16.0f, 7.0f, 3.0f, 14.0f);
+    GraphicsPath flag;
+    flag.AddLine(19.0f, 7.0f, 27.0f, 10.0f);
+    flag.AddLine(27.0f, 10.0f, 27.0f, 14.0f);
+    flag.AddLine(27.0f, 14.0f, 19.0f, 11.0f);
+    flag.CloseFigure();
+    g.FillPath(&white, &flag);
+
+    HBITMAP colorBmp = nullptr;
+    bmp.GetHBITMAP(Color(0, 0, 0, 0), &colorBmp);
+    HBITMAP maskBmp = CreateBitmap(S, S, 1, 1, nullptr);
+    std::vector<BYTE> zeros((((S + 31) / 32) * 4) * S, 0);
+    SetBitmapBits(maskBmp, static_cast<DWORD>(zeros.size()), zeros.data());
+
+    ICONINFO info{};
+    info.fIcon = TRUE;
+    info.xHotspot = S / 2;
+    info.yHotspot = S / 2;
+    info.hbmColor = colorBmp;
+    info.hbmMask = maskBmp;
+    HICON icon = CreateIconIndirect(&info);
+    DeleteObject(colorBmp);
+    DeleteObject(maskBmp);
+    return icon;
+}
+
+struct WaitChild {
+    HANDLE proc = nullptr;
+    HWND   hwnd = nullptr;
+};
+
+// 跟弹层退出后通知主窗口恢复（用户自己提前恢复的不抢焦点）
+DWORD WINAPI wait_child_thread(LPVOID param) {
+    WaitChild* w = reinterpret_cast<WaitChild*>(param);
+    WaitForSingleObject(w->proc, INFINITE);
+    CloseHandle(w->proc);
+    if (IsWindow(w->hwnd)) PostMessageW(w->hwnd, WM_APP + 1, 0, 0);
+    delete w;
+    return 0;
+}
+
+struct Shell {
+    HWND hwnd = nullptr;
+    bool no_elevate_overlay = false;   // --studio-no-elevate：跟弹层以普通权限启动（不弹 UAC，验证画面用）
+    DWORD spawn_error = 0;
+    HDC mem_dc = nullptr;
+    HBITMAP mem_bmp = nullptr;
+    HBITMAP old_bmp = nullptr;
+    int bw = 0, bh = 0;
+
+    FontFamily* family = nullptr;
+    StudioModel model;
+    std::vector<Hit> hits;
+    std::wstring hover;
+    bool tracking_mouse = false;
+    bool search_focus = false;
+
+    std::wstring base_dir;    // 程序目录（charts\ 与 settings.ini 所在）
+    std::wstring ini_path;    // 程序目录 settings.ini
+    ManualAlign manual_align; // [align] 手动对齐档案：主界面只负责原样带着，不在这里改
+    int  capture_idx = -1;    // 按键绑定页正在等待新按键的项；-1 = 未在改键
+    bool ctrl_down = false;   // 自行跟踪 Ctrl / Shift：测试投递的 WM_KEYDOWN 也能触发组合键
+    bool shift_down = false;
+
+    ULONGLONG toast_until = 0;
+    ULONGLONG last_tick = 0;
+    int caret_phase = 0;
+    xg::PreviewAudio preview_audio;   // 预览播放音（系统 MIDI 钢琴音色，不可用时回退内置合成器）
+
+    // ---- 编辑器预览交互（进度条拖动 / 右侧面板分隔条 / 事件表滚动条拖动） ----
+    int   drag_mode = 0;          // 0 无，1 进度条，3 面板分隔条
+    bool  seek_resume_play = false;
+    RectF seek_rect;
+    float split_work_y = 0.0f;
+    float split_work_h = 1.0f;
+    bool  editor_sb_drag = false;
+    RectF editor_sb_track_rect;   // 事件表滚动条轨道命中矩形（绘制时由页面登记）
+    bool  library_sb_drag = false;
+    RectF library_sb_track_rect;  // 曲库列表滚动条轨道命中矩形（绘制时由页面登记）
+
+    // ---- 风险告知弹窗滚动条拖动----
+    bool  risk_drag = false;
+    RectF risk_track_rect;   // 滚动条轨道命中矩形（绘制时由页面登记）
+    int   risk_last_sec = -1;
+    bool  risk_was_ready = false;
+
+
+    // ---- 按键记录：真实键盘按下 / 松开的 QPC 时刻（模型只持有展示状态） ----
+    struct RecLane {
+        bool    down = false;
+        int64_t down_us = 0;
+        int     seq = 0;
+    };
+    struct RecNote {
+        int     lane = 0;
+        int64_t at_us = 0;
+        int64_t off_us = 0;
+        int     seq = 0;
+    };
+    RecLane rec_lanes[7]{};
+    std::vector<RecNote> rec_raw;
+    LARGE_INTEGER rec_freq{};
+    LARGE_INTEGER rec_t0{};
+    bool rec_anchor = false;
+    int  rec_seq = 0;
+
+    // ---- 曲库与编辑页 ----
+    void load_library() {
+        base_dir = module_dir();
+        model.set_base_dir(base_dir);
+        model.clear_library();
+        std::vector<std::wstring> names;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((base_dir + L"\\charts\\*.xbgd").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        std::sort(names.begin(), names.end());
+        for (const std::wstring& n : names) {
+            const std::wstring rel = L"charts\\" + n;
+            std::string text;
+            if (xg::file_read_all(base_dir + L"\\" + rel, text))
+                model.add_chart_from_text(rel, text);
+        }
+    }
+
+    int rows_visible() const {
+        RECT rc{};
+        if (!hwnd || !GetClientRect(hwnd, &rc)) return 8;
+        return ui::editor_rows_visible(rc.bottom - rc.top);
+    }
+
+    bool save_editor() {
+        std::wstring msg, err;
+        if (model.editor_save(&msg, &err)) {
+            model.editor_ensure_visible(rows_visible());
+            notify(msg);
+            return true;
+        }
+        model.editor_ensure_visible(rows_visible());
+        notify(err);
+        return false;
+    }
+
+    // 离开编辑页 / 关闭窗口前的未保存拦截：是=保存并离开，否=放弃修改，取消=留下
+    bool maybe_leave_editor() {
+        if (model.recording) rec_finish();   // 录制先落盘，再走未保存拦截
+        if (model.page != Page::Editor || !model.editor_dirty()) return true;
+        if (model.preview_playing) stop_preview_audio();   // 模态框期间不让声音继续跑
+        const int r = MessageBoxW(
+            hwnd,
+            L"当前谱面有未保存的修改。\n\n是：保存并离开\n否：放弃修改离开\n取消：继续编辑",
+            L"谱面编辑", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDYES) return save_editor();
+        if (r == IDNO) {
+            model.editor_reload();
+            return true;
+        }
+        return false;
+    }
+
+    // 折叠转换前处理未保存修改：转换会复制内存谱面并切到新副本，不能让原谱的
+    // 未保存修改被静默搁置。是=保存原谱后转换；否=放弃修改重载磁盘版本再转换；
+    // 取消=留在编辑器继续编辑。
+    bool confirm_fold_convert() {
+        if (model.recording) rec_finish();
+        if (model.page != Page::Editor || !model.editor_dirty()) return true;
+        if (model.preview_playing) stop_preview_audio();
+        const int r = MessageBoxW(
+            hwnd,
+            L"当前谱面有未保存的修改。\n\n是：保存原谱后再转换\n否：放弃修改并转换\n取消：继续编辑",
+            L"折叠转换", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (r == IDYES) return save_editor();
+        if (r == IDNO) {
+            model.editor_reload();
+            return true;
+        }
+        return false;
+    }
+
+    // 停止预览与声音（保留播放头位置；手动停止 / 离开页面 / 改谱前调用）
+    void stop_preview_audio() {
+        preview_audio.stop();
+        model.preview_playing = false;
+    }
+
+    // 选中行 / 滚轮定位等会改 preview_pos 的操作：正在播时先暂停，避免画面与声音脱节
+    void pause_preview_for_seek() {
+        if (model.preview_playing || preview_audio.playing()) stop_preview_audio();
+    }
+
+    // 应用量化选项：改谱前先停声，面板关闭，结果走 toast
+    void apply_quantize() {
+        model.quantize_panel_visible = false;
+        if (model.preview_playing) stop_preview_audio();
+        model.preview_pos = 0.0;
+        const std::wstring msg =
+            model.editor_quantize_ex(model.quantize_grid, model.quantize_strength, rows_visible());
+        if (!msg.empty()) notify(msg);
+    }
+
+    // 从谱面比例 pos 开始（或继续）预览：音频同步从同一时刻起播
+    bool start_preview_at(double pos) {
+        if (!model.editor_loaded() || model.editor_chart().notes.empty()) {
+            notify(L"还没有音符可预览");
+            return false;
+        }
+        const xg::Chart& ch = model.editor_chart();
+        const int64_t total_us = xg::effective_lead_us(ch) + ch.end_us();
+        if (total_us <= 50000) {
+            notify(L"还没有音符可预览");
+            return false;
+        }
+        if (pos < 0.0) pos = 0.0;
+        if (pos >= 1.0) pos = 0.0;   // 已播完后再按播放：从头开始
+        int64_t start_us = (int64_t)std::llround(pos * (double)total_us);
+        if (start_us >= total_us) {
+            pos = 0.0;
+            start_us = 0;
+        }
+        std::wstring err;
+        if (!preview_audio.start(xg::preview_audio_notes(ch), &err,
+                                 xg::PreviewAudioBackend::Auto, start_us)) {
+            notify(L"预览音频不可用：" + err + L"（本次仅显示播放头）");
+        }
+        model.preview_playing = true;
+        model.preview_pos = pos;
+        last_tick = GetTickCount64();
+        invalidate();
+        return true;
+    }
+
+    // 播放 / 暂停 / 继续：暂停保留位置；中途再按从暂停处继续，已到结尾则从头
+    void toggle_preview() {
+        if (!model.editor_loaded() || model.editor_chart().notes.empty()) {
+            notify(L"还没有音符可预览");
+            return;
+        }
+        if (model.preview_playing) {
+            preview_audio.stop();
+            model.preview_playing = false;
+            invalidate();
+            return;
+        }
+        double pos = model.preview_pos;
+        if (!(pos > 0.0 && pos < 1.0)) pos = 0.0;
+        start_preview_at(pos);
+    }
+
+    // ---- 按键记录（F2 / 工具栏按钮）：录下按键与真实时长、间隔 ----
+    static int lane_for_rec_key(int vk) {
+        if (vk >= '1' && vk <= '7') return vk - '1';
+        if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD7) return vk - VK_NUMPAD1;
+        switch (vk) {
+        case 'A': return 0;
+        case 'S': return 1;
+        case 'D': return 2;
+        case 'F': return 3;
+        case 'J': return 4;
+        case 'K': return 5;
+        case 'L': return 6;
+        default: return -1;
+        }
+    }
+
+    int64_t rec_now_us() const {
+        if (!rec_anchor || rec_freq.QuadPart <= 0) return 0;
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const double us = (double)(now.QuadPart - rec_t0.QuadPart) * 1000000.0 /
+                          (double)rec_freq.QuadPart;
+        return us > 0.0 ? (int64_t)us : 0;
+    }
+
+    void rec_clear_runtime() {
+        rec_raw.clear();
+        for (auto& l : rec_lanes) l = RecLane{};
+        rec_anchor = false;
+        rec_seq = 0;
+        model.recording = false;
+        model.record_notes = 0;
+        model.record_held = 0;
+        model.record_elapsed_ms = 0;
+    }
+
+    bool rec_begin() {
+        if (!model.editor_loaded()) {
+            notify(L"请先打开或新建谱面，再开始按键记录");
+            return false;
+        }
+        if (model.editor_is_folded()) {
+            notify(L"折叠谱不提供按键记录；录入音符请到 7 键谱面，折叠谱只调整显示轨与合并组");
+            return false;
+        }
+        if (model.recording) return false;
+        model.editor_input_cancel();
+        if (model.preview_playing || preview_audio.playing()) {
+            preview_audio.stop();
+            model.preview_playing = false;
+        }
+        rec_clear_runtime();
+        QueryPerformanceFrequency(&rec_freq);
+        model.recording = true;
+        notify(L"按键记录开始（写入到选中音符之后）：按 1–7 或 A S D F J K L，Esc / F2 结束");
+        invalidate();
+        return true;
+    }
+
+    bool rec_key_down(int vk) {
+        if (!model.recording) return false;
+        if (vk == VK_ESCAPE || vk == keys::kF2) {
+            rec_finish();
+            return true;
+        }
+        if (ctrl_down || shift_down) return true;   // 组合键不录入
+        const int lane = lane_for_rec_key(vk);
+        if (lane < 0) return true;                   // 记录期间吞掉其余键，避免误改谱
+        RecLane& l = rec_lanes[lane];
+        if (l.down) return true;                     // Windows 长按自动重复，不算新音
+        if (!rec_anchor) {
+            QueryPerformanceCounter(&rec_t0);
+            rec_anchor = true;
+        }
+        l.down = true;
+        l.down_us = rec_now_us();
+        l.seq = ++rec_seq;
+        model.record_held |= (1 << lane);
+        invalidate();
+        return true;
+    }
+
+    bool rec_key_up(int vk) {
+        if (!model.recording) return false;
+        const int lane = lane_for_rec_key(vk);
+        if (lane < 0) return true;
+        RecLane& l = rec_lanes[lane];
+        if (!l.down) return true;
+        const int64_t off = rec_now_us();
+        rec_raw.push_back({lane, l.down_us, std::max(l.down_us, off), l.seq});
+        l.down = false;
+        model.record_held &= ~(1 << lane);
+        model.record_notes = (int)rec_raw.size();
+        invalidate();
+        return true;
+    }
+
+    void rec_tick() {
+        if (!model.recording) return;
+        model.record_elapsed_ms = (int)std::max<int64_t>(0, rec_now_us() / 1000);
+        model.record_notes = (int)rec_raw.size();
+    }
+
+    void rec_finish() {
+        if (!model.recording) return;
+        if (rec_anchor) {
+            const int64_t end_us = rec_now_us();
+            for (int lane = 0; lane < 7; ++lane) {
+                RecLane& l = rec_lanes[lane];
+                if (!l.down) continue;
+                rec_raw.push_back({lane, l.down_us, std::max(l.down_us, end_us), l.seq});
+                l.down = false;
+            }
+        }
+        std::stable_sort(rec_raw.begin(), rec_raw.end(), [](const RecNote& a, const RecNote& b) {
+            if (a.at_us != b.at_us) return a.at_us < b.at_us;
+            return a.seq < b.seq;
+        });
+        std::vector<xg::Note> notes;
+        notes.reserve(rec_raw.size());
+        for (const RecNote& r : rec_raw) {
+            xg::Note n;
+            n.lane = r.lane;
+            n.at = std::max<int64_t>(0, r.at_us);
+            n.hold = std::max<int64_t>(20000, r.off_us - r.at_us);
+            notes.push_back(n);
+        }
+        // .xbgd 事件序列是单线的：同时 / 重叠按住要截到下一音前，保证保存通过校验
+        int trimmed = 0;
+        constexpr int64_t kMinStepUs = 20000;
+        for (size_t i = 0; i < notes.size(); ++i) {
+            if (i > 0 && notes[i].at < notes[i - 1].at + kMinStepUs)
+                notes[i].at = notes[i - 1].at + kMinStepUs;
+            if (i + 1 < notes.size()) {
+                const int64_t room = notes[i + 1].at - notes[i].at;
+                if (notes[i].hold > room) {
+                    notes[i].hold = room;
+                    ++trimmed;
+                }
+            }
+        }
+        rec_clear_runtime();
+        const std::wstring msg = model.editor_apply_recording(notes, trimmed, rows_visible());
+        if (!msg.empty()) notify(msg);
+        invalidate();
+    }
+
+    // ---- 预览交互：拖动进度条 / 平移缩放后的轨道 / 拖动右侧分隔条 ----
+    RectF find_hit_rect(const std::wstring& id) const {
+        for (const Hit& h : hits) {
+            if (h.id == id) return h.rect;
+        }
+        return RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    void editor_work_area(float& y, float& h) const {
+        RECT rc{};
+        if (!hwnd || !GetClientRect(hwnd, &rc)) {
+            y = 0.0f;
+            h = 1.0f;
+            return;
+        }
+        const RectF area = ui::content_rect(rc.right, rc.bottom);
+        y = area.Y + 62.0f;
+        h = std::max(120.0f, area.GetBottom() - y - 28.0f);
+    }
+
+    void preview_begin_seek(int mx) {
+        const RectF r = find_hit_rect(ui::ids::kEditorSeek);
+        if (r.Width <= 0.0f) return;
+        seek_rect = r;
+        drag_mode = 1;
+        seek_resume_play = model.preview_playing;
+        if (model.preview_playing || preview_audio.playing()) {
+            preview_audio.stop();   // 拖动过程中先停声（含刚播完的 MIDI 尾音），松手后按新位置续播
+        }
+        model.preview_playing = false;
+        preview_seek_to_x(mx);
+    }
+
+    void preview_seek_to_x(int mx) {
+        if (seek_rect.Width <= 0.0f) return;
+        double frac = ((double)mx - (double)seek_rect.X) / (double)seek_rect.Width;
+        frac = std::max(0.0, std::min(1.0, frac));
+        model.preview_pos = frac;
+        invalidate();
+    }
+
+    void split_begin(int my) {
+        editor_work_area(split_work_y, split_work_h);
+        drag_mode = 3;
+        split_apply(my);
+    }
+
+    void split_apply(int my) {
+        if (split_work_h <= 1.0f) return;
+        double ratio = ((double)my - (double)split_work_y) / (double)split_work_h;
+        const double min_r = (double)ui::kEditorMinPrevH / (double)split_work_h;
+        const double max_r =
+            1.0 - (double)(ui::kEditorRightGap + ui::kEditorMinInfoH) / (double)split_work_h;
+        if (max_r >= min_r) ratio = std::max(min_r, std::min(max_r, ratio));
+        else ratio = 0.5;
+        model.preview_panel_ratio = ratio;
+        invalidate();
+    }
+
+    void end_preview_drag(bool resume_seek) {
+        const int mode = drag_mode;
+        drag_mode = 0;
+        if (mode == 1) {
+            const bool was = seek_resume_play;
+            seek_resume_play = false;
+            if (resume_seek && was) {
+                if (model.preview_pos >= 0.9995) model.preview_pos = 1.0;
+                else start_preview_at(model.preview_pos);
+            }
+        }
+        invalidate();
+    }
+
+    const wchar_t* cursor_for_id(const std::wstring& id) const {
+        if (drag_mode == 1) return IDC_HAND;
+        if (drag_mode == 3) return IDC_SIZENS;
+        if (id == ui::ids::kEditorSplit || id == ui::ids::kEditorScroll || id == ui::ids::kLibScroll) return IDC_SIZENS;
+        return id.empty() ? IDC_ARROW : IDC_HAND;
+    }
+
+    // ---- 导入谱面（.xbgd / .mid / .midi） ----
+    bool copy_text_to_clipboard(const std::wstring& text) {
+        if (!OpenClipboard(hwnd)) return false;
+        EmptyClipboard();
+        const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        bool ok = false;
+        if (mem) {
+            void* p = GlobalLock(mem);
+            if (p) {
+                std::memcpy(p, text.c_str(), bytes);
+                GlobalUnlock(mem);
+                if (SetClipboardData(CF_UNICODETEXT, mem)) {
+                    mem = nullptr;          // 所有权交给剪贴板
+                    ok = true;
+                }
+            }
+            if (mem) GlobalFree(mem);
+        }
+        CloseClipboard();
+        return ok;
+    }
+
+    bool clipboard_text(std::wstring* out) const {
+        if (!out || !OpenClipboard(hwnd)) return false;
+        bool ok = false;
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+            if (const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+                *out = p;
+                GlobalUnlock(h);
+                ok = true;
+            }
+        }
+        CloseClipboard();
+        return ok;
+    }
+
+    void copy_import_report() {
+        ImportOutcome::Report& rep = model.import_report;
+        if (!rep.visible) return;
+        if (copy_text_to_clipboard(rep.report_all)) {
+            rep.copied = true;
+            if (rep.total > 0)
+                notify(L"错误清单已复制到剪贴板（" + std::to_wstring(rep.total) + L" 个违规音符）");
+            else
+                notify(L"错误清单已复制到剪贴板");
+        } else {
+            notify(L"复制失败：无法打开剪贴板");
+        }
+        invalidate();
+    }
+
+    void dismiss_import_report() {
+        if (!model.import_report.visible) return;
+        model.import_report = ImportOutcome::Report{};
+        invalidate();
+    }
+
+    void do_import_file(const std::wstring& path) {
+        const ImportOutcome r = model.import_chart_file(path);
+        search_focus = false;
+        capture_idx = -1;
+        if (!r.ok) {
+            model.import_report = r.report;     // 模态清单面板
+            invalidate();
+            return;
+        }
+        // 成功导入但带提示（如多段变速 MIDI）：保留提示面板，不只靠短 toast
+        model.import_report = r.report.visible ? r.report : ImportOutcome::Report{};
+        std::wstring msg;
+        if (r.midi)
+            msg = L"已导入 MIDI：" + r.rel_path + L"（" + std::to_wstring(r.note_count) +
+                  L" 个音符 · " + std::to_wstring(r.bpm) + L" BPM）";
+        else if (r.existed)
+            msg = L"已在曲库：" + r.title + L"（" + std::to_wstring(r.note_count) +
+                  L" 个音符，已选中）";
+        else
+            msg = L"已导入谱面：" + r.rel_path + L"（" + std::to_wstring(r.note_count) +
+                  L" 个音符）";
+        notify(msg);
+        invalidate();
+    }
+
+    void on_drop_files(HDROP hd) {
+        const UINT n = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
+        int ok_count = 0;
+        bool failed = false;
+        bool has_warning = false;
+        ImportOutcome::Report first_warning;
+        std::wstring last_rel;
+        for (UINT i = 0; i < n; ++i) {
+            wchar_t buf[1024] = {};
+            if (!DragQueryFileW(hd, i, buf, 1024)) continue;
+            const ImportOutcome r = model.import_chart_file(buf);
+            if (!r.ok) {
+                if (!failed) {
+                    model.import_report = r.report;
+                    failed = true;
+                }
+            } else {
+                ++ok_count;
+                last_rel = r.rel_path;
+                if (!has_warning && r.report.visible) {
+                    first_warning = r.report;
+                    has_warning = true;
+                }
+            }
+        }
+        DragFinish(hd);
+        search_focus = false;
+        capture_idx = -1;
+        if (!failed && ok_count > 0) {
+            model.import_report = has_warning ? first_warning : ImportOutcome::Report{};
+            if (ok_count == 1) notify(L"已导入谱面：" + last_rel);
+            else notify(L"已导入 " + std::to_wstring(ok_count) + L" 个谱面（charts 目录）");
+        }
+        invalidate();
+    }
+
+    void open_import_dialog() {
+        wchar_t file[MAX_PATH] = {};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter =
+            L"谱面文件 (*.xbgd;*.mid;*.midi)\0*.xbgd;*.mid;*.midi\0"
+            L"xbgd 谱面 (*.xbgd)\0*.xbgd\0"
+            L"MIDI 文件 (*.mid;*.midi)\0*.mid;*.midi\0"
+            L"所有文件 (*.*)\0*.*\0";
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrTitle = L"导入谱面（.xbgd / .mid / .midi）";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+        if (!GetOpenFileNameW(&ofn)) return;      // 取消 / 关闭对话框
+        do_import_file(file);
+    }
+
+    // ---- settings.ini ----
+    void load_settings() {
+        SettingsState s = model.settings;
+        KeyBindings kb = model.keys;
+        ManualAlign ma;
+        if (studio::load_settings_ini(ini_path, s, kb, ma)) {
+            model.settings = s;
+            if (key_bindings_valid(kb)) model.keys = kb;   // 手改坏了键位就退回默认
+            manual_align = ma;
+            model.align_profile = ma;                      // 设置页对齐档案展示
+        }
+    }
+
+    bool save_settings() {
+        return studio::save_settings_ini(ini_path, model.settings, model.keys, manual_align);
+    }
+
+    // 改完设置：落盘并提示；写失败时不假装成功
+    void commit(const std::wstring& msg) {
+        if (save_settings()) notify(msg);
+        else notify(L"设置保存失败：无法写入 settings.ini（改动仅本次运行有效）");
+    }
+
+    // ---- 目标窗口与对齐 ----
+    void open_target_picker() {
+        const std::vector<tf::WindowInfo> wins = tf::enum_windows(hwnd);  // 排除自己
+        model.window_picks.clear();
+        for (size_t i = 0; i < wins.size(); ++i) {
+            const tf::WindowInfo& w = wins[i];
+            WindowPickItem it;
+            it.slot = (int)i;
+            it.title = w.title; it.cls = w.cls; it.exe = w.exe;
+            it.w = w.w; it.h = w.h; it.foreground = w.foreground;
+            model.window_picks.push_back(it);
+        }
+        model.target_picker_visible = true;
+        invalidate();
+    }
+
+    // ---- 自动弹奏授权----
+    static std::wstring today_wstring() {
+        const std::time_t now = std::time(nullptr);
+        std::tm lt{};
+        localtime_s(&lt, &now);
+        wchar_t buf[16] = {};
+        swprintf(buf, 16, L"%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+        return buf;
+    }
+    void grant_auto_play() {
+        model.settings.auto_play = true;
+        model.settings.consent.granted = true;
+        model.settings.consent.date = today_wstring();
+        model.settings.consent.version = studio::kAppVersion;
+        model.settings.consent.doc_hash = studio::kRiskDocHash;
+        commit(L"自动弹奏已开启 · 风险告知已留痕（下次开始跟弹生效）");
+    }
+    void revoke_auto_play() {
+        model.settings.auto_play = false;
+        model.settings.consent = studio::AutoPlayConsent{};
+        commit(L"已撤销自动弹奏授权 · 留痕已清除");
+    }
+
+    void add_target(const studio::TargetEntry& t) {
+        if (!target_entry_valid(t)) { notify(L"该窗口取不到 exe / 标题 / 类名，无法加入"); return; }
+        // 去重：exe 相同即视为同一个（其次 title 相同）
+        for (const auto& e : model.settings.targets) {
+            if (!t.exe.empty() && e.exe == t.exe) { notify(L"目标已在列表里（exe 相同）"); return; }
+            if (t.exe.empty() && !t.title.empty() && e.title == t.title) {
+                notify(L"目标已在列表里（标题相同）"); return;
+            }
+        }
+        model.settings.targets.push_back(t);
+        model.target_picker_visible = false;
+        commit(L"已添加目标：" + (t.name.empty() ? t.exe : t.name) + L"（下次开始跟弹生效）");
+    }
+
+    // 立即重新对齐：最小化自己 → 抓目标窗口一帧实测几何 → 恢复。
+    // 主界面是普通窗口，抓屏会把它一起抓进去，所以必须先最小化；不启动跟弹层。
+    void do_measure() {
+        MeasureResult& mr = model.measure_result;
+        mr = MeasureResult{};
+        mr.done = true;
+
+        ShowWindow(hwnd, SW_MINIMIZE);
+        UpdateWindow(hwnd);
+        Sleep(220);                       // 等最小化动画，避免抓到主界面
+
+        tf::TargetGeom gg;
+        bool by_config = false;
+        std::string why;
+        const bool ok = tf::measure(&gg, &why, model.settings.targets, &by_config, nullptr);
+        ShowWindow(hwnd, SW_RESTORE);
+
+        if (!ok) {
+            mr.ok = false;
+            mr.message = xg::from_u8(why.empty() ? std::string("实测失败") : why);
+            notify(L"抓屏实测失败：" + mr.message);
+            invalidate();
+            return;
+        }
+        mr.ok = true;
+        mr.by_config = by_config;
+        mr.client_w = gg.w; mr.client_h = gg.h;
+        mr.cx0 = gg.cx0; mr.cy = gg.cy; mr.spacing = gg.spacing; mr.key_r = gg.key_r;
+        // 记录命中的窗口名（供展示 / 存档）
+        const HWND h = (HWND)gg.hwnd;
+        wchar_t buf[256] = {};
+        GetWindowTextW(h, buf, 256);
+        mr.title = buf;
+        GetClassNameW(h, buf, 256);
+        mr.cls = buf;    // 类名：exe 难取时识别/展示兜底
+        notify(L"实测完成：键帽 x=" + std::to_wstring((int)gg.cx0) +
+               L" y=" + std::to_wstring((int)gg.cy) +
+               L"（点「保存为对齐档」写入 settings.ini）");
+        invalidate();
+    }
+
+    void save_measure() {
+        const MeasureResult& mr = model.measure_result;
+        if (!mr.done || !mr.ok) { notify(L"没有成功的实测结果可保存"); return; }
+        ManualAlign ma;
+        ma.valid = true;
+        ma.client_w = mr.client_w; ma.client_h = mr.client_h;
+        ma.cx0 = mr.cx0; ma.cy = mr.cy; ma.spacing = mr.spacing; ma.key_r = mr.key_r;
+        if (!studio::manual_align_valid(ma)) { notify(L"实测几何不合法，未保存"); return; }
+        manual_align = ma;
+        model.align_profile = ma;
+        commit(L"对齐档已保存：" + std::to_wstring(ma.client_w) + L"×" +
+               std::to_wstring(ma.client_h) + L" 客户区");
+    }
+
+    // ---- 画布 ----
+    void release_surface() {
+        if (mem_dc) {
+            if (old_bmp) SelectObject(mem_dc, old_bmp);
+            if (mem_bmp) DeleteObject(mem_bmp);
+            DeleteDC(mem_dc);
+        }
+        mem_dc = nullptr;
+        mem_bmp = nullptr;
+        old_bmp = nullptr;
+        bw = bh = 0;
+    }
+
+    bool ensure_surface(HDC ref, int w, int h) {
+        if (mem_dc && w == bw && h == bh) return true;
+        release_surface();
+        mem_dc = CreateCompatibleDC(ref);
+        if (!mem_dc) return false;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        mem_bmp = CreateDIBSection(mem_dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!mem_bmp) {
+            DeleteDC(mem_dc);
+            mem_dc = nullptr;
+            return false;
+        }
+        old_bmp = (HBITMAP)SelectObject(mem_dc, mem_bmp);
+        bw = w;
+        bh = h;
+        return true;
+    }
+
+    void paint(HDC dc, int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        if (!ensure_surface(dc, w, h)) return;
+        Graphics g(mem_dc);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        hits.clear();
+        Ctx c{g, *family, model, w, h, hover, search_focus, hits, (double)GetTickCount64(),
+              capture_idx};
+        ui::sync_risk_scroll(c);   // 风险告知滚动上限先同步，绘制函数保持只读
+        ui::draw_shell(c);
+        BitBlt(dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+    }
+
+    // ---- 提示与命中 ----
+    void notify(const std::wstring& text) {
+        model.notify(text);
+        toast_until = GetTickCount64() + 2400;
+    }
+
+    std::wstring hit_at(int x, int y) {
+        for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+            if (model.welcome_visible && !starts_with(it->id, ui::ids::kWelcomePrefix)) continue;
+            if (model.import_report.visible && !starts_with(it->id, ui::ids::kImportPrefix)) continue;
+            if (model.quantize_panel_visible && !starts_with(it->id, ui::ids::kQuantPrefix)) continue;
+            if (model.fold_panel_visible && !starts_with(it->id, ui::ids::kFoldPrefix)) continue;
+            if (model.target_picker_visible && !starts_with(it->id, ui::ids::kPickPrefix)) continue;
+            if (model.risk_dialog_visible && !starts_with(it->id, ui::ids::kRiskPrefix)) continue;
+            const RectF& r = it->rect;
+            if ((float)x >= r.X && (float)x < r.X + r.Width &&
+                (float)y >= r.Y && (float)y < r.Y + r.Height) {
+                if (it->id == ui::ids::kRiskScroll) risk_track_rect = r;   // 拖动换算用
+                if (it->id == ui::ids::kEditorScroll) editor_sb_track_rect = r;
+                if (it->id == ui::ids::kLibScroll) library_sb_track_rect = r;
+                return it->id;
+            }
+        }
+        return L"";
+    }
+
+    // 把滚动条轨道上的鼠标 y 换算成正文滚动像素
+    void risk_scroll_to_y(int my) {
+        if (!risk_drag) return;
+        const float h = risk_track_rect.Height > 1.0f ? risk_track_rect.Height : 1.0f;
+        float ratio = ((float)my - risk_track_rect.Y) / h;
+        ratio = std::max(0.0f, std::min(1.0f, ratio));
+        model.risk_scroll = ratio * model.risk_scroll_max;
+        invalidate();
+    }
+
+    // 事件表滚动条：按滑块中心跟随鼠标 y 换算首行，支持拖动快速滑动
+    void editor_scroll_to_y(int my) {
+        if (!editor_sb_drag) return;
+        const int total = (int)model.editor_view_rows().size();
+        const int rows = rows_visible();
+        const int maxScroll = std::max(0, total - rows);
+        if (maxScroll <= 0) return;
+        const float trackY = editor_sb_track_rect.Y;
+        const float trackH = editor_sb_track_rect.Height > 1.0f ? editor_sb_track_rect.Height : 1.0f;
+        const float thumbH =
+            std::min(trackH, std::max(24.0f, trackH * (float)rows / (float)std::max(1, total)));
+        const float travel = std::max(1.0f, trackH - thumbH);
+        float ratio = ((float)my - trackY - thumbH * 0.5f) / travel;
+        ratio = std::max(0.0f, std::min(1.0f, ratio));
+        model.editor_scroll = (int)std::lround(ratio * (double)maxScroll);
+        invalidate();
+    }
+
+    // ---- 曲库列表滚动（滚轮 / 滚动条拖动 / 键盘选中项保持可见） ----
+    // 列表行高 64、行距 70，可视区矩形由绘制时登记的 lib.list 命中项给出。
+    void library_metrics(float& viewH, float& maxScroll) const {
+        const RectF r = find_hit_rect(ui::ids::kLibList);
+        viewH = r.Height > 1.0f ? r.Height : 1.0f;
+        const int total = (int)model.visible().size();
+        const float contentH = total > 0 ? (float)(total - 1) * 70.0f + 64.0f : 0.0f;
+        maxScroll = std::max(0.0f, contentH - viewH);
+    }
+
+    void library_scroll_clamp() {
+        float viewH = 1.0f, maxScroll = 0.0f;
+        library_metrics(viewH, maxScroll);
+        if (model.library_scroll < 0.0) model.library_scroll = 0.0;
+        if (model.library_scroll > (double)maxScroll) model.library_scroll = (double)maxScroll;
+    }
+
+    void library_scroll_by(double delta) {
+        model.library_scroll += delta;
+        library_scroll_clamp();
+        invalidate();
+    }
+
+    // 曲库滚动条：按滑块中心跟随鼠标 y 换算滚动偏移，支持拖动快速滑动
+    void library_scroll_to_y(int my) {
+        if (!library_sb_drag) return;
+        float viewH = 1.0f, maxScroll = 0.0f;
+        library_metrics(viewH, maxScroll);
+        if (maxScroll <= 0.0f) return;
+        const int total = (int)model.visible().size();
+        const float contentH = std::max(1.0f, (float)(total - 1) * 70.0f + 64.0f);
+        const float trackY = library_sb_track_rect.Y;
+        const float trackH = library_sb_track_rect.Height > 1.0f ? library_sb_track_rect.Height : 1.0f;
+        const float thumbH = std::min(trackH, std::max(24.0f, trackH * viewH / contentH));
+        const float travel = std::max(1.0f, trackH - thumbH);
+        float ratio = ((float)my - trackY - thumbH * 0.5f) / travel;
+        ratio = std::max(0.0f, std::min(1.0f, ratio));
+        model.library_scroll = (double)(ratio * maxScroll);
+        invalidate();
+    }
+
+    // 键盘 ↑↓ 切换选中行后，保证选中项滚进可视区
+    void library_ensure_selected_visible() {
+        float viewH = 1.0f, maxScroll = 0.0f;
+        library_metrics(viewH, maxScroll);
+        if (maxScroll <= 0.0f) return;
+        int pos = -1;
+        for (int i = 0; i < (int)model.visible().size(); ++i)
+            if (model.visible()[i] == model.selected_chart()) { pos = i; break; }
+        if (pos < 0) return;
+        const double top = (double)pos * 70.0;
+        const double bottom = top + 64.0;
+        if (top < model.library_scroll) model.library_scroll = top;
+        else if (bottom > model.library_scroll + (double)viewH)
+            model.library_scroll = bottom - (double)viewH;
+        library_scroll_clamp();
+    }
+
+    void invalidate() { InvalidateRect(hwnd, nullptr, FALSE); }
+
+    // ---- 启动跟弹层 ----
+    // 把当前选中谱面的 .xbgd 与设置页判定档传给本程序的演奏模式
+    // （带谱面路径参数即离开主界面，进入分层悬浮层）。
+    void launch_overlay() {
+        const ChartSummary* cs = model.selected_summary();
+        if (!cs) return;
+        if (cs->chart_file.empty()) {
+            notify(L"这条谱面还没有 .xbgd 文件，请先在编辑器中保存后再跟弹");
+            return;
+        }
+        wchar_t exe[MAX_PATH] = {};
+        if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
+            notify(L"启动失败：取不到程序路径");
+            return;
+        }
+        const std::wstring dir = module_dir();
+        const std::wstring chart = dir + L"\\" + cs->chart_file;
+        if (GetFileAttributesW(chart.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            notify(L"找不到谱面文件：" + cs->chart_file + L"（确认 charts 目录完整）");
+            return;
+        }
+
+        // 演奏中一切切换（难度 / HUD / 底板 / 穿透 / 偏移 / 键位）都由设置页决定，
+        // 这里一次性拼成命令行交给播放层；演奏中只剩绑定的键本身会响应。
+        const SettingsState& s = model.settings;
+        std::wstring args = L"\"" + chart + L"\" --judge=" + (s.judge_mode == 1 ? L"easy" : L"normal");
+        if (!s.show_hud) args += L" --hud=0";
+        if (!s.show_panel) args += L" --panel=0";
+        if (!s.click_through) args += L" --no-click-through";
+        if (!s.auto_calibrate) args += L" --no-align";
+        if (s.judge_offset_ms != 0) args += L" --judge-offset=" + std::to_wstring(s.judge_offset_ms);
+        if (s.visual_offset_ms != 0)
+            args += L" --visual-offset=" + std::to_wstring(s.visual_offset_ms);
+        // 自动弹奏：闸一=开关，闸二=有效留痕；两闸都过才把 --auto-play 传给跟弹层
+        if (s.auto_play && studio::consent_valid(s.consent)) args += L" --auto-play";
+        std::wstring lane_tokens;
+        for (int i = 0; i < keys::LaneCount; ++i) {
+            if (i) lane_tokens += L",";
+            lane_tokens += key_token(model.keys.lane[i]);
+        }
+        args += L" --keys=" + lane_tokens;
+        args += L" --key-play-pause=" + key_token(model.keys.play_pause);
+        args += L" --key-realign=" + key_token(model.keys.realign);
+        args += L" --key-manual-align=" + key_token(model.keys.manual_align);
+        args += L" --key-exit=" + key_token(model.keys.exit);
+        if (no_elevate_overlay) args += L" --no-elevate";
+
+        // 跟弹层要靠抓屏识别键帽，主界面留在屏幕上会挡住游戏：先最小化自己。
+        search_focus = false;
+        ShowWindow(hwnd, SW_MINIMIZE);
+        UpdateWindow(hwnd);
+        Sleep(160);              // 等最小化动画结束，别让抓屏抓到主界面
+
+        HANDLE proc = nullptr;
+        spawn_error = 0;
+        if (no_elevate_overlay) {
+            std::wstring cmd = L"\"" + std::wstring(exe) + L"\" " + args;
+            std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+            buf.push_back(L'\0');
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(exe, buf.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                               dir.c_str(), &si, &pi)) {
+                CloseHandle(pi.hThread);
+                proc = pi.hProcess;
+            } else {
+                spawn_error = GetLastError();
+            }
+        } else {
+            // 与直接命令行启动一致：游戏是管理员进程，跟弹层需要提权
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+            sei.lpVerb = L"runas";
+            sei.lpFile = exe;
+            sei.lpParameters = args.c_str();
+            sei.lpDirectory = dir.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+            if (ShellExecuteExW(&sei)) {
+                proc = sei.hProcess;
+            } else {
+                spawn_error = GetLastError();
+            }
+        }
+
+        if (!proc) {
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            wchar_t code[32] = {};
+            swprintf(code, 32, L"%lu", (unsigned long)spawn_error);
+            const std::wstring hint =
+                (spawn_error == ERROR_CANCELLED)
+                    ? L"已取消提权；可用 --studio-no-elevate 启动本界面，以普通权限验证对齐画面"
+                    : L"请确认程序目录下 charts 完整、且未被安全软件拦截";
+            notify(std::wstring(L"启动跟弹层失败（错误 ") + code + L"）：" + hint);
+            return;
+        }
+
+        auto* w = new WaitChild{proc, hwnd};
+        HANDLE th = CreateThread(nullptr, 0, wait_child_thread, w, 0, nullptr);
+        if (th) {
+            CloseHandle(th);
+        } else {
+            CloseHandle(proc);
+            delete w;
+        }
+    }
+
+    // ---- 动作分发 ----
+    void on_click(const std::wstring& id) {
+        const wchar_t* kLinkPlaceholder = L"占位：主页 / 赞助 / 下载页链接尚未上线";
+
+        // 启动欢迎弹窗是模态面板：三个外链按钮 +「知道了」
+        if (model.welcome_visible) {
+            if (id == ui::ids::kWelcomeOk) {
+                model.close_welcome();
+            } else if (id == ui::ids::kWelcomeHome ||
+                       id == ui::ids::kWelcomeSponsor ||
+                       id == ui::ids::kWelcomeDownload) {
+                notify(kLinkPlaceholder);
+            }
+            invalidate();
+            return;
+        }
+        // 风险告知是模态面板：滚动条 / 取消 / 确认（确认需划到底且满 3s）
+        if (model.risk_dialog_visible) {
+            if (id == ui::ids::kRiskCancel) {
+                model.risk_dialog_visible = false;
+            } else if (id == ui::ids::kRiskAck) {
+                const unsigned long long now = GetTickCount64();
+                const bool timeOk = now >= model.risk_open_ms + 3000ULL;
+                if (timeOk && model.risk_at_bottom()) {
+                    grant_auto_play();
+                    model.risk_dialog_visible = false;
+                }
+            } else if (id == ui::ids::kRiskScroll) {
+                // 点滚动条轨道：把滑块跳到点击位置附近
+                // （具体位移在 WM_LBUTTONDOWN 里按 y 精确处理，这里留空避免误触）
+            }
+            invalidate();
+            return;
+        }
+        // 导入失败清单是模态面板：只响应「复制清单 / 关闭」
+        if (model.import_report.visible) {
+            if (id == ui::ids::kImportCopy) copy_import_report();
+            else if (id == ui::ids::kImportClose) dismiss_import_report();
+            return;
+        }
+        if (model.quantize_panel_visible) {
+            if (starts_with(id, ui::ids::kQuantGridPrefix)) {
+                const int g = id_number(id, ui::ids::kQuantGridPrefix);
+                if (g == 4 || g == 8 || g == 16 || g == 32) model.quantize_grid = g;
+            } else if (starts_with(id, ui::ids::kQuantStrengthPrefix)) {
+                const int s = id_number(id, ui::ids::kQuantStrengthPrefix);
+                if (s == 25 || s == 50 || s == 75 || s == 100) model.quantize_strength = s;
+            } else if (id == ui::ids::kQuantCancel) {
+                model.quantize_panel_visible = false;
+            } else if (id == ui::ids::kQuantApply) {
+                apply_quantize();
+            }
+            return;
+        }
+        // 多键折叠面板是模态的：只响应面板内的选择 / 操作。
+        if (model.fold_panel_visible) {
+            if (starts_with(id, ui::ids::kFoldKeysPrefix)) {
+                const int n = id_number(id, ui::ids::kFoldKeysPrefix);
+                if (n >= 1 && n <= 6) model.fold_panel_keys = n;
+            } else if (id == ui::ids::kFoldApply) {
+                if (!confirm_fold_convert()) {
+                    invalidate();
+                    return;
+                }
+                const std::wstring msg = model.editor_convert_fold(model.fold_panel_keys);
+                if (!msg.empty()) notify(msg);
+                model.fold_panel_visible = false;
+            } else if (id == ui::ids::kFoldUnfold) {
+                const std::wstring msg = model.editor_unfold();
+                if (!msg.empty()) notify(msg);
+            } else if (id == ui::ids::kFoldClose || id == ui::ids::kFoldCancel) {
+                model.fold_panel_visible = false;
+            }
+            return;
+        }
+        // 正在改键时点了别处：取消改键，再照常处理这次点击
+        if (capture_idx >= 0 && !starts_with(id, ui::ids::kKeyBindPrefix)) capture_idx = -1;
+        // 按键记录中：再点记录按钮=结束；点别处先落盘这次录制，再照常分发
+        if (model.recording) {
+            rec_finish();
+            if (id == ui::ids::kEditorRecord) return;
+        }
+        // 行内输入中：先提交旧值（空输入视为放弃），再执行点击
+        if (model.editor_edit_active) {
+            const std::wstring msg = model.editor_input_commit(rows_visible());
+            if (!msg.empty()) notify(msg);
+        }
+        if (model.meta_edit_active) {
+            const std::wstring msg = model.meta_input_commit(rows_visible());
+            if (!msg.empty()) notify(msg);
+        }
+        // 离开编辑页前先处理未保存修改（保存 / 放弃 / 取消）
+        if (model.page == Page::Editor &&
+            (id == ui::ids::kNavLibrary || id == ui::ids::kNavSettings || id == ui::ids::kEditorBack)) {
+            if (!maybe_leave_editor()) return;
+            if (model.preview_playing) stop_preview_audio();
+        }
+        if (id == ui::ids::kNavLibrary) {
+            search_focus = false;
+            model.go(Page::Library);
+        } else if (id == ui::ids::kNavEditor) {
+            search_focus = false;
+            model.go(Page::Editor);
+        } else if (id == ui::ids::kNavSettings) {
+            search_focus = false;
+            model.go(Page::Settings);
+        } else if (id == ui::ids::kLibSearch) {
+            search_focus = true;
+        } else if (starts_with(id, ui::ids::kLibFilterPrefix)) {
+            const int f = id_number(id, ui::ids::kLibFilterPrefix);
+            model.set_filter(f <= 0 ? Filter::All : (f == 1 ? Filter::Folded : Filter::Favorite));
+            search_focus = false;
+        } else if (id == ui::ids::kLibFavorite) {
+            search_focus = false;
+            const int idx = model.selected_chart();
+            const ChartSummary* sm = model.selected_summary();
+            if (!sm || idx < 0) {
+                notify(L"没有选中的谱面");
+            } else {
+                const std::wstring title = sm->title;
+                const bool was = sm->favorite;
+                const bool now = model.toggle_favorite(idx);
+                if (now != was)
+                    notify(now ? L"已收藏「" + title + L"」" : L"已取消收藏「" + title + L"」");
+                else
+                    notify(L"收藏状态未变化");
+            }
+        } else if (starts_with(id, ui::ids::kLibFoldtypePrefix)) {
+            const int n = id_number(id, ui::ids::kLibFoldtypePrefix);
+            // 再次点击已选中的类型：取消类型筛选（回到全部折叠谱）
+            if (n >= 1 && n <= 6) model.set_fold_type(model.fold_type() == n ? 0 : n);
+            search_focus = false;
+        } else if (id == ui::ids::kLibNew) {
+            search_focus = false;
+            if (model.new_chart())
+                notify(L"新建谱面：按 1–7 录入音符，Ctrl+S 保存到 charts 目录");
+            else
+                notify(model.last_error().empty() ? L"新建谱面失败" : model.last_error());
+        } else if (id == ui::ids::kLibImport) {
+            open_import_dialog();
+        } else if (id == ui::ids::kLibDelete) {
+            search_focus = false;
+            const int idx = model.selected_chart();
+            const ChartSummary* sm = model.selected_summary();
+            if (!sm || idx < 0) {
+                notify(L"没有选中的谱面");
+            } else {
+                std::wstring msg = L"确定删除" + std::wstring(sm->builtin ? L"内置" : L"") +
+                                   L"谱面「" + sm->title + L"」吗？\n\n";
+                if (sm->chart_file.empty()) {
+                    msg += L"这是未保存的草稿，删除后不可恢复。";
+                } else {
+                    msg += L"将同时删除文件：" + sm->chart_file + L"\n此操作不可撤销。";
+                }
+                const int r = MessageBoxW(hwnd, msg.c_str(), L"删除谱面",
+                                          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (r == IDYES) {
+                    const std::wstring title = sm->title;
+                    const bool had_file = !sm->chart_file.empty();
+                    if (model.delete_chart(idx)) {
+                        notify(L"已删除谱面「" + title + L"」" +
+                               (had_file ? L"及其文件" : L""));
+                    } else {
+                        notify(model.last_error().empty() ? L"删除谱面失败" : model.last_error());
+                    }
+                }
+            }
+        } else if (id == ui::ids::kLibPlay) {
+            search_focus = false;
+            launch_overlay();
+        } else if (id == ui::ids::kLibEdit) {
+            search_focus = false;
+            const int idx = model.selected_chart();
+            if (idx < 0 || !model.open_editor(idx))
+                notify(model.last_error().empty() ? L"没有可编辑的谱面" : model.last_error());
+        } else if (starts_with(id, ui::ids::kChartPrefix)) {
+            search_focus = false;
+            model.select_chart(id_number(id, ui::ids::kChartPrefix));
+        } else if (id == ui::ids::kEditorBack) {
+            model.back_to_library();
+        } else if (id == ui::ids::kEditorPreview) {
+            toggle_preview();
+        } else if (id == ui::ids::kEditorRecord) {
+            rec_begin();
+        } else if (id == ui::ids::kEditorFold) {
+            if (!model.editor_loaded() || model.editor_chart().notes.empty()) {
+                notify(L"请先打开有音符的谱面");
+            } else {
+                if (model.editor_is_folded()) model.fold_panel_keys = model.editor_fold_keys();
+                model.fold_panel_visible = true;
+            }
+        } else if (id == ui::ids::kEditorFoldAction) {
+            const auto op = model.editor_fold_op_state();
+            const std::wstring msg = op.split ? model.editor_unmerge_selected(rows_visible())
+                                              : model.editor_merge_selected(rows_visible());
+            if (!msg.empty()) notify(msg);
+        } else if (id == ui::ids::kEditorQuantize) {
+            if (model.editor_is_folded()) {
+                notify(L"折叠谱不提供量化；节奏对齐请到 7 键原谱编辑");
+            } else if (model.editor_chart().multi_tempo) {
+                notify(L"多段变速谱的 BPM 只记录首段，不支持网格量化");
+            } else if (!model.editor_loaded() || model.editor_chart().notes.empty()) {
+                notify(L"还没有音符可量化");
+            } else {
+                model.quantize_grid = model.editor_chart().step;
+                model.quantize_panel_visible = true;
+            }
+        } else if (id == ui::ids::kEditorMetaTitle) {
+            const std::wstring msg = model.meta_input_begin(2);
+            if (!msg.empty()) notify(msg);
+        } else if (id == ui::ids::kEditorMetaBpm) {
+            const std::wstring msg = model.meta_input_begin(0);
+            if (!msg.empty()) notify(msg);
+        } else if (id == ui::ids::kEditorMetaStep) {
+            const std::wstring msg = model.meta_input_begin(1);
+            if (!msg.empty()) notify(msg);
+        } else if (id == ui::ids::kEditorZoomIn) {
+            model.preview_zoom_in();
+        } else if (id == ui::ids::kEditorZoomOut) {
+            model.preview_zoom_out();
+        } else if (id == ui::ids::kEditorZoomFit) {
+            model.preview_zoom_fit();
+        } else if (id == ui::ids::kEditorClear) {
+            if (model.editor_is_folded()) {
+                notify(L"折叠谱不能清空音符；请先「还原普通谱」或到 7 键原谱编辑");
+            } else if (model.recording) {
+                notify(L"正在按键记录，请先按 Esc / F2 结束记录");
+            } else {
+                if (model.preview_playing) stop_preview_audio();
+                model.preview_pos = 0.0;
+                const std::wstring msg = model.editor_clear_all(rows_visible());
+                if (!msg.empty()) notify(msg);
+            }
+        } else if (id == ui::ids::kEditorUndo) {
+            if (model.preview_playing) stop_preview_audio();
+            model.preview_pos = 0.0;
+            const std::wstring msg = model.editor_undo(rows_visible());
+            if (!msg.empty()) notify(msg);
+        } else if (id == ui::ids::kEditorRedo) {
+            if (model.preview_playing) stop_preview_audio();
+            model.preview_pos = 0.0;
+            const std::wstring msg = model.editor_redo(rows_visible());
+            if (!msg.empty()) notify(msg);
+        } else if (id == ui::ids::kEditorSave) {
+            save_editor();
+        } else if (starts_with(id, ui::ids::kEditorAtPrefix)) {
+            const int idx = id_number(id, ui::ids::kEditorAtPrefix);
+            pause_preview_for_seek();
+            const std::wstring msg = model.editor_input_begin(idx, 0, rows_visible());
+            if (!msg.empty()) notify(msg);
+        } else if (starts_with(id, ui::ids::kEditorHoldPrefix)) {
+            const int idx = id_number(id, ui::ids::kEditorHoldPrefix);
+            pause_preview_for_seek();
+            const std::wstring msg = model.editor_input_begin(idx, 1, rows_visible());
+            if (!msg.empty()) notify(msg);
+        } else if (starts_with(id, ui::ids::kEditorGapPrefix)) {
+            const int idx = id_number(id, ui::ids::kEditorGapPrefix);
+            pause_preview_for_seek();
+            const std::wstring msg = model.editor_input_begin(idx, 2, rows_visible());
+            if (!msg.empty()) notify(msg);
+        } else if (starts_with(id, ui::ids::kEditorViewPrefix)) {
+            const int idx = id_number(id, ui::ids::kEditorViewPrefix);
+            const std::wstring msg = model.editor_cycle_view(idx);
+            if (!msg.empty()) notify(msg);
+        } else if (starts_with(id, ui::ids::kEditorLanePrefix)) {
+            const int idx = id_number(id, ui::ids::kEditorLanePrefix);
+            const std::wstring msg = model.editor_cycle_lane(idx);
+            if (!msg.empty()) notify(msg);
+        } else if (starts_with(id, ui::ids::kEditorMultiPrefix)) {
+            // 折叠谱：仅「间隔 ms」列及右侧区域切换多选（加入 / 取消该行）
+            const int idx = id_number(id, ui::ids::kEditorMultiPrefix);
+            pause_preview_for_seek();
+            const std::wstring msg = model.editor_toggle_select(idx);
+            if (!msg.empty()) notify(msg);
+        } else if (starts_with(id, ui::ids::kEditorRowPrefix)) {
+            // 整行其它区域：普通谱单选该行；折叠谱移动选择框并清空多选集合
+            const int idx = id_number(id, ui::ids::kEditorRowPrefix);
+            pause_preview_for_seek();
+            if (model.editor_is_folded()) model.editor_focus_row(idx);
+            else model.editor_select_row(idx);
+        } else if (starts_with(id, ui::ids::kSetTabPrefix)) {
+            const int t = id_number(id, ui::ids::kSetTabPrefix);
+            model.settings_tab =
+                (SettingsTab)std::max(0, std::min(kSettingsTabCount - 1, t));
+            capture_idx = -1;
+        } else if (id == ui::ids::kSetPreviewToggle) {
+            model.settings.show_track_preview = !model.settings.show_track_preview;
+            commit(model.settings.show_track_preview ? L"显示轨道预览：开"
+                                                     : L"显示轨道预览：关");
+        } else if (id == ui::ids::kSetJudge0 || id == ui::ids::kSetJudge1) {
+            model.settings.judge_mode = (id == ui::ids::kSetJudge1) ? 1 : 0;
+            commit(model.settings.judge_mode ? L"判定难度：简单档 · 下次开始跟弹生效"
+                                             : L"判定难度：普通档 · 下次开始跟弹生效");
+        } else if (id == ui::ids::kSetHudToggle) {
+            model.settings.show_hud = !model.settings.show_hud;
+            commit(model.settings.show_hud ? L"演奏 HUD：显示 · 下次开始跟弹生效"
+                                           : L"演奏 HUD：隐藏 · 下次开始跟弹生效");
+        } else if (id == ui::ids::kSetPanelToggle) {
+            model.settings.show_panel = !model.settings.show_panel;
+            commit(model.settings.show_panel ? L"轨道底板（黑底）：显示 · 下次开始跟弹生效"
+                                             : L"轨道底板（黑底）：隐藏 · 下次开始跟弹生效");
+        } else if (id == ui::ids::kSetVisualMinus) {
+            model.settings.visual_offset_ms =
+                std::max(-100, model.settings.visual_offset_ms - 5);
+            commit(L"视觉偏移 " + ui::offset_text(model.settings.visual_offset_ms) + L" · 已保存");
+        } else if (id == ui::ids::kSetVisualPlus) {
+            model.settings.visual_offset_ms =
+                std::min(100, model.settings.visual_offset_ms + 5);
+            commit(L"视觉偏移 " + ui::offset_text(model.settings.visual_offset_ms) + L" · 已保存");
+        } else if (id == ui::ids::kSetJudgeMinus) {
+            model.settings.judge_offset_ms =
+                std::max(-100, model.settings.judge_offset_ms - 5);
+            commit(L"判定偏移 " + ui::offset_text(model.settings.judge_offset_ms) + L" · 已保存");
+        } else if (id == ui::ids::kSetJudgePlus) {
+            model.settings.judge_offset_ms =
+                std::min(100, model.settings.judge_offset_ms + 5);
+            commit(L"判定偏移 " + ui::offset_text(model.settings.judge_offset_ms) + L" · 已保存");
+        } else if (id == ui::ids::kSetAutoplayToggle) {
+            if (model.settings.auto_play) {
+                // 开启态：点一下先关闭功能（留痕保留，方便再次开启）
+                model.settings.auto_play = false;
+                commit(L"自动弹奏已关闭（授权留痕保留，可再次开启）");
+            } else if (studio::consent_valid(model.settings.consent)) {
+                // 曾授权且版本 / 文案未变：直接重新开启，无需重读
+                model.settings.auto_play = true;
+                commit(L"自动弹奏已开启（沿用已有授权留痕）");
+            } else {
+                // 首次开启 / 留痕失效（版本或文案变更）：强制走完整风险告知
+                model.open_risk_dialog(GetTickCount64());
+                invalidate();
+            }
+        } else if (id == ui::ids::kSetAutoplayRevoke) {
+            revoke_auto_play();
+        } else if (id == ui::ids::kPickCancel) {
+            model.target_picker_visible = false;
+            invalidate();
+        } else if (id == ui::ids::kPickForeground) {
+            studio::TargetEntry t;
+            std::wstring why;
+            if (tf::foreground_to_entry(&t, &why, hwnd)) add_target(t);
+            else notify(L"拾取失败：" + why);
+        } else if (starts_with(id, ui::ids::kPickRowPrefix)) {
+            const int slot = id_number(id, ui::ids::kPickRowPrefix);
+            if (slot >= 0 && slot < (int)model.window_picks.size()) {
+                const WindowPickItem& it = model.window_picks[(size_t)slot];
+                studio::TargetEntry t;
+                t.name = it.exe.empty() ? it.title : it.exe;
+                t.exe = it.exe;
+                t.title = it.title;
+                t.cls = it.cls;
+                add_target(t);
+            }
+        } else if (id == ui::ids::kSetTargetAdd) {
+            open_target_picker();
+        } else if (starts_with(id, ui::ids::kSetTargetDelPrefix)) {
+            const int idx = id_number(id, ui::ids::kSetTargetDelPrefix);
+            if (idx >= 0 && idx < (int)model.settings.targets.size()) {
+                const std::wstring nm = model.settings.targets[(size_t)idx].name;
+                model.settings.targets.erase(model.settings.targets.begin() + idx);
+                commit(L"已删除目标：" + (nm.empty() ? L"（未命名）" : nm));
+            }
+        } else if (id == ui::ids::kSetAutocalToggle) {
+            model.settings.auto_calibrate = !model.settings.auto_calibrate;
+            commit(model.settings.auto_calibrate
+                       ? L"自动对齐：开 · 窗口尺寸变化时自动重测键帽"
+                       : L"自动对齐：关 · 跟弹层按设计尺寸启动（下次开始跟弹生效）");
+        } else if (id == ui::ids::kSetClickthroughToggle) {
+            model.settings.click_through = !model.settings.click_through;
+            commit(model.settings.click_through
+                       ? L"演奏时点击穿透：开 · 下次开始跟弹生效"
+                       : L"演奏时点击穿透：关 · 悬浮层会接收鼠标（下次开始跟弹生效）");
+        } else if (starts_with(id, ui::ids::kKeyBindPrefix)) {
+            const int idx = id_number(id, ui::ids::kKeyBindPrefix);
+            if (idx >= 0 && idx < keys::Count) {
+                capture_idx = idx;
+                model.toast.clear();
+            }
+        } else if (id == ui::ids::kSetKeysReset) {
+            model.reset_keys();
+            capture_idx = -1;
+            commit(L"键位已恢复默认（A S D F J K L · 空格 · F5 · F6 · F9）");
+        } else if (id == ui::ids::kSetRealign) {
+            do_measure();
+        } else if (id == ui::ids::kSetMeasureSave) {
+            save_measure();
+        } else if (id == ui::ids::kSetSponsorPage ||
+                   id == ui::ids::kSetSponsorHome ||
+                   id == ui::ids::kSetSponsorGithub) {
+            // 主页 / 赞助 / 下载等外链正式地址就绪前统一占位
+            notify(kLinkPlaceholder);
+        } else if (id == ui::ids::kSetOpenDir || id == ui::ids::kSetOpenIni || id == ui::ids::kSetOpenCharts) {
+            std::wstring p = base_dir;
+            if (id == ui::ids::kSetOpenIni) p = ini_path;
+            else if (id == ui::ids::kSetOpenCharts) {
+                p += L"\\charts";
+                if (!path_exists(p)) CreateDirectoryW(p.c_str(), nullptr);
+            }
+            if (!path_exists(p)) notify(L"路径不存在：" + p);
+            else if ((INT_PTR)ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr,
+                                            SW_SHOWNORMAL) <= 32)
+                notify(L"打开失败：" + p);
+        } else if (id == ui::ids::kSetOpenLog) {
+            const std::wstring p = base_dir + L"\\app-run.log";
+            if (!path_exists(p)) notify(L"日志尚未生成：app-run.log（开始一次跟弹后会出现）");
+            else if ((INT_PTR)ShellExecuteW(nullptr, L"open", L"notepad.exe", p.c_str(), nullptr,
+                                            SW_SHOWNORMAL) <= 32)
+                notify(L"打开日志失败：" + p);
+        } else if (id == ui::ids::kSetReset) {
+            model.reset_settings();
+            manual_align = studio::ManualAlign{};        // [align] 手动对齐档案一并恢复
+            model.align_profile = studio::ManualAlign{}; // 设置页展示同步清空
+            capture_idx = -1;
+            commit(L"已恢复默认设置、键位与手动对齐（含 settings.ini）");
+        }
+        invalidate();
+    }
+
+    // 改键捕获：把这次按下的键绑给 capture_idx 指向的动作
+    void on_capture_key(int vk) {
+        const int idx = capture_idx;
+        capture_idx = -1;
+        if (vk == keys::kEsc) {
+            notify(L"已取消改键");
+            invalidate();
+            return;
+        }
+        const int before = model.keys.get(idx);
+        std::wstring err;
+        if (!model.bind_key(idx, vk, &err)) {
+            notify(err);
+            invalidate();
+            return;
+        }
+        if (model.keys.get(idx) == before) {
+            notify(L"「" + binding_name(idx) + L"」保持 " + key_label(vk));
+            invalidate();
+            return;
+        }
+        const std::wstring msg =
+            L"「" + binding_name(idx) + L"」→ " + key_label(vk) + L" · 已保存，下次开始跟弹生效";
+        if (save_settings()) notify(msg);
+        else notify(L"已改键，但保存 settings.ini 失败（仅本次运行有效）");
+        invalidate();
+    }
+
+    void on_double_click(const std::wstring& id) {
+        if (starts_with(id, ui::ids::kChartPrefix)) {
+            search_focus = false;
+            const int idx = id_number(id, ui::ids::kChartPrefix);
+            model.select_chart(idx);
+            if (!model.open_editor(idx))
+                notify(model.last_error().empty() ? L"无法打开谱面" : model.last_error());
+            invalidate();
+        }
+    }
+
+    void on_tick() {
+        const ULONGLONG now = GetTickCount64();
+        bool dirty = false;
+        if (model.recording) {
+            rec_tick();
+            dirty = true;   // 录制计时与按键状态实时刷新
+        }
+        if (!model.toast.empty() && toast_until && now >= toast_until) {
+            model.toast.clear();
+            toast_until = 0;
+            dirty = true;
+        }
+        if (model.preview_playing && model.page == Page::Editor) {
+            double dt = (double)(now - last_tick) / 1000.0;
+            last_tick = now;
+            if (dt > 0.25) dt = 0.25;
+            const xg::Chart& ch = model.editor_chart();
+            const double total_s =
+                (double)(xg::effective_lead_us(ch) + ch.end_us()) / 1000000.0;
+            if (!model.editor_loaded() || total_s <= 0.05) {
+                preview_audio.stop();
+                model.preview_playing = false;
+            } else {
+                model.preview_pos += dt / total_s;
+                if (model.preview_pos >= 1.0) {
+                    model.preview_pos = 1.0;
+                    // 到结尾：MIDI 让最后的释放尾音自然播完（引擎自行停下）；波形回退走淡出
+                    preview_audio.finish();
+                    model.preview_playing = false;
+                } else {
+                    // 判定线固定在底部、谱面下落，无需跟随滚动
+                }
+            }
+            dirty = true;
+        } else if (preview_audio.playing()) {
+            // 离开编辑页等未显式停声的兜底；编辑页内的自然尾音留给引擎播完
+            if (model.page != Page::Editor) preview_audio.stop();
+        } else if (!model.preview_playing) {
+            preview_audio.stop();   // 幂等：音频已自然播完时释放设备（含 MIDI 句柄）
+        }
+        if (search_focus && model.page == Page::Library) {
+            const int phase = (int)((now / 530) % 2);
+            if (phase != caret_phase) {
+                caret_phase = phase;
+                dirty = true;
+            }
+        }
+        if (model.risk_dialog_visible) {
+            // 3s 冷却倒计时：按秒推进刷新一次，让按钮从灰变红
+            const int sec = (int)((now - model.risk_open_ms) / 1000);
+            if (sec != risk_last_sec) { risk_last_sec = sec; dirty = true; }
+            if (sec >= 3 && !risk_was_ready) { risk_was_ready = true; dirty = true; }
+        } else {
+            risk_last_sec = -1;
+            risk_was_ready = false;
+        }
+        if (dirty) invalidate();
+    }
+};
+
+LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Shell* sh = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        sh = reinterpret_cast<Shell*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)sh);
+        sh->hwnd = hwnd;
+    } else {
+        sh = reinterpret_cast<Shell*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!sh) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_CREATE:
+        SetTimer(hwnd, kTimerId, kTimerMs, nullptr);
+        DragAcceptFiles(hwnd, TRUE);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        mmi->ptMinTrackSize.x = 1080;
+        mmi->ptMinTrackSize.y = 720;
+        return 0;
+    }
+    case WM_SIZE:
+        sh->invalidate();
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        sh->paint(dc, rc.right - rc.left, rc.bottom - rc.top);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!sh->tracking_mouse) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            sh->tracking_mouse = true;
+        }
+        if (sh->library_sb_drag) {
+            sh->library_scroll_to_y(GET_Y_LPARAM(lp));
+            return 0;
+        }
+        if (sh->editor_sb_drag) {
+            sh->editor_scroll_to_y(GET_Y_LPARAM(lp));
+            return 0;
+        }
+        if (sh->drag_mode == 1) {
+            sh->preview_seek_to_x(GET_X_LPARAM(lp));
+            return 0;
+        }
+        if (sh->drag_mode == 3) {
+            sh->split_apply(GET_Y_LPARAM(lp));
+            return 0;
+        }
+        if (sh->risk_drag) {
+            sh->risk_scroll_to_y(GET_Y_LPARAM(lp));
+            return 0;
+        }
+        const std::wstring id = sh->hit_at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        if (id != sh->hover) {
+            sh->hover = id;
+            SetCursor(LoadCursorW(nullptr, sh->cursor_for_id(id)));
+            sh->invalidate();
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        sh->tracking_mouse = false;
+        if (sh->drag_mode == 0 && !sh->hover.empty()) {
+            sh->hover.clear();
+            sh->invalidate();
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, sh->cursor_for_id(sh->hover)));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        SetFocus(hwnd);
+        const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+        const std::wstring id = sh->hit_at(mx, my);
+        if (id == ui::ids::kLibScroll) {
+            sh->library_sb_drag = true;       // hit_at 已登记 library_sb_track_rect
+            sh->library_scroll_to_y(my);
+            SetCapture(hwnd);
+            return 0;
+        }
+        if (id == ui::ids::kEditorScroll) {
+            sh->editor_sb_drag = true;        // hit_at 已登记 editor_sb_track_rect
+            sh->editor_scroll_to_y(my);
+            SetCapture(hwnd);
+            return 0;
+        }
+        if (id == ui::ids::kRiskScroll) {
+            sh->risk_drag = true;             // hit_at 已登记 risk_track_rect
+            sh->risk_scroll_to_y(my);
+            SetCapture(hwnd);
+            return 0;
+        }
+        if (id == ui::ids::kEditorSeek) {
+            sh->preview_begin_seek(mx);
+            SetCapture(hwnd);
+            return 0;
+        }
+        if (id == ui::ids::kEditorTrack) return 0;   // 判定线固定，轨道区响应滚轮滚动谱面 / Ctrl+滚轮缩放
+        if (id == ui::ids::kEditorSplit) {
+            sh->split_begin(my);
+            SetCapture(hwnd);
+            return 0;
+        }
+        if (!id.empty()) {
+            if (id != ui::ids::kLibSearch) sh->search_focus = false;
+            sh->on_click(id);
+        } else {
+            if (sh->model.editor_edit_active) {
+                const std::wstring commit_msg = sh->model.editor_input_commit(sh->rows_visible());
+                if (!commit_msg.empty()) sh->notify(commit_msg);
+            }
+            if (sh->model.meta_edit_active) {
+                const std::wstring commit_msg = sh->model.meta_input_commit(sh->rows_visible());
+                if (!commit_msg.empty()) sh->notify(commit_msg);
+            }
+            if (sh->search_focus) {
+                sh->search_focus = false;
+                sh->invalidate();
+            }
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (sh->library_sb_drag) {
+            sh->library_sb_drag = false;
+            ReleaseCapture();
+            return 0;
+        }
+        if (sh->editor_sb_drag) {
+            sh->editor_sb_drag = false;
+            ReleaseCapture();
+            return 0;
+        }
+        if (sh->risk_drag) {
+            sh->risk_drag = false;
+            ReleaseCapture();
+            return 0;
+        }
+        if (sh->drag_mode != 0) {
+            const bool seek = (sh->drag_mode == 1);
+            sh->end_preview_drag(seek);
+            ReleaseCapture();
+            return 0;
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        sh->library_sb_drag = false;
+        sh->editor_sb_drag = false;
+        if (sh->drag_mode != 0) sh->end_preview_drag(false);
+        return 0;
+    case WM_LBUTTONDBLCLK: {
+        const std::wstring id = sh->hit_at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+        sh->on_double_click(id);
+        return 0;
+    }
+    case WM_DROPFILES:
+        sh->on_drop_files(reinterpret_cast<HDROP>(wp));
+        return 0;
+    case WM_CHAR: {
+        if (sh->model.welcome_visible) return 0;
+        if (sh->model.import_report.visible || sh->model.quantize_panel_visible ||
+            sh->model.fold_panel_visible || sh->model.target_picker_visible ||
+            sh->model.risk_dialog_visible) return 0;
+        if (sh->model.meta_edit_active && sh->model.page == Page::Editor) {
+            const wchar_t ch = (wchar_t)wp;
+            if (ch == 8) sh->model.meta_input_backspace();
+            else sh->model.meta_input_char(ch);
+            sh->invalidate();
+            return 0;
+        }
+        if (sh->model.editor_edit_active) {
+            const wchar_t ch = (wchar_t)wp;
+            if (ch == 8) sh->model.editor_input_backspace();
+            else sh->model.editor_input_digit(ch);
+            sh->invalidate();
+            return 0;
+        }
+        if (!sh->search_focus || sh->model.page != Page::Library) return 0;
+        const wchar_t ch = (wchar_t)wp;
+        std::wstring q = sh->model.search();
+        if (ch == 8) {
+            if (!q.empty()) {
+                q.pop_back();
+                sh->model.set_search(q);
+                sh->invalidate();
+            }
+        } else if (ch >= 32 && ch != 127 && q.size() < 32) {
+            q.push_back(ch);
+            sh->model.set_search(q);
+            sh->invalidate();
+        }
+        return 0;
+    }
+    case WM_KEYDOWN: {
+        const int vk = (int)wp;
+        if (sh->model.welcome_visible) {
+            if (vk == VK_RETURN || vk == VK_SPACE || vk == VK_ESCAPE) sh->model.close_welcome();
+            sh->invalidate();
+            return 0;
+        }
+        if (sh->model.import_report.visible) {
+            if (vk == VK_ESCAPE || vk == VK_RETURN) sh->dismiss_import_report();
+            else if (vk == 'C' && sh->ctrl_down) sh->copy_import_report();
+            return 0;
+        }
+        if (sh->model.quantize_panel_visible) {
+            if (vk == VK_ESCAPE) sh->model.quantize_panel_visible = false;
+            else if (vk == VK_RETURN) sh->apply_quantize();
+            return 0;
+        }
+        if (sh->model.fold_panel_visible) {
+            if (vk == VK_ESCAPE) sh->model.fold_panel_visible = false;
+            return 0;
+        }
+        if (sh->model.target_picker_visible) {
+            if (vk == VK_ESCAPE) {
+                sh->model.target_picker_visible = false;
+                sh->invalidate();
+            }
+            return 0;
+        }
+        if (sh->model.risk_dialog_visible) {
+            if (vk == VK_ESCAPE) {
+                sh->model.risk_dialog_visible = false;
+            } else if (vk == VK_END || vk == VK_DOWN || vk == VK_NEXT) {
+                sh->model.risk_scroll = sh->model.risk_scroll_max;  // End / ↓ / PgDn 到底
+            } else if (vk == VK_HOME || vk == VK_PRIOR) {
+                sh->model.risk_scroll = 0.0f;
+            } else if (vk == VK_RETURN) {
+                const unsigned long long now = GetTickCount64();
+                if (now >= sh->model.risk_open_ms + 3000ULL && sh->model.risk_at_bottom()) {
+                    sh->grant_auto_play();
+                    sh->model.risk_dialog_visible = false;
+                }
+            }
+            sh->invalidate();
+            return 0;
+        }
+        if (sh->capture_idx >= 0) {
+            sh->on_capture_key(vk);
+            return 0;
+        }
+        // 谱面信息卡 标题 / BPM / 步进 输入：Enter 确认，Esc 取消，标题支持 Ctrl+V 粘贴
+        if (sh->model.meta_edit_active && sh->model.page == Page::Editor) {
+            if (vk == VK_RETURN) {
+                const std::wstring commit_msg = sh->model.meta_input_commit(sh->rows_visible());
+                if (!commit_msg.empty()) sh->notify(commit_msg);
+            } else if (vk == VK_ESCAPE) {
+                sh->model.meta_input_cancel();
+            } else if (vk == 'V' && sh->model.meta_edit_field == 2 &&
+                       (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                std::wstring clip;
+                if (sh->clipboard_text(&clip)) sh->model.meta_input_text(clip);
+            }
+            sh->invalidate();
+            return 0;
+        }
+        // 事件表行内输入：数字交给 WM_CHAR；这里只处理确认 / 取消 / 移格
+        if (sh->model.editor_edit_active) {
+            const int rows = sh->rows_visible();
+            if (vk == VK_RETURN) {
+                const std::wstring commit_msg = sh->model.editor_input_commit(rows);
+                if (!commit_msg.empty()) sh->notify(commit_msg);
+            } else if (vk == VK_ESCAPE) {
+                sh->model.editor_input_cancel();
+            } else if (vk == VK_LEFT || vk == VK_RIGHT) {
+                const std::wstring commit_msg = sh->model.editor_input_commit(rows);
+                if (!commit_msg.empty()) sh->notify(commit_msg);
+                sh->model.editor_set_field(sh->model.editor_field + (vk == VK_RIGHT ? 1 : -1));
+            } else if (vk == VK_UP || vk == VK_DOWN) {
+                const std::wstring commit_msg = sh->model.editor_input_commit(rows);
+                if (!commit_msg.empty()) sh->notify(commit_msg);
+                sh->pause_preview_for_seek();
+                sh->model.editor_step_row(vk == VK_UP ? -1 : 1, rows);
+            }
+            sh->invalidate();
+            return 0;
+        }
+        if (wp == VK_CONTROL || wp == VK_LCONTROL || wp == VK_RCONTROL) {
+            sh->ctrl_down = true;
+            return 0;
+        }
+        if (wp == VK_SHIFT || wp == VK_LSHIFT || wp == VK_RSHIFT) {
+            sh->shift_down = true;
+            return 0;
+        }
+        if (sh->model.recording && sh->rec_key_down(vk)) return 0;
+        if (vk == VK_ESCAPE) {
+            if (sh->search_focus) {
+                sh->search_focus = false;
+            } else if (sh->model.page == Page::Editor) {
+                if (sh->maybe_leave_editor()) sh->model.back_to_library();
+            }
+            sh->invalidate();
+            return 0;
+        }
+        if (sh->search_focus) {
+            if (vk == VK_RETURN) {
+                sh->search_focus = false;
+                sh->invalidate();
+            }
+            return 0;
+        }
+        if (sh->model.page == Page::Library) {
+            if (vk == VK_UP) {
+                sh->model.select_next(-1);
+                sh->library_ensure_selected_visible();
+            } else if (vk == VK_DOWN) {
+                sh->model.select_next(1);
+                sh->library_ensure_selected_visible();
+            } else if (vk == VK_RETURN && sh->model.selected_chart() >= 0) {
+                sh->model.open_editor(sh->model.selected_chart());
+            } else {
+                return 0;
+            }
+            sh->invalidate();
+            return 0;
+        }
+        if (sh->model.page == Page::Editor) {
+            if (!sh->model.editor_loaded()) return 0;
+            const bool ctrl = sh->ctrl_down;
+            const bool shift = sh->shift_down;
+            const int rows = sh->rows_visible();
+            // 改动谱面的按键先停预览与声音，避免声音继续按旧时间轴播放
+            const bool mutating =
+                (ctrl && (vk == 'Z' || vk == 'Y')) ||
+                (!ctrl && ((vk >= '1' && vk <= '7') ||
+                           (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD7) ||
+                           vk == VK_OEM_PLUS || vk == VK_ADD || vk == VK_OEM_MINUS ||
+                           vk == VK_SUBTRACT || vk == VK_DELETE || vk == 'G' || vk == 'R' ||
+                           (!ctrl && vk == 'Q')));
+            if (mutating) {
+                if (sh->model.preview_playing) sh->stop_preview_audio();
+                sh->model.preview_pos = 0.0;
+            }
+            std::wstring edit_msg;
+            if (ctrl && vk == 'Z') {
+                edit_msg = sh->model.editor_undo(rows);
+            } else if (ctrl && vk == 'Y') {
+                edit_msg = sh->model.editor_redo(rows);
+            } else if (ctrl && vk == 'S') {
+                sh->save_editor();
+            } else if (!ctrl && vk >= '1' && vk <= '7') {
+                edit_msg = sh->model.editor_insert_lane(vk - '1', rows);
+            } else if (!ctrl && vk >= VK_NUMPAD1 && vk <= VK_NUMPAD7) {
+                edit_msg = sh->model.editor_insert_lane(vk - VK_NUMPAD1, rows);
+            } else if (vk == VK_UP) {
+                sh->pause_preview_for_seek();
+                sh->model.editor_step_row(-1, rows);
+            } else if (vk == VK_DOWN) {
+                sh->pause_preview_for_seek();
+                sh->model.editor_step_row(1, rows);
+            } else if (vk == VK_LEFT || vk == VK_RIGHT) {
+                // 0 起始 / 1 按下 / 2 间隔 三列循环切换（与行内输入态一致）
+                sh->model.editor_choose_column(
+                    std::max(0, std::min(2, sh->model.editor_field + (vk == VK_RIGHT ? 1 : -1))) + 2);
+            } else if (vk == VK_OEM_PLUS || vk == VK_ADD) {
+                edit_msg = sh->model.editor_adjust(ctrl ? 100 : (shift ? 1 : 10), rows);
+            } else if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+                edit_msg = sh->model.editor_adjust(ctrl ? -100 : (shift ? -1 : -10), rows);
+            } else if (vk == VK_DELETE) {
+                edit_msg = sh->model.editor_delete(rows);
+            } else if (!ctrl && vk == 'G') {
+                edit_msg = sh->model.editor_quantize(rows);
+            } else if (!ctrl && vk == 'R') {
+                edit_msg = sh->model.editor_restore_raw(rows);
+            } else if (!ctrl && vk == 'Q') {
+                if (sh->model.editor_is_folded()) {
+                    edit_msg = L"折叠谱不提供量化；节奏对齐请到 7 键原谱编辑";
+                } else if (sh->model.editor_chart().multi_tempo) {
+                    edit_msg = L"多段变速谱的 BPM 只记录首段，不支持网格量化";
+                } else if (sh->model.editor_chart().notes.empty()) {
+                    edit_msg = L"还没有音符可量化";
+                } else {
+                    sh->model.quantize_grid = sh->model.editor_chart().step;
+                    sh->model.quantize_panel_visible = true;
+                }
+            } else if (vk == VK_SPACE) {
+                sh->toggle_preview();
+            }
+            if (!edit_msg.empty()) sh->notify(edit_msg);
+            sh->invalidate();
+            return 0;
+        }
+        return 0;
+    }
+    case WM_APP + 1:
+        // 跟弹层退出：它在曲终可能已写入新评分（ratings.txt），重读后刷新曲库图标。
+        sh->model.refresh_ratings();
+        if (IsIconic(hwnd)) {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+        sh->invalidate();
+        return 0;
+    case WM_TIMER:
+        if (wp == kTimerId) sh->on_tick();
+        return 0;
+    case WM_MOUSEWHEEL: {
+        if (sh->model.risk_dialog_visible) {
+            const int d = GET_WHEEL_DELTA_WPARAM(wp);
+            sh->model.risk_scroll -= (float)d * 0.6f;   // 向下滚(d<0) → scroll 增大
+            if (sh->model.risk_scroll < 0.0f) sh->model.risk_scroll = 0.0f;
+            if (sh->model.risk_scroll > sh->model.risk_scroll_max)
+                sh->model.risk_scroll = sh->model.risk_scroll_max;
+            sh->invalidate();
+            return 0;
+        }
+        // 任何模态面板打开时，滚轮都不穿透到下层页面（风险告知自行滚动，其余忽略）
+        if (sh->model.welcome_visible || sh->model.import_report.visible ||
+            sh->model.quantize_panel_visible || sh->model.fold_panel_visible ||
+            sh->model.target_picker_visible) return 0;
+        // 曲库页：滚轮在谱面列表上滚动（每格 2 行），其它区域忽略
+        if (sh->model.page == Page::Library) {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            const std::wstring id = sh->hit_at(pt.x, pt.y);
+            if (id == ui::ids::kLibList || id == ui::ids::kLibScroll || starts_with(id, ui::ids::kChartPrefix)) {
+                const int d = GET_WHEEL_DELTA_WPARAM(wp);
+                if (d != 0) sh->library_scroll_by(-((double)d / 120.0) * 2.0 * 70.0);
+                return 0;
+            }
+            break;
+        }
+        if (sh->model.page == Page::Editor) {
+            if (sh->model.editor_edit_active) {
+                const std::wstring commit_msg = sh->model.editor_input_commit(sh->rows_visible());
+                if (!commit_msg.empty()) sh->notify(commit_msg);
+            }
+            if (sh->model.meta_edit_active) {
+                const std::wstring commit_msg = sh->model.meta_input_commit(sh->rows_visible());
+                if (!commit_msg.empty()) sh->notify(commit_msg);
+            }
+            const int d = GET_WHEEL_DELTA_WPARAM(wp);
+            if (d == 0) return 0;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            const std::wstring hover_id = sh->hit_at(pt.x, pt.y);
+            const bool ctrlWheel = sh->ctrl_down || (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool onPreview = hover_id == ui::ids::kEditorTrack || hover_id == ui::ids::kEditorSeek ||
+                                   starts_with(hover_id, ui::ids::kEditorZoomPrefix);
+            // Ctrl+滚轮：缩放轨道预览（判定线上方可视窗口）
+            if (ctrlWheel) {
+                if (d > 0) sh->model.preview_zoom_in();
+                else sh->model.preview_zoom_out();
+                sh->invalidate();
+                return 0;
+            }
+            // 普通滚轮：预览区上下滚动谱面（与左侧事件表滚轮翻行一致），其它区域滚事件表
+            if (onPreview) {
+                if (sh->model.editor_loaded() && !sh->model.editor_chart().notes.empty()) {
+                    sh->pause_preview_for_seek();   // 滚动定位时暂停，避免画面与声音时间轴脱节
+                    const double notches = (double)d / 120.0;
+                    sh->model.preview_scroll_win(-notches * 0.08);
+                }
+                sh->invalidate();
+                return 0;
+            }
+            sh->model.editor_scroll_by(d > 0 ? -3 : 3, sh->rows_visible());
+            sh->invalidate();
+            return 0;
+        }
+        break;
+    }
+    case WM_KILLFOCUS:
+        if (sh->model.recording) sh->rec_finish();   // 失焦时把按住的音收尾，不留悬空按键
+        sh->ctrl_down = false;
+        sh->shift_down = false;
+        break;
+    case WM_KEYUP: {
+        if (sh->model.recording) sh->rec_key_up((int)wp);
+        if (wp == VK_CONTROL || wp == VK_LCONTROL || wp == VK_RCONTROL) sh->ctrl_down = false;
+        if (wp == VK_SHIFT || wp == VK_LSHIFT || wp == VK_RSHIFT) sh->shift_down = false;
+        return 0;
+    }
+    case WM_CLOSE:
+        if (!sh->maybe_leave_editor()) return 0;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, kTimerId);
+        sh->preview_audio.stop();
+        sh->release_surface();
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+std::unique_ptr<FontFamily> pick_font_family() {
+    static const wchar_t* names[] = {
+        L"Microsoft YaHei UI", L"Microsoft YaHei", L"Segoe UI", L"SimSun",
+    };
+    for (const wchar_t* n : names) {
+        auto* f = new FontFamily(n);
+        if (f->GetLastStatus() == Ok && f->IsAvailable()) return std::unique_ptr<FontFamily>(f);
+        delete f;
+    }
+    return std::unique_ptr<FontFamily>(new FontFamily(L"Microsoft Sans Serif"));
+}
+
+} // namespace
+
+int run_ui(HINSTANCE inst, const std::wstring& start_page, const std::wstring& start_chart,
+           bool no_elevate_overlay, const std::wstring& start_import) {
+    // DPI 感知：按物理像素布局，避免被系统缩放拉糊（重复调用无副作用）
+    using SetCtxFn = BOOL(WINAPI*)(void*);
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        auto fn = reinterpret_cast<SetCtxFn>(
+            reinterpret_cast<void*>(GetProcAddress(u32, "SetProcessDpiAwarenessContext")));
+        if (fn) fn((void*)-4);
+    }
+
+    Shell sh;
+    sh.no_elevate_overlay = no_elevate_overlay;
+    sh.family = pick_font_family().release();
+    sh.ini_path = studio::default_settings_path();
+    sh.load_settings();
+    sh.load_library();
+    if (!start_import.empty()) sh.do_import_file(start_import);   // --studio-import=（调试 / 测试直达）
+
+    const std::wstring sp = xg::w_lower(start_page);
+    if (sp == L"editor") sh.model.go(Page::Editor);
+    else if (sp == L"settings") sh.model.go(Page::Settings);
+    else sh.model.page = Page::Library;
+    if (!start_chart.empty()) {
+        const std::wstring want = xg::w_lower(start_chart);
+        for (int i = 0; i < (int)sh.model.charts().size(); ++i) {
+            if (xg::w_iequals(sh.model.charts()[i].id, want) ||
+                sh.model.charts()[i].title == start_chart) {
+                sh.model.select_chart(i);
+                if (sh.model.page == Page::Editor) sh.model.open_editor(i);
+                break;
+            }
+        }
+    }
+
+    static HICON app_icon = make_note_icon();
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = app_icon;
+    wc.hIconSm = app_icon;
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"XbgdStudioMain";
+    if (!RegisterClassExW(&wc)) {
+        delete sh.family;
+        return 10;
+    }
+
+    const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    RECT rc{0, 0, 1240, 800};
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    const int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
+    RECT wa{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    const int wx = (int)wa.left + std::max(0, ((int)(wa.right - wa.left) - ww) / 2);
+    const int wy = (int)wa.top + std::max(0, ((int)(wa.bottom - wa.top) - wh) / 2);
+
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"xbgd-studio", style, wx, wy, ww, wh,
+                                nullptr, nullptr, inst, &sh);
+    if (!hwnd) {
+        delete sh.family;
+        return 11;
+    }
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app_icon));
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(app_icon));
+
+    sh.model.open_welcome();   // 每次启动先弹欢迎页；不落盘、不记忆
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetForegroundWindow(hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    sh.release_surface();
+    delete sh.family;
+    return (int)msg.wParam;
+}
+
+} // namespace studio
