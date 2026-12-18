@@ -1100,16 +1100,26 @@ struct Shell {
 
     // ---- 动作分发 ----
     void on_click(const std::wstring& id) {
-        const wchar_t* kLinkPlaceholder = L"占位：主页 / 赞助 / 下载页链接尚未上线";
+        static constexpr wchar_t kUrlHome[] = L"https://github.com/ziyezyk/xbgd-studio";
+        static constexpr wchar_t kUrlReleases[] = L"https://github.com/ziyezyk/xbgd-studio/releases";
+        static constexpr wchar_t kUrlBilibili[] = L"https://space.bilibili.com/1930658819";
+        static constexpr wchar_t kUrlAfdian[] = L"https://afdian.com/a/ziyezyk";
+        auto open_url = [this](const wchar_t* url) {
+            if ((INT_PTR)ShellExecuteW(nullptr, L"open", url, nullptr, nullptr,
+                                       SW_SHOWNORMAL) <= 32)
+                notify(L"打开网页失败，请手动复制网址");
+        };
 
         // 启动欢迎弹窗是模态面板：三个外链按钮 +「知道了」
         if (model.welcome_visible) {
             if (id == ui::ids::kWelcomeOk) {
                 model.close_welcome();
-            } else if (id == ui::ids::kWelcomeHome ||
-                       id == ui::ids::kWelcomeSponsor ||
-                       id == ui::ids::kWelcomeDownload) {
-                notify(kLinkPlaceholder);
+            } else if (id == ui::ids::kWelcomeHome) {
+                open_url(kUrlBilibili);
+            } else if (id == ui::ids::kWelcomeSponsor) {
+                open_url(kUrlAfdian);
+            } else if (id == ui::ids::kWelcomeDownload) {
+                open_url(kUrlReleases);
             }
             invalidate();
             return;
@@ -1483,11 +1493,12 @@ struct Shell {
             do_measure();
         } else if (id == ui::ids::kSetMeasureSave) {
             save_measure();
-        } else if (id == ui::ids::kSetSponsorPage ||
-                   id == ui::ids::kSetSponsorHome ||
-                   id == ui::ids::kSetSponsorGithub) {
-            // 主页 / 赞助 / 下载等外链正式地址就绪前统一占位
-            notify(kLinkPlaceholder);
+        } else if (id == ui::ids::kSetSponsorPage) {
+            open_url(kUrlAfdian);
+        } else if (id == ui::ids::kSetSponsorHome) {
+            open_url(kUrlBilibili);
+        } else if (id == ui::ids::kSetSponsorGithub) {
+            open_url(kUrlHome);
         } else if (id == ui::ids::kSetOpenDir || id == ui::ids::kSetOpenIni || id == ui::ids::kSetOpenCharts) {
             std::wstring p = base_dir;
             if (id == ui::ids::kSetOpenIni) p = ini_path;

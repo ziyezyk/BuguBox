@@ -1495,7 +1495,7 @@ void draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
               14.0f, 700, pal::ink, 0);
     draw_text(g, c.family, L"赞助完全自愿，不影响任何功能。",
               RectF(ix + 18.0f, y + 44.0f, iw - 36.0f, 20.0f), 12.0f, 400, pal::inkSecond, 0, true);
-    draw_text(g, c.family, L"赞助页链接尚未准备好，稍后开放。",
+    draw_text(g, c.family, L"afdian.com/a/ziyezyk",
               RectF(ix + 18.0f, y + 68.0f, iw - 36.0f, 20.0f), 11.5f, 400, pal::inkDim, 0, true);
     ButtonStyle green = style_primary();
     green.bg = pal::success;
@@ -1503,18 +1503,18 @@ void draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
     green.border = pal::success;
     green.text = pal::white;
     button(c, ids::kSetSponsorPage, RectF(ix + 18.0f, y + 96.0f, 180.0f, 36.0f),
-           L"打开赞助页", green, 12.5f, 9.0f);
+           L"打开爱发电赞助页", green, 12.5f, 9.0f);
     y += 150.0f + 16.0f;
 
     const RectF others(ix, y, iw, 120.0f);
     round_fill(g, others, 12.0f, pal::softBg);
     round_stroke(g, others, 12.0f, pal::border, 1.0f);
-    draw_text(g, c.family, L"主页与源码", RectF(ix + 18.0f, y + 14.0f, iw - 36.0f, 24.0f),
+    draw_text(g, c.family, L"作者的其它地方", RectF(ix + 18.0f, y + 14.0f, iw - 36.0f, 24.0f),
               14.0f, 700, pal::ink, 0);
-    draw_text(g, c.family, L"主页、源码与发布页面还在准备中，稍后开放。",
+    draw_text(g, c.family, L"GitHub 主页与源码发布都在这里。",
               RectF(ix + 18.0f, y + 44.0f, iw - 36.0f, 20.0f), 12.0f, 400, pal::inkSecond, 0, true);
     button(c, ids::kSetSponsorHome, RectF(ix + 18.0f, y + 72.0f, 106.0f, 34.0f),
-           L"主页", style_secondary(), 12.5f, 8.0f);
+           L"B站主页", style_secondary(), 12.5f, 8.0f);
     button(c, ids::kSetSponsorGithub, RectF(ix + 132.0f, y + 72.0f, 118.0f, 34.0f),
            L"GitHub主页", style_secondary(), 12.5f, 8.0f);
 }
@@ -2131,9 +2131,9 @@ void draw_welcome(Ctx& c) {
     const float linkY = y + h - 52.0f;
     const ButtonStyle linkStyle = style_secondary();
     button(c, ids::kWelcomeHome, RectF(ix, linkY, linkW, 36.0f),
-           L"主页", linkStyle, 13.0f, 9.0f);
+           L"B站主页", linkStyle, 13.0f, 9.0f);
     button(c, ids::kWelcomeSponsor, RectF(ix + linkW + 8.0f, linkY, linkW, 36.0f),
-           L"赞助", linkStyle, 13.0f, 9.0f);
+           L"爱发电", linkStyle, 13.0f, 9.0f);
     button(c, ids::kWelcomeDownload, RectF(ix + 2.0f * (linkW + 8.0f), linkY, linkW, 36.0f),
            L"下载页", linkStyle, 13.0f, 9.0f);
     ButtonStyle okStyle = style_primary();
