@@ -23,6 +23,7 @@ inline constexpr const wchar_t* kEditorMetaBpm = L"editor.meta.bpm";
 inline constexpr const wchar_t* kEditorMetaStep = L"editor.meta.step";
 inline constexpr const wchar_t* kEditorMetaTitle = L"editor.meta.title";
 inline constexpr const wchar_t* kEditorMultiPrefix = L"editor.multi.";
+inline constexpr const wchar_t* kEditorNotePrefix = L"editor.note.";
 inline constexpr const wchar_t* kEditorPreview = L"editor.preview";
 inline constexpr const wchar_t* kEditorQuantize = L"editor.quantize";
 inline constexpr const wchar_t* kEditorRecord = L"editor.record";

@@ -415,22 +415,18 @@ void draw_library(Ctx& c, const RectF& a) {
                  sf ? 1.5f : 1.0f);
     draw_icon(g, Icon::Search, RectF(sr.X + 12.0f, sr.Y + 11.0f, 18.0f, 18.0f),
               sf ? pal::accent : pal::inkDim, 1.7f);
+    // 搜索框文字区由系统原生 EDIT 子控件覆盖（外壳按此处登记的矩形摆放）：
+    // 输入、光标、选区、Ctrl+A/C/V 都由系统处理；下层仍绘制占位/当前词作兜底。
     const RectF txtR(sr.X + 38.0f, sr.Y, sr.Width - 52.0f, sr.Height);
-    if (c.m.search().empty()) {
+    const std::wstring& query = c.m.search();
+    if (query.empty()) {
         draw_text(g, c.family, L"搜索标题或拼音首字母…", txtR, 12.5f, 400, pal::inkDim, 0, true);
     } else {
-        const float tw = text_w(g, c.family, c.m.search(), 12.5f, 500);
-        draw_text(g, c.family, c.m.search(), txtR, 12.5f, 500, pal::ink, 0, true);
-        if (sf && ((int)(c.now_ms / 530.0) % 2 == 0) && tw < txtR.Width - 4.0f) {
-            const float cx = txtR.X + tw + 2.0f;
-            Pen pen(pal::accent, 1.4f);
-            g.DrawLine(&pen, cx, sr.Y + 11.0f, cx, sr.GetBottom() - 11.0f);
-        }
+        draw_text(g, c.family, query, txtR, 12.5f, 500, pal::ink, 0, true);
     }
-    if (sf && c.m.search().empty() && ((int)(c.now_ms / 530.0) % 2 == 0)) {
-        Pen pen(pal::accent, 1.4f);
-        g.DrawLine(&pen, sr.X + 39.0f, sr.Y + 11.0f, sr.X + 39.0f, sr.GetBottom() - 11.0f);
-    }
+    c.has_search_edit = true;
+    // 内嵌矩形避开圆角与描边，底色与搜索框同为白色，视觉上连成一体
+    c.search_edit_rect = RectF(sr.X + 36.0f, sr.Y + 8.0f, sr.Width - 48.0f, sr.Height - 16.0f);
     c.hits.push_back({ids::kLibSearch, sr});
 
     // 筛选
@@ -941,6 +937,13 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
                        pal::lane[(foldedView ? xg::fold_view_color(posLane, nkeys) : n.lane) % 7]);
             if (sel) round_stroke(g, blk, 5.0f, pal::ink, 1.8f);
             if (foldedView && xg::note_merged(n)) round_stroke(g, blk, 5.0f, pal::accent, 1.2f);
+            const std::wstring noteId = ids::kEditorNotePrefix + std::to_wstring(i);
+            if (!sel && hovered(c, noteId)) round_stroke(g, blk, 5.0f, pal::ink, 1.2f);
+            // 点击音符可反查左侧事件表；命中矩形裁到画布内，避免压到顶部轨名区域
+            const float hitTop = std::max(by, topY);
+            const float hitBottom = std::min(bottomY, judgeY);
+            if (hitBottom > hitTop)
+                c.hits.push_back({noteId, RectF(bx, hitTop, bw, hitBottom - hitTop)});
         }
     }
     g.ResetClip();
@@ -1030,19 +1033,53 @@ void draw_editor_info(Ctx& c, const RectF& card) {
         round_stroke(g, boxes[i], 8.0f, pal::border, 1.0f);
         const bool metaHere = loaded && c.m.meta_edit_active && c.m.meta_edit_field == hit_fields[i];
         const bool metaLocked = loaded && metaFolded && hit_fields[i] == 1;
-        if (metaHere) values[i] = c.m.meta_edit_buf;
-        draw_text(g, c.family, values[i],
-                  RectF(boxes[i].X + 9.0f, boxes[i].Y, boxes[i].Width - 16.0f, boxes[i].Height),
-                  12.0f, 500, metaHere ? pal::ink : (metaLocked ? pal::inkDim : pal::ink), 0, true);
-        if (metaHere && ((int)(c.now_ms / 530.0) % 2 == 0)) {
-            const float cx = std::min(
-                boxes[i].GetRight() - 8.0f,
-                boxes[i].X + 9.0f + text_w(g, c.family, values[i], 12.0f, 500) + 1.0f);
-            Pen pen(pal::accent, 1.4f);
-            g.DrawLine(&pen, cx, boxes[i].Y + 7.0f, cx, boxes[i].GetBottom() - 7.0f);
+        // 标题：用系统原生 EDIT 子控件覆盖文字区（外壳按登记矩形摆放），
+        // 光标 / 选区 / 鼠标拖动 / 系统快捷键都由子控件原生处理；BPM / 步进仍走软件输入。
+        const bool nativeTitle = loaded && hit_fields[i] == 2;
+        if (nativeTitle) {
+            c.has_title_edit = true;
+            c.title_edit_rect = RectF(boxes[i].X + 4.0f, boxes[i].Y + 4.0f,
+                                      boxes[i].Width - 8.0f, boxes[i].Height - 8.0f);
+        }
+        if (!nativeTitle) {
+            if (metaHere) values[i] = c.m.meta_edit_buf;
+            if (metaHere) {
+                int sel_lo = 0, sel_hi = 0;
+                if (c.m.meta_input_sel_range(&sel_lo, &sel_hi)) {
+                    // Ctrl+A 选区高亮（绘制在文字下方）
+                    const float tx = boxes[i].X + 9.0f;
+                    const float x0 = tx + text_w(g, c.family, values[i].substr(0, (size_t)sel_lo), 12.0f, 500);
+                    const float x1 = tx + text_w(g, c.family, values[i].substr(0, (size_t)sel_hi), 12.0f, 500);
+                    SolidBrush sb(rgb(61, 111, 232, 70));
+                    g.FillRectangle(&sb, RectF(x0, boxes[i].Y + 5.0f, std::max(1.0f, x1 - x0),
+                                               boxes[i].Height - 10.0f));
+                }
+            }
+            draw_text(g, c.family, values[i],
+                      RectF(boxes[i].X + 9.0f, boxes[i].Y, boxes[i].Width - 16.0f, boxes[i].Height),
+                      12.0f, 500, metaHere ? pal::ink : (metaLocked ? pal::inkDim : pal::ink), 0, true);
+            if (metaHere && ((int)(c.now_ms / 530.0) % 2 == 0)) {
+                int caret = std::max(0, std::min((int)values[i].size(), c.m.meta_edit_caret));
+                const std::wstring prefix = values[i].substr(0, (size_t)caret);
+                float cx = boxes[i].X + 9.0f +
+                           text_w(g, c.family, prefix, 12.0f, 500) + 1.0f;
+                cx = std::max(boxes[i].X + 9.0f, std::min(cx, boxes[i].GetRight() - 8.0f));
+                Pen pen(pal::accent, 1.4f);
+                g.DrawLine(&pen, cx, boxes[i].Y + 7.0f, cx, boxes[i].GetBottom() - 7.0f);
+            }
+        }
+        if (nativeTitle && !metaHere) {
+            // 原生标题框未聚焦时，下层照常绘制标题作兜底（被不透明子控件覆盖时不可见）
+            draw_text(g, c.family, values[i],
+                      RectF(boxes[i].X + 9.0f, boxes[i].Y, boxes[i].Width - 16.0f, boxes[i].Height),
+                      12.0f, 500, pal::ink, 0, true);
+        }
+        if (metaHere && nativeTitle) {
+            round_stroke(g, boxes[i], 8.0f, pal::accent, 1.5f);   // 原生输入框聚焦描边
+        } else if (!metaLocked && hovered(c, hit_ids[i])) {
+            round_stroke(g, boxes[i], 8.0f, pal::accent, 1.2f);
         }
         if (!metaLocked) {
-            if (hovered(c, hit_ids[i])) round_stroke(g, boxes[i], 8.0f, pal::accent, 1.2f);
             c.hits.push_back({hit_ids[i], boxes[i]});
         }
     }

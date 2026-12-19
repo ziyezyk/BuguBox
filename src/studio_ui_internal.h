@@ -90,6 +90,12 @@ struct Ctx {
     std::vector<Hit>& hits;
     double now_ms = 0.0;
     int capturing = -1;     // >=0：正在等待新按键的绑定项（按键绑定页显示"按下新按键…"）
+    // 标题 / 搜索框使用系统原生 EDIT 子控件：页面只登记内框矩形，外壳负责放置、
+    // 显示隐藏、字体配色与文字同步；点击定位光标 / 拖动框选 / 系统快捷键全由子控件处理。
+    bool  has_search_edit = false;
+    RectF search_edit_rect{};
+    bool  has_title_edit = false;
+    RectF title_edit_rect{};
 };
 
 // ---------------------------------------------------------------- 布局常量

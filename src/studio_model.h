@@ -249,9 +249,11 @@ public:
     std::wstring editor_edit_buf;        // 行内输入的毫秒整数文本
 
     bool   meta_edit_active = false;     // 谱面信息卡 标题 / BPM / 步进 正在行内输入
-    bool   meta_edit_fresh = false;
+    bool   meta_edit_fresh = false;      // 数字格：首个数字覆盖整格旧值；标题不整格覆盖
     int    meta_edit_field = 0;          // 0 = BPM，1 = 步进，2 = 标题
     std::wstring meta_edit_buf;
+    int    meta_edit_caret = 0;          // 输入光标（0..meta_edit_buf.size()），支持方向键局部修改
+    int    meta_edit_sel_anchor = -1;    // 选区锚点（-1 = 无选区）；与 meta_edit_caret 组成选区，支持 Ctrl+A / Ctrl+C
 
     bool   quantize_panel_visible = false;  // 量化选项面板
     int    quantize_grid = 8;               // 吸附网格 4 / 8 / 16 / 32
@@ -292,6 +294,9 @@ public:
     void editor_choose_column(int col);   // 表列号 2 / 3 / 4 → 上述三个字段
     void editor_scroll_by(int delta_rows, int rows_visible);
     void preview_seek_to_row(int row);   // 轨道预览时间轴对准该显示行的起始时刻
+    // 点击轨道预览里的音符：选中对应显示行并把事件表滚到该行为顶部；
+    // 不移动预览时间轴（由音符反查事件表，不是由事件表定位预览）
+    void editor_reveal_row(int row, int rows_visible);
     std::wstring editor_insert_lane(int lane, int rows_visible);   // 返回操作提示（空 = 无动作）
     std::wstring editor_delete(int rows_visible);
     std::wstring editor_adjust(int delta_ms, int rows_visible);
@@ -346,9 +351,17 @@ public:
     // 谱面信息卡：标题 / BPM / 步进行内输入（与事件表共用数字输入通路，字段独立）
     // field: 0 = BPM（数字/小数），1 = 步进（整数），2 = 标题（任意可打印文本）
     std::wstring meta_input_begin(int field);
-    void meta_input_char(wchar_t ch);             // 按字段过滤：数字格只收 0-9 与 '.'，标题收可打印字符
-    void meta_input_text(const std::wstring& s);  // 粘贴整段文本（标题；控制字符 / 换行转空格后逐个送入）
-    void meta_input_backspace();
+    void meta_input_char(wchar_t ch);             // 按字段过滤并在光标处插入：数字格只收 0-9 与 '.'，标题收可打印字符
+    void meta_input_text(const std::wstring& s);  // 粘贴整段文本（标题；控制字符 / 换行转空格后在光标处逐个插入）
+    void meta_input_backspace();                  // 删除光标前一个字符（数字格 fresh 时清空整格）
+    void meta_input_delete();                     // 删除光标处字符（数字格 fresh 时清空整格）
+    void meta_input_caret_left();
+    void meta_input_caret_right();
+    void meta_input_caret_home();
+    void meta_input_caret_end();
+    void meta_input_select_all();                 // Ctrl+A：全选当前输入框文字
+    bool meta_input_sel_range(int* lo, int* hi) const;   // 当前选区 [lo, hi)（无选区返回 false）
+    std::wstring meta_input_selection() const;    // 当前选中的文字（无选区返回空串）
     void meta_input_cancel();
     std::wstring meta_input_commit(int rows_visible);
     std::wstring editor_set_meta(double bpm, int step, int rows_visible);
@@ -423,6 +436,7 @@ private:
     void apply_edit(const EditorEdit& e, bool forward);
     void commit_edit(const EditorEdit& e);
     std::wstring editor_set_value_us(int row, int field, int64_t us, int rows_visible);
+    bool meta_erase_selection();        // 删除当前选区并把光标放到选区起点（无选区返回 false）
     void clear_editor_session();
 
     std::vector<ChartSummary> charts_;
