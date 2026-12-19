@@ -117,6 +117,18 @@ DWORD WINAPI wait_child_thread(LPVOID param) {
     return 0;
 }
 
+struct Shell;
+
+// 搜索框 / 标题改为系统原生单行 EDIT 子控件：点击定位光标、拖动框选、双击选词、
+// Ctrl+C/V/X/Z、右键菜单等全部由系统原生处理；下面保存子类化所需的全局绑定。
+WNDPROC g_search_edit_orig = nullptr;
+Shell*  g_search_edit_owner = nullptr;
+HWND    g_title_edit = nullptr;
+WNDPROC g_title_edit_orig = nullptr;
+Shell*  g_title_edit_owner = nullptr;
+
+LRESULT CALLBACK field_edit_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
 struct Shell {
     HWND hwnd = nullptr;
     bool no_elevate_overlay = false;   // --studio-no-elevate：跟弹层以普通权限启动（不弹 UAC，验证画面用）
@@ -131,7 +143,20 @@ struct Shell {
     std::vector<Hit> hits;
     std::wstring hover;
     bool tracking_mouse = false;
-    bool search_focus = false;
+    bool search_focus = false;    // 搜索框原生 EDIT 是否持有焦点（驱动高亮描边/图标颜色）
+
+    // ---- 原生输入框（搜索 / 标题）：系统 EDIT 子控件 ----
+    HWND   edit_search = nullptr;
+    HWND   edit_title = nullptr;
+    HFONT  field_font_search = nullptr;   // 12.5px Medium（搜索框）
+    HFONT  field_font_title = nullptr;    // 12px Medium（标题）
+    HBRUSH brush_search = nullptr;        // 搜索框底色（白）
+    HBRUSH brush_title = nullptr;         // 标题框底色（fieldBg）
+    bool   syncing_edit = false;          // 程序回填文字时忽略 EN_CHANGE
+    bool   has_search_rect = false;       // 上次绘制是否登记了搜索框内框
+    bool   has_title_rect = false;        // 上次绘制是否登记了标题内框
+    RectF  search_edit_rect;
+    RectF  title_edit_rect;
 
     std::wstring base_dir;    // 程序目录（charts\ 与 settings.ini 所在）
     std::wstring ini_path;    // 程序目录 settings.ini
@@ -142,7 +167,6 @@ struct Shell {
 
     ULONGLONG toast_until = 0;
     ULONGLONG last_tick = 0;
-    int caret_phase = 0;
     xg::PreviewAudio preview_audio;   // 预览播放音（系统 MIDI 钢琴音色，不可用时回退内置合成器）
 
     // ---- 编辑器预览交互（进度条拖动 / 右侧面板分隔条 / 事件表滚动条拖动） ----
@@ -592,6 +616,222 @@ struct Shell {
         return ok;
     }
 
+    // ---- 原生输入框（搜索 / 标题）：创建、同步、会话控制 ----
+    std::wstring control_text(HWND h) const {
+        if (!h) return std::wstring();
+        const int n = GetWindowTextLengthW(h);
+        if (n <= 0) return std::wstring();
+        std::wstring s((size_t)n, L'\0');
+        const int got = GetWindowTextW(h, &s[0], n + 1);
+        s.resize((size_t)(got > 0 ? got : 0));
+        return s;
+    }
+
+    void set_control_text(HWND h, const std::wstring& text) {
+        if (!h) return;
+        syncing_edit = true;
+        SetWindowTextW(h, text.c_str());
+        syncing_edit = false;
+    }
+
+    void create_field_edits() {
+        auto make_font = [](int px, int weight) -> HFONT {
+            return CreateFontW(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        };
+        field_font_search = make_font(13, FW_MEDIUM);   // 约 12.5px 字号
+        field_font_title = make_font(12, FW_MEDIUM);    // 12px 字号
+        brush_search = CreateSolidBrush(RGB(255, 255, 255));
+        brush_title = CreateSolidBrush(RGB(247, 249, 252));
+
+        HINSTANCE inst = GetModuleHandleW(nullptr);
+        auto make_edit = [&](int id, HFONT font, int limit) -> HWND {
+            HWND h = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_LEFT | ES_AUTOHSCROLL,
+                                     0, 0, 10, 10, hwnd,
+                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
+            if (!h) return nullptr;
+            SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+            SendMessageW(h, EM_SETLIMITTEXT, (WPARAM)limit, 0);
+            SendMessageW(h, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(2, 2));
+            return h;
+        };
+        edit_search = make_edit(4201, field_font_search, 32);
+        edit_title = make_edit(4202, field_font_title, 64);
+        if (edit_search) {
+            g_search_edit_owner = this;
+            g_search_edit_orig = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+                edit_search, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(field_edit_proc)));
+        }
+        if (edit_title) {
+            g_title_edit = edit_title;
+            g_title_edit_owner = this;
+            g_title_edit_orig = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+                edit_title, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(field_edit_proc)));
+        }
+    }
+
+    void destroy_field_edits() {
+        if (edit_search) { DestroyWindow(edit_search); edit_search = nullptr; }
+        if (edit_title) { DestroyWindow(edit_title); edit_title = nullptr; }
+        g_title_edit = nullptr;
+        g_search_edit_owner = nullptr;
+        g_title_edit_owner = nullptr;
+        if (field_font_search) { DeleteObject(field_font_search); field_font_search = nullptr; }
+        if (field_font_title) { DeleteObject(field_font_title); field_font_title = nullptr; }
+        if (brush_search) { DeleteObject(brush_search); brush_search = nullptr; }
+        if (brush_title) { DeleteObject(brush_title); brush_title = nullptr; }
+    }
+
+    bool search_focused() const { return edit_search && GetFocus() == edit_search; }
+    bool title_focused() const { return edit_title && GetFocus() == edit_title; }
+
+    void focus_search_edit() {
+        if (!edit_search || !IsWindowVisible(edit_search)) return;
+        const bool already = search_focused();
+        if (!already) {
+            SetFocus(edit_search);      // WM_SETFOCUS 会置 search_focus 并重绘
+            const int n = GetWindowTextLengthW(edit_search);
+            SendMessageW(edit_search, EM_SETSEL, (WPARAM)n, (LPARAM)n);
+        }
+        invalidate();
+    }
+
+    // 开始（或继续）标题原生输入会话：模型里仍是 meta_edit_active / meta_edit_field == 2，
+    // 但文字、光标、选区都保存在系统 EDIT 控件内，提交时再写回模型。
+    void begin_title_edit() {
+        if (model.page != Page::Editor || !model.editor_loaded()) return;
+        if (model.meta_edit_active && model.meta_edit_field == 2) return;
+        // 点击子控件不会经过 on_click 的提交逻辑：先把其它行内输入收尾
+        if (model.editor_edit_active) {
+            const std::wstring msg = model.editor_input_commit(rows_visible());
+            if (!msg.empty()) notify(msg);
+        }
+        if (model.meta_edit_active) {
+            const std::wstring msg = model.meta_input_commit(rows_visible());
+            if (!msg.empty()) notify(msg);
+        }
+        const std::wstring msg = model.meta_input_begin(2);
+        if (!msg.empty()) {
+            notify(msg);
+            return;
+        }
+        if (edit_title && control_text(edit_title) != model.meta_edit_buf)
+            set_control_text(edit_title, model.meta_edit_buf);
+        invalidate();
+    }
+
+    void pull_title_text() {
+        if (edit_title && model.meta_edit_active && model.meta_edit_field == 2)
+            model.meta_edit_buf = control_text(edit_title);
+    }
+
+    void refresh_title_edit_text() {
+        if (!edit_title) return;
+        const std::wstring now = model.editor_loaded() ? xg::from_u8(model.editor_chart().title)
+                                                       : std::wstring();
+        if (control_text(edit_title) != now) set_control_text(edit_title, now);
+    }
+
+    // 提交标题编辑（失焦 / Enter / 点击别处 / 滚轮触发），并刷新子控件为规范化后的标题
+    void commit_native_title() {
+        if (!model.meta_edit_active || model.meta_edit_field != 2) return;
+        pull_title_text();
+        const std::wstring msg = model.meta_input_commit(rows_visible());
+        if (!msg.empty()) notify(msg);
+        refresh_title_edit_text();
+        invalidate();
+    }
+
+    void cancel_native_title() {
+        if (model.meta_edit_active && model.meta_edit_field == 2) model.meta_input_cancel();
+        refresh_title_edit_text();
+        if (title_focused()) SetFocus(hwnd);
+        invalidate();
+    }
+
+    // 统一的谱面信息卡提交入口：标题提交原生 EDIT 内容，BPM / 步进保持软件输入
+    std::wstring commit_meta_input() {
+        if (!model.meta_edit_active) return std::wstring();
+        if (model.meta_edit_field == 2) {
+            pull_title_text();
+            const bool had_focus = title_focused();
+            const std::wstring msg = model.meta_input_commit(rows_visible());
+            refresh_title_edit_text();
+            if (had_focus) SetFocus(hwnd);   // 会触发 WM_KILLFOCUS；此时模型已退出标题态
+            return msg;
+        }
+        return model.meta_input_commit(rows_visible());
+    }
+
+    void place_edit(HWND h, bool show, const RectF& r) {
+        if (!h) return;
+        const bool was_visible = IsWindowVisible(h) != 0;
+        if (!show) {
+            if (was_visible) ShowWindow(h, SW_HIDE);
+            return;
+        }
+        RECT cur{};
+        GetWindowRect(h, &cur);
+        POINT tl{cur.left, cur.top};
+        ScreenToClient(hwnd, &tl);
+        const int x = (int)std::lround(r.X);
+        const int y = (int)std::lround(r.Y);
+        const int w = std::max(16, (int)std::lround(r.Width));
+        const int hh = std::max(12, (int)std::lround(r.Height));
+        if (!was_visible || tl.x != x || tl.y != y || (cur.right - cur.left) != w ||
+            (cur.bottom - cur.top) != hh) {
+            SetWindowPos(h, nullptr, x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (!was_visible) ShowWindow(h, SW_SHOWNA);
+    }
+
+    // 每次绘制后同步：按登记的矩形摆放/显隐原生输入框，并在模型与控件之间对齐文字
+    void sync_field_edits() {
+        const bool modal = model.welcome_visible || model.import_report.visible ||
+                           model.quantize_panel_visible || model.fold_panel_visible ||
+                           model.target_picker_visible || model.risk_dialog_visible;
+        // 换页 / 重载 / 撤销等导致模型侧退出标题态：结束会话并收回子控件焦点
+        if (!(model.meta_edit_active && model.meta_edit_field == 2) ||
+            model.page != Page::Editor) {
+            if (title_focused()) SetFocus(hwnd);
+        }
+        const bool show_search = !modal && model.page == Page::Library && has_search_rect;
+        const bool show_title =
+            !modal && model.page == Page::Editor && has_title_rect && model.editor_loaded();
+        if (show_search) {
+            place_edit(edit_search, true, search_edit_rect);
+            if (edit_search) {
+                const std::wstring want = model.search();
+                if (control_text(edit_search) != want) {
+                    const bool had_focus = search_focused();
+                    set_control_text(edit_search, want);
+                    if (had_focus) {
+                        const int n = (int)want.size();
+                        SendMessageW(edit_search, EM_SETSEL, (WPARAM)n, (LPARAM)n);
+                    }
+                }
+            }
+        } else {
+            place_edit(edit_search, false, search_edit_rect);
+        }
+        if (show_title) {
+            place_edit(edit_title, true, title_edit_rect);
+            if (edit_title) {
+                const bool editing = model.meta_edit_active && model.meta_edit_field == 2;
+                const std::wstring want =
+                    editing ? model.meta_edit_buf
+                            : (model.editor_loaded() ? xg::from_u8(model.editor_chart().title)
+                                                     : std::wstring());
+                // 正在用原生控件编辑时不覆盖文字，避免重置光标与选区
+                if (control_text(edit_title) != want && !(editing && title_focused()))
+                    set_control_text(edit_title, want);
+            }
+        } else {
+            place_edit(edit_title, false, title_edit_rect);
+        }
+    }
+
     void copy_import_report() {
         ImportOutcome::Report& rep = model.import_report;
         if (!rep.visible) return;
@@ -873,6 +1113,12 @@ struct Shell {
               capture_idx};
         ui::sync_risk_scroll(c);   // 风险告知滚动上限先同步，绘制函数保持只读
         ui::draw_shell(c);
+        // 记录本次页面登记的输入框内框，并同步原生 EDIT 子控件的位置 / 显隐 / 文字
+        has_search_rect = c.has_search_edit;
+        search_edit_rect = c.search_edit_rect;
+        has_title_rect = c.has_title_edit;
+        title_edit_rect = c.title_edit_rect;
+        sync_field_edits();
         BitBlt(dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
     }
 
@@ -1196,7 +1442,7 @@ struct Shell {
             if (!msg.empty()) notify(msg);
         }
         if (model.meta_edit_active) {
-            const std::wstring msg = model.meta_input_commit(rows_visible());
+            const std::wstring msg = commit_meta_input();
             if (!msg.empty()) notify(msg);
         }
         // 离开编辑页前先处理未保存修改（保存 / 放弃 / 取消）
@@ -1215,7 +1461,7 @@ struct Shell {
             search_focus = false;
             model.go(Page::Settings);
         } else if (id == ui::ids::kLibSearch) {
-            search_focus = true;
+            focus_search_edit();
         } else if (starts_with(id, ui::ids::kLibFilterPrefix)) {
             const int f = id_number(id, ui::ids::kLibFilterPrefix);
             model.set_filter(f <= 0 ? Filter::All : (f == 1 ? Filter::Folded : Filter::Favorite));
@@ -1316,8 +1562,11 @@ struct Shell {
                 model.quantize_panel_visible = true;
             }
         } else if (id == ui::ids::kEditorMetaTitle) {
-            const std::wstring msg = model.meta_input_begin(2);
-            if (!msg.empty()) notify(msg);
+            // 标题是系统原生 EDIT 子控件：聚焦它即可开始编辑（WM_SETFOCUS → begin_title_edit）
+            if (edit_title && IsWindowVisible(edit_title)) {
+                if (!title_focused()) SetFocus(edit_title);
+                invalidate();
+            }
         } else if (id == ui::ids::kEditorMetaBpm) {
             const std::wstring msg = model.meta_input_begin(0);
             if (!msg.empty()) notify(msg);
@@ -1382,6 +1631,11 @@ struct Shell {
             pause_preview_for_seek();
             const std::wstring msg = model.editor_toggle_select(idx);
             if (!msg.empty()) notify(msg);
+        } else if (starts_with(id, ui::ids::kEditorNotePrefix)) {
+            // 轨道预览里点音符：事件表跳到对应行（该行滚到顶部并选中），预览时间轴保持不动
+            const int note = id_number(id, ui::ids::kEditorNotePrefix);
+            const int row = model.editor_view_row_of_note(note);
+            if (row >= 0) model.editor_reveal_row(row, rows_visible());
         } else if (starts_with(id, ui::ids::kEditorRowPrefix)) {
             // 整行其它区域：普通谱单选该行；折叠谱移动选择框并清空多选集合
             const int idx = id_number(id, ui::ids::kEditorRowPrefix);
@@ -1605,13 +1859,6 @@ struct Shell {
         } else if (!model.preview_playing) {
             preview_audio.stop();   // 幂等：音频已自然播完时释放设备（含 MIDI 句柄）
         }
-        if (search_focus && model.page == Page::Library) {
-            const int phase = (int)((now / 530) % 2);
-            if (phase != caret_phase) {
-                caret_phase = phase;
-                dirty = true;
-            }
-        }
         if (model.risk_dialog_visible) {
             // 3s 冷却倒计时：按秒推进刷新一次，让按钮从灰变红
             const int sec = (int)((now - model.risk_open_ms) / 1000);
@@ -1624,6 +1871,97 @@ struct Shell {
         if (dirty) invalidate();
     }
 };
+
+// 原生输入框子类化：系统负责光标 / 选区 / 鼠标拖动 / 剪贴板快捷键 / 右键菜单；
+// 这里只补三件事：单行 EDIT 缺失的 Ctrl+A、Enter/Esc 的提交与取消、空框占位提示。
+LRESULT CALLBACK field_edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    const bool is_title = (h == g_title_edit);
+    Shell* sh = is_title ? g_title_edit_owner : g_search_edit_owner;
+    WNDPROC orig = is_title ? g_title_edit_orig : g_search_edit_orig;
+    if (!sh || !orig) return DefWindowProcW(h, msg, wp, lp);
+    switch (msg) {
+    case WM_SETFOCUS:
+        if (is_title) {
+            sh->begin_title_edit();
+            sh->invalidate();
+        } else {
+            sh->search_focus = true;
+            sh->invalidate();
+        }
+        break;
+    case WM_KILLFOCUS: {
+        const LRESULT r = CallWindowProcW(orig, h, msg, wp, lp);
+        if (is_title) {
+            if (sh->model.meta_edit_active && sh->model.meta_edit_field == 2)
+                sh->commit_native_title();
+        } else if (sh->search_focus) {
+            sh->search_focus = false;
+            sh->invalidate();
+        }
+        return r;
+    }
+    case WM_KEYDOWN: {
+        if (wp == VK_RETURN) {
+            if (is_title) sh->commit_native_title();
+            SetFocus(sh->hwnd);   // 失焦同时触发标题提交 / 搜索框退出焦点态
+            return 0;
+        }
+        if (wp == VK_ESCAPE) {
+            if (is_title) sh->cancel_native_title();   // 内部已收回焦点
+            else SetFocus(sh->hwnd);
+            return 0;
+        }
+        if (wp == 'A' && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+            // 单行 EDIT 默认不响应 Ctrl+A，补发系统全选；其余编辑快捷键系统原生支持
+            SendMessageW(h, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        break;
+    }
+    case WM_CHAR:
+        // 避免 Enter/Esc 提示音与 Ctrl+A 产生的控制字符插入
+        if (wp == VK_RETURN || wp == VK_ESCAPE || wp == 1) return 0;
+        break;
+    case WM_MOUSEWHEEL:
+        // 滚轮交给主界面按原逻辑处理：先结束当前输入会话并把焦点还给主窗口
+        if (is_title) {
+            sh->commit_native_title();
+            SetFocus(sh->hwnd);
+        } else if (GetFocus() == h) {
+            SetFocus(sh->hwnd);
+        }
+        SendMessageW(sh->hwnd, WM_MOUSEWHEEL, wp, lp);
+        return 0;
+    case WM_PAINT: {
+        // 单行 EDIT 没有原生 placeholder：空框时自绘占位提示，其余情况走系统绘制
+        if (GetWindowTextLengthW(h) == 0 && sh->field_font_title && sh->field_font_search) {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc;
+            GetClientRect(h, &rc);
+            FillRect(dc, &rc, is_title ? sh->brush_title : sh->brush_search);
+            wchar_t empty[4] = {};
+            if (GetWindowTextW(h, empty, 4) == 0) {
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, RGB(139, 149, 167));
+                HGDIOBJ old = SelectObject(dc, is_title ? sh->field_font_title
+                                                        : sh->field_font_search);
+                RECT tr = rc;
+                tr.left += 2;
+                DrawTextW(dc, is_title ? L"未命名" : L"搜索标题或拼音首字母…", -1, &tr,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(dc, old);
+            }
+            EndPaint(h, &ps);
+            return 0;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return CallWindowProcW(orig, h, msg, wp, lp);
+}
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Shell* sh = nullptr;
@@ -1643,7 +1981,43 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE:
         SetTimer(hwnd, kTimerId, kTimerMs, nullptr);
         DragAcceptFiles(hwnd, TRUE);
+        sh->create_field_edits();
         return 0;
+    case WM_COMMAND: {
+        const HWND ctl = reinterpret_cast<HWND>(lp);
+        const int code = HIWORD(wp);
+        if (ctl && sh->edit_search && ctl == sh->edit_search && code == EN_CHANGE &&
+            !sh->syncing_edit) {
+            const std::wstring text = sh->control_text(ctl);
+            if (sh->model.search() != text) sh->model.set_search(text);
+            sh->invalidate();
+            return 0;
+        }
+        if (ctl && sh->edit_title && ctl == sh->edit_title && code == EN_CHANGE &&
+            !sh->syncing_edit) {
+            if (sh->model.meta_edit_active && sh->model.meta_edit_field == 2) {
+                sh->model.meta_edit_buf = sh->control_text(ctl);
+                sh->invalidate();
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_CTLCOLOREDIT: {
+        const HDC dc = reinterpret_cast<HDC>(wp);
+        const HWND ctl = reinterpret_cast<HWND>(lp);
+        if (ctl && ctl == sh->edit_search && sh->brush_search) {
+            SetTextColor(dc, RGB(31, 38, 51));
+            SetBkColor(dc, RGB(255, 255, 255));
+            return reinterpret_cast<LRESULT>(sh->brush_search);
+        }
+        if (ctl && ctl == sh->edit_title && sh->brush_title) {
+            SetTextColor(dc, RGB(31, 38, 51));
+            SetBkColor(dc, RGB(247, 249, 252));
+            return reinterpret_cast<LRESULT>(sh->brush_title);
+        }
+        break;
+    }
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
         mmi->ptMinTrackSize.x = 1080;
@@ -1754,7 +2128,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!commit_msg.empty()) sh->notify(commit_msg);
             }
             if (sh->model.meta_edit_active) {
-                const std::wstring commit_msg = sh->model.meta_input_commit(sh->rows_visible());
+                const std::wstring commit_msg = sh->commit_meta_input();
                 if (!commit_msg.empty()) sh->notify(commit_msg);
             }
             if (sh->search_focus) {
@@ -1805,7 +2179,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (sh->model.import_report.visible || sh->model.quantize_panel_visible ||
             sh->model.fold_panel_visible || sh->model.target_picker_visible ||
             sh->model.risk_dialog_visible) return 0;
-        if (sh->model.meta_edit_active && sh->model.page == Page::Editor) {
+        // BPM / 步进（软件输入，需要按数字过滤）：标题与搜索框已改用原生 EDIT，不会走到这里
+        if (sh->model.meta_edit_active && sh->model.page == Page::Editor &&
+            sh->model.meta_edit_field != 2) {
             const wchar_t ch = (wchar_t)wp;
             if (ch == 8) sh->model.meta_input_backspace();
             else sh->model.meta_input_char(ch);
@@ -1818,20 +2194,6 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else sh->model.editor_input_digit(ch);
             sh->invalidate();
             return 0;
-        }
-        if (!sh->search_focus || sh->model.page != Page::Library) return 0;
-        const wchar_t ch = (wchar_t)wp;
-        std::wstring q = sh->model.search();
-        if (ch == 8) {
-            if (!q.empty()) {
-                q.pop_back();
-                sh->model.set_search(q);
-                sh->invalidate();
-            }
-        } else if (ch >= 32 && ch != 127 && q.size() < 32) {
-            q.push_back(ch);
-            sh->model.set_search(q);
-            sh->invalidate();
         }
         return 0;
     }
@@ -1884,17 +2246,31 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             sh->on_capture_key(vk);
             return 0;
         }
-        // 谱面信息卡 标题 / BPM / 步进 输入：Enter 确认，Esc 取消，标题支持 Ctrl+V 粘贴
-        if (sh->model.meta_edit_active && sh->model.page == Page::Editor) {
+        // 谱面信息卡 BPM / 步进（软件输入）：Enter 确认，Esc 取消，
+        // 方向键 / Home / End 移动光标，Delete 删光标处字符，Ctrl+A 全选、Ctrl+C 复制
+        if (sh->model.meta_edit_active && sh->model.page == Page::Editor &&
+            sh->model.meta_edit_field != 2) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if (vk == VK_RETURN) {
-                const std::wstring commit_msg = sh->model.meta_input_commit(sh->rows_visible());
+                const std::wstring commit_msg = sh->commit_meta_input();
                 if (!commit_msg.empty()) sh->notify(commit_msg);
             } else if (vk == VK_ESCAPE) {
                 sh->model.meta_input_cancel();
-            } else if (vk == 'V' && sh->model.meta_edit_field == 2 &&
-                       (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-                std::wstring clip;
-                if (sh->clipboard_text(&clip)) sh->model.meta_input_text(clip);
+            } else if (vk == VK_LEFT) {
+                sh->model.meta_input_caret_left();
+            } else if (vk == VK_RIGHT) {
+                sh->model.meta_input_caret_right();
+            } else if (vk == VK_HOME) {
+                sh->model.meta_input_caret_home();
+            } else if (vk == VK_END) {
+                sh->model.meta_input_caret_end();
+            } else if (vk == VK_DELETE) {
+                sh->model.meta_input_delete();
+            } else if (vk == 'A' && ctrl) {
+                sh->model.meta_input_select_all();
+            } else if (vk == 'C' && ctrl) {
+                const std::wstring sel = sh->model.meta_input_selection();
+                if (!sel.empty()) sh->copy_text_to_clipboard(sel);
             }
             sh->invalidate();
             return 0;
@@ -1930,19 +2306,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (sh->model.recording && sh->rec_key_down(vk)) return 0;
         if (vk == VK_ESCAPE) {
-            if (sh->search_focus) {
-                sh->search_focus = false;
-            } else if (sh->model.page == Page::Editor) {
+            if (sh->model.page == Page::Editor) {
                 if (sh->maybe_leave_editor()) sh->model.back_to_library();
             }
             sh->invalidate();
-            return 0;
-        }
-        if (sh->search_focus) {
-            if (vk == VK_RETURN) {
-                sh->search_focus = false;
-                sh->invalidate();
-            }
             return 0;
         }
         if (sh->model.page == Page::Library) {
@@ -2072,7 +2439,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!commit_msg.empty()) sh->notify(commit_msg);
             }
             if (sh->model.meta_edit_active) {
-                const std::wstring commit_msg = sh->model.meta_input_commit(sh->rows_visible());
+                const std::wstring commit_msg = sh->commit_meta_input();
                 if (!commit_msg.empty()) sh->notify(commit_msg);
             }
             const int d = GET_WHEEL_DELTA_WPARAM(wp);
@@ -2082,6 +2449,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const std::wstring hover_id = sh->hit_at(pt.x, pt.y);
             const bool ctrlWheel = sh->ctrl_down || (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool onPreview = hover_id == ui::ids::kEditorTrack || hover_id == ui::ids::kEditorSeek ||
+                                   starts_with(hover_id, ui::ids::kEditorNotePrefix) ||
                                    starts_with(hover_id, ui::ids::kEditorZoomPrefix);
             // Ctrl+滚轮：缩放轨道预览（判定线上方可视窗口）
             if (ctrlWheel) {
@@ -2124,6 +2492,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(hwnd, kTimerId);
         sh->preview_audio.stop();
+        sh->destroy_field_edits();
         sh->release_surface();
         PostQuitMessage(0);
         return 0;

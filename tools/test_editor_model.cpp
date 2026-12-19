@@ -140,6 +140,26 @@ int main() {
         m.preview_zoom = 1.0;
         m.preview_pos = 0.0;
     }
+    // 点击轨道预览音符：对应事件表行滚到顶部并选中，预览时间轴不变
+    {
+        m.editor_scroll = 0;
+        m.editor_row = 0;
+        m.preview_pos = 0.42;
+        m.editor_reveal_row(1, 2);
+        check(m.editor_row == 1 && m.editor_scroll == 1 &&
+                  m.editor_is_selected(1) && !m.editor_is_selected(0),
+              "reveal row selects it and scrolls to top");
+        check(std::fabs(m.preview_pos - 0.42) < 1e-6,
+              "reveal row keeps preview timeline unchanged");
+        m.editor_reveal_row(2, 2);
+        check(m.editor_row == 2 && m.editor_scroll == 1 && m.editor_is_selected(2),
+              "reveal near end clamps scroll to last page");
+        m.editor_reveal_row(0, 20);
+        check(m.editor_row == 0 && m.editor_scroll == 0 && m.editor_is_selected(0),
+              "reveal first row scrolls back to top");
+        m.editor_select_row(1);   // 恢复后续调整用例依赖的当前行
+        m.preview_pos = 0.0;
+    }
     m.editor_set_field(0);
     const int64_t at_before = m.editor_chart().notes[1].at;
     m.editor_adjust(10, 20);
@@ -260,7 +280,8 @@ int main() {
         check(q.editor_chart().bpm == 120 && q.editor_chart().step == 8,
               "draft starts at 120 BPM · 1/8");
 
-        check(q.meta_input_begin(0).empty() && q.meta_edit_active && q.meta_edit_buf == L"120",
+        check(q.meta_input_begin(0).empty() && q.meta_edit_active && q.meta_edit_buf == L"120" &&
+                  q.meta_edit_caret == 3 && q.meta_edit_fresh,
               "click BPM prefills 120");
         q.meta_input_char(L'1');
         q.meta_input_char(L'4');
@@ -270,6 +291,19 @@ int main() {
         check(q.editor_chart().bpm == 140.0 && !q.meta_edit_active, "BPM → 140",
               std::to_string(q.editor_chart().bpm));
         check(bpm_msg.find(L"BPM 140") != std::wstring::npos, "commit hint shows new BPM");
+        check(q.meta_input_begin(0).empty() && q.meta_edit_buf == L"140", "reopen BPM 140");
+        q.meta_input_caret_left();
+        q.meta_input_char(L'5');
+        check(q.meta_edit_buf == L"1450" && q.meta_edit_caret == 3,
+              "BPM: arrow then digit inserts at caret instead of replacing all");
+        q.meta_input_delete();
+        check(q.meta_edit_buf == L"145", "BPM: Delete removes char at caret");
+        q.meta_input_select_all();
+        check(q.meta_input_selection() == L"145", "BPM: Ctrl+A selects all digits");
+        q.meta_input_char(L'9');
+        check(q.meta_edit_buf == L"9" && q.meta_input_selection().empty(),
+              "BPM: digit replaces selection");
+        q.meta_input_cancel();
 
         check(q.meta_input_begin(1).empty() && q.meta_edit_buf == L"8", "click 步进 prefills 8");
         q.meta_input_char(L'1');
@@ -987,10 +1021,56 @@ int main() {
         check(td.toggle_favorite(0), "favorite: draft can be toggled in memory");
         td.editor_insert_lane(0, 20);
         check(td.meta_input_begin(2).empty() && td.meta_edit_active &&
-                  td.meta_edit_field == 2 && td.meta_edit_buf == L"新谱面",
-              "title: click prefills current title");
-        td.meta_input_text(L"  夜曲 No.1  ");
-        check(td.meta_edit_buf == L"  夜曲 No.1  ", "title: text input replaces prefilled title");
+                  td.meta_edit_field == 2 && td.meta_edit_buf == L"新谱面" &&
+                  td.meta_edit_caret == 3 && !td.meta_edit_fresh,
+              "title: click prefills current title with caret at end");
+        td.meta_input_caret_left();
+        check(td.meta_edit_caret == 2, "title: Left moves caret");
+        td.meta_input_caret_right();
+        check(td.meta_edit_caret == 3, "title: Right moves caret");
+        td.meta_input_backspace();
+        check(td.meta_edit_buf == L"新谱" && td.meta_edit_caret == 2,
+              "title: Backspace deletes one char before caret (not whole field)");
+        td.meta_input_caret_home();
+        td.meta_input_delete();
+        check(td.meta_edit_buf == L"谱" && td.meta_edit_caret == 0,
+              "title: Home + Delete removes char at caret");
+        td.meta_input_char(L'夜');
+        td.meta_input_char(L'曲');
+        check(td.meta_edit_buf == L"夜曲谱" && td.meta_edit_caret == 2,
+              "title: typing inserts at caret");
+        td.meta_input_caret_end();
+        td.meta_input_backspace();
+        td.meta_input_text(L" No.1");
+        check(td.meta_edit_buf == L"夜曲 No.1" && td.meta_edit_caret == 7,
+              "title: paste inserts at caret");
+        // Ctrl+A 全选 → Ctrl+C 复制 → 输入 / 退格 / 粘贴替换选区
+        check(td.meta_input_selection().empty() && !td.meta_input_sel_range(nullptr, nullptr),
+              "title: no selection by default");
+        td.meta_input_select_all();
+        int slo = -1, shi = -1;
+        check(td.meta_input_sel_range(&slo, &shi) && slo == 0 && shi == 7 &&
+                  td.meta_input_selection() == L"夜曲 No.1",
+              "title: Ctrl+A selects all text");
+        td.meta_input_caret_left();
+        check(td.meta_input_selection().empty() && !td.meta_input_sel_range(&slo, &shi) &&
+                  td.meta_edit_caret == 6,
+              "title: moving caret clears selection");
+        td.meta_input_select_all();
+        td.meta_input_backspace();
+        check(td.meta_edit_buf.empty() && td.meta_edit_caret == 0 &&
+                  td.meta_input_selection().empty(),
+              "title: Backspace deletes whole selection");
+        td.meta_input_text(L"abc");
+        td.meta_input_select_all();
+        td.meta_input_char(L'X');
+        check(td.meta_edit_buf == L"X" && td.meta_edit_caret == 1 &&
+                  td.meta_input_selection().empty(),
+              "title: typing replaces selection");
+        td.meta_input_select_all();
+        td.meta_input_text(L"夜曲 No.1");
+        check(td.meta_edit_buf == L"夜曲 No.1" && td.meta_edit_caret == 7,
+              "title: paste replaces selection");
         const std::wstring title_msg = td.meta_input_commit(20);
         check(xg::from_u8(td.editor_chart().title) == L"夜曲 No.1" && td.editor_dirty() &&
                   title_msg.find(L"标题已改为") != std::wstring::npos,
@@ -1002,7 +1082,9 @@ int main() {
                   xg::from_u8(td.editor_chart().title) == L"夜曲 No.1",
               "title: redo reapplies new title");
         check(td.meta_input_begin(2).empty(), "title: reopen edit");
-        td.meta_input_backspace();   // 首个退格清掉预填整格
+        while (!td.meta_edit_buf.empty()) td.meta_input_backspace();
+        check(td.meta_edit_buf.empty() && td.meta_edit_caret == 0,
+              "title: repeated Backspace clears field at the end");
         const std::wstring empty_msg = td.meta_input_commit(20);
         check(empty_msg.find(L"不能为空") != std::wstring::npos &&
                   xg::from_u8(td.editor_chart().title) == L"夜曲 No.1",

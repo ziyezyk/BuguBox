@@ -964,6 +964,26 @@ void StudioModel::editor_focus_row(int idx) {
     preview_seek_to_row(editor_row);
 }
 
+// 由轨道预览音符反查事件表：行为与点击事件表整行一致（普通谱单选该行、
+// 折叠谱移动选择框并清空多选），但不调用 preview_seek_to_row，避免画面跳动。
+void StudioModel::editor_reveal_row(int row, int rows_visible) {
+    const int nr = (int)editor_view_rows().size();
+    if (nr <= 0) {
+        editor_row = 0;
+        editor_selected.clear();
+        editor_scroll = 0;
+        return;
+    }
+    editor_row = std::max(0, std::min(nr - 1, row));
+    if (editor_is_folded()) editor_selected.clear();
+    else editor_selected.assign(1, editor_row);
+    if (rows_visible < 1) rows_visible = 1;
+    // 选中行尽量贴到可视区顶部；靠近末尾时夹到最后一页，避免下方出现空白
+    const int max_scroll = std::max(0, nr - rows_visible);
+    editor_scroll = std::min(editor_row, max_scroll);
+    if (editor_scroll < 0) editor_scroll = 0;
+}
+
 std::wstring StudioModel::editor_toggle_select(int row) {
     if (!editor_loaded_) return L"请先打开谱面";
     const int nr = (int)editor_view_rows().size();
@@ -1511,32 +1531,78 @@ std::wstring StudioModel::meta_input_begin(int field) {
     else if (meta_edit_field == 1) meta_edit_buf = std::to_wstring(editor_chart_.step);
     else meta_edit_buf = xg::from_u8(editor_chart_.title);
     meta_edit_active = true;
-    meta_edit_fresh = true;
+    // 光标停在末尾；标题保留原文，可直接方向键移到要改的位置；
+    // BPM / 步进保留「首个数字覆盖整格」的老习惯（移动光标后改为局部插入）。
+    meta_edit_caret = (int)meta_edit_buf.size();
+    meta_edit_sel_anchor = -1;
+    meta_edit_fresh = (meta_edit_field != 2);
     return std::wstring();
+}
+
+bool StudioModel::meta_input_sel_range(int* lo, int* hi) const {
+    if (!meta_edit_active || meta_edit_sel_anchor < 0 || meta_edit_sel_anchor == meta_edit_caret)
+        return false;
+    const int n = (int)meta_edit_buf.size();
+    int a = std::max(0, std::min(n, meta_edit_sel_anchor));
+    int c = std::max(0, std::min(n, meta_edit_caret));
+    if (a == c) return false;
+    if (lo) *lo = std::min(a, c);
+    if (hi) *hi = std::max(a, c);
+    return true;
+}
+
+std::wstring StudioModel::meta_input_selection() const {
+    int lo = 0, hi = 0;
+    if (!meta_input_sel_range(&lo, &hi)) return std::wstring();
+    return meta_edit_buf.substr((size_t)lo, (size_t)(hi - lo));
+}
+
+void StudioModel::meta_input_select_all() {
+    if (!meta_edit_active) return;
+    meta_edit_fresh = false;
+    meta_edit_sel_anchor = 0;
+    meta_edit_caret = (int)meta_edit_buf.size();
+}
+
+bool StudioModel::meta_erase_selection() {
+    int lo = 0, hi = 0;
+    if (!meta_input_sel_range(&lo, &hi)) return false;
+    meta_edit_buf.erase(meta_edit_buf.begin() + lo, meta_edit_buf.begin() + hi);
+    meta_edit_caret = lo;
+    meta_edit_sel_anchor = -1;
+    meta_edit_fresh = false;
+    return true;
 }
 
 void StudioModel::meta_input_char(wchar_t ch) {
     if (!meta_edit_active) return;
+    if (meta_edit_caret < 0) meta_edit_caret = 0;
+    if (meta_edit_caret > (int)meta_edit_buf.size())
+        meta_edit_caret = (int)meta_edit_buf.size();
     if (meta_edit_field == 2) {
-        // 标题：任意可打印字符，换行 / Tab 归一为空格
+        // 标题：任意可打印字符，换行 / Tab 归一为空格；在光标处插入（有选区时先替换选区）
         if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
         if (ch < 32 || ch == 127) return;
-        if (meta_edit_fresh) {
-            meta_edit_buf.clear();
-            meta_edit_fresh = false;
-        }
-        if (meta_edit_buf.size() < kMaxTitleChars) meta_edit_buf.push_back(ch);
+        meta_erase_selection();
+        meta_edit_fresh = false;
+        if (meta_edit_buf.size() >= (size_t)kMaxTitleChars) return;
+        meta_edit_buf.insert(meta_edit_buf.begin() + meta_edit_caret, ch);
+        ++meta_edit_caret;
         return;
     }
     if (ch != L'.' && (ch < L'0' || ch > L'9')) return;
     if (meta_edit_field == 1 && ch == L'.') return;   // 步进是整数
     const bool dot = ch == L'.';
+    meta_erase_selection();                           // 数字格有选区时同样先替换选区
     if (dot && meta_edit_buf.find(L'.') != std::wstring::npos) return;
     if (meta_edit_fresh) {
         meta_edit_buf.clear();
+        meta_edit_caret = 0;
         meta_edit_fresh = false;
     }
-    if (meta_edit_buf.size() < 8) meta_edit_buf.push_back(ch);
+    if (meta_edit_buf.size() >= 8) return;
+    meta_edit_buf.insert(meta_edit_buf.begin() + meta_edit_caret, ch);
+    ++meta_edit_caret;
 }
 
 void StudioModel::meta_input_text(const std::wstring& s) {
@@ -1546,18 +1612,72 @@ void StudioModel::meta_input_text(const std::wstring& s) {
 
 void StudioModel::meta_input_backspace() {
     if (!meta_edit_active) return;
+    if (meta_erase_selection()) return;
     if (meta_edit_fresh) {
         meta_edit_buf.clear();
+        meta_edit_caret = 0;
         meta_edit_fresh = false;
-    } else if (!meta_edit_buf.empty()) {
-        meta_edit_buf.pop_back();
+        return;
     }
+    if (meta_edit_caret > (int)meta_edit_buf.size())
+        meta_edit_caret = (int)meta_edit_buf.size();
+    if (meta_edit_caret > 0) {
+        meta_edit_buf.erase(meta_edit_buf.begin() + (meta_edit_caret - 1));
+        --meta_edit_caret;
+    }
+}
+
+void StudioModel::meta_input_delete() {
+    if (!meta_edit_active) return;
+    if (meta_erase_selection()) return;
+    if (meta_edit_fresh) {
+        meta_edit_buf.clear();
+        meta_edit_caret = 0;
+        meta_edit_fresh = false;
+        return;
+    }
+    if (meta_edit_caret < 0) meta_edit_caret = 0;
+    if (meta_edit_caret < (int)meta_edit_buf.size())
+        meta_edit_buf.erase(meta_edit_buf.begin() + meta_edit_caret);
+}
+
+void StudioModel::meta_input_caret_left() {
+    if (!meta_edit_active) return;
+    meta_edit_sel_anchor = -1;   // 移动光标即取消选区
+    meta_edit_fresh = false;   // 移动光标意味着要原地修改，不再整格覆盖
+    if (meta_edit_caret > 0) --meta_edit_caret;
+    if (meta_edit_caret > (int)meta_edit_buf.size())
+        meta_edit_caret = (int)meta_edit_buf.size();
+}
+
+void StudioModel::meta_input_caret_right() {
+    if (!meta_edit_active) return;
+    meta_edit_sel_anchor = -1;
+    meta_edit_fresh = false;
+    if (meta_edit_caret < (int)meta_edit_buf.size()) ++meta_edit_caret;
+    if (meta_edit_caret < 0) meta_edit_caret = 0;
+}
+
+void StudioModel::meta_input_caret_home() {
+    if (!meta_edit_active) return;
+    meta_edit_sel_anchor = -1;
+    meta_edit_fresh = false;
+    meta_edit_caret = 0;
+}
+
+void StudioModel::meta_input_caret_end() {
+    if (!meta_edit_active) return;
+    meta_edit_sel_anchor = -1;
+    meta_edit_fresh = false;
+    meta_edit_caret = (int)meta_edit_buf.size();
 }
 
 void StudioModel::meta_input_cancel() {
     meta_edit_active = false;
     meta_edit_fresh = false;
     meta_edit_buf.clear();
+    meta_edit_caret = 0;
+    meta_edit_sel_anchor = -1;
 }
 
 std::wstring StudioModel::meta_input_commit(int rows_visible) {

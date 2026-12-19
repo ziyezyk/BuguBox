@@ -171,7 +171,9 @@ inline bool fold_active() { return g_fold_keys < kFullKeys; }
 // 演示模式也不走映射（演示按 7 键原轨喂判定，不向游戏注入输入）。
 // 显示折叠但无授权时：玩家按显示轨只在本机判定，不往游戏注入原始键。
 inline bool fold_inject_armed() {
-    return fold_active() && !g_auto_play && !demo_active() && studio::consent_valid(g_consent);
+    // 折叠映射注入由手动跟弹和折叠谱自动弹奏共用：两者都需要已对齐的目标游戏
+    // 和有效的风险告知授权；演示模式不产生任何注入。
+    return fold_active() && !demo_active() && studio::consent_valid(g_consent);
 }
 // 显示轨 disp 对应的玩家物理键（g_keys.lane 下标）
 inline int fold_key_index(int disp) { return fold_key_offset(g_fold_keys) + disp; }
@@ -557,8 +559,9 @@ inline void keyq_push(int vk, i64 ts, bool down) {
 }
 
 // 前台是否属于本会话：游戏窗口或叠加层自己（未对齐时的独立打谱窗口）。
-// 全局键盘钩子在其它程序打字时也会收到事件，但只有这两个窗口在前台时才允许
-// 进判定队列 / 触发操作热键，避免抢用户正在使用的浏览器、聊天框等。
+// 轨道键只在会话窗口位于前台时记录，避免在浏览器、聊天框打字时误触发判定。
+// 操作热键（退出 / 播放暂停 / 重新对齐 / 手动对齐 / 对齐前 Esc）则始终全局监听：
+// 用户切到别的窗口回消息时也能按 F9 直接关掉叠加层。
 bool input_target_active() {
     const HWND fg = GetForegroundWindow();
     if (!fg) return false;
@@ -567,11 +570,16 @@ bool input_target_active() {
     return false;
 }
 
+// 注入目标（游戏窗口）是否存在且仍有效。游戏未运行时（桌面独立显示层）没有目标窗口，
+// 自动弹奏只走判定/画面、不注入按键，也不应因为“目标不在前台”被暂停。
+bool game_window_present() {
+    return g_game_hwnd != nullptr && IsWindow(g_game_hwnd) != 0;
+}
+
 // 注入目标（游戏窗口）是否在前台：SendInput 会发给当前前台窗口，
 // 只有游戏真正在前台时才允许按下注入，避免把按键打进别的程序。
 bool game_in_foreground() {
-    return g_game_hwnd != nullptr && IsWindow(g_game_hwnd) &&
-           GetForegroundWindow() == g_game_hwnd;
+    return game_window_present() && GetForegroundWindow() == g_game_hwnd;
 }
 
 LRESULT CALLBACK key_proc(int code, WPARAM wp, LPARAM lp) {
@@ -583,8 +591,17 @@ LRESULT CALLBACK key_proc(int code, WPARAM wp, LPARAM lp) {
         // （判定由 demo 路径按谱面精确时刻喂入；注入的键只发给游戏窗口）。
         if (k->flags & LLKHF_INJECTED) return CallNextHookEx(nullptr, code, wp, lp);
         const int vk = (int)k->vkCode;
-        // 只有本会话的窗口在前台才记录按键：在其它程序里打字不判定、不触发热键。
-        if (!input_target_active()) return CallNextHookEx(nullptr, code, wp, lp);
+        // 手动对齐时叠加层不抢焦点（通常还开着点击穿透），焦点可能停在别的窗口，
+        // 因此调参按键（方向键 / Enter / Esc）必须全局记录；退出键始终全局生效。
+        // 普通演奏时：操作热键仍全局入队（在聊天窗口里也能按 F9 关掉叠加层），
+        // 轨道键不入队，避免在其它程序打字时触发判定。
+        if (!input_target_active() && !g_manual_mode) {
+            const bool hotkey = vk == g_keys.exit || vk == g_keys.play_pause ||
+                                vk == g_keys.realign || vk == g_keys.manual_align ||
+                                (vk == VK_ESCAPE && !g_L.aligned);
+            if (hotkey) keyq_push(vk, qpc_us(), down);
+            return CallNextHookEx(nullptr, code, wp, lp);
+        }
         // 折叠映射注入时，玩家按的物理键要吞掉：判定照记（下面入队），但不让它
         // 到达游戏，否则游戏同时收到物理键 + 注入的原始键。只在游戏前台时吞，
         // 免得影响用户在别的程序里打字。
@@ -656,12 +673,21 @@ void auto_release(int lane) {
     inject_key_raw(g_keys.lane[lane], false);
 }
 void fold_release_injected(int disp);   // 多键折叠：松开某显示轨已注入的键（下方定义）
+// 多键折叠注入状态定义在下方折叠注入区；auto_release_all 兜底清空时也要用到。
+extern unsigned int g_fold_injected_mask[kLanes];  // 每显示轨实际注入的原始音级掩码
+extern bool g_lane_injected[kLanes];               // 原始音级当前是否处于按下态
+extern int  g_lane_owner[kLanes];                  // 当前按下态归属的显示轨
 void auto_release_all() {
     for (int l = 0; l < kLanes; ++l) auto_release(l);
     for (int d = 0; d < kLanes; ++d) {
         fold_release_injected(d);
         g_unit_idx[d] = -1;
         g_unit_step[d] = 0;
+    }
+    for (int l = 0; l < kLanes; ++l) {
+        g_fold_injected_mask[l] = 0;
+        g_lane_injected[l] = false;
+        g_lane_owner[l] = -1;
     }
 }
 
@@ -672,6 +698,11 @@ void auto_release_all() {
 // 同一显示轨上同刻有多个原始音时才一起发；松开只释放实际发出的键。
 constexpr i64 kFoldChordUs = 15000;              // 与编译期同刻归并阈值一致
 unsigned int g_fold_injected_mask[kLanes] = {};  // 每显示轨实际注入的原始音级掩码
+// 原始音级注入状态跨显示轨协调：折叠后相邻显示轨可能命中同一个原始音
+//（2k 只有两条显示轨交替，同音连按尤其常见）。若该键仍处于按下态就直接再
+// KEYDOWN，游戏会把这次按下吞掉，随后旧显示轨松手又把键放掉，表现为漏音。
+bool g_lane_injected[kLanes] = {};
+int  g_lane_owner[kLanes] = {-1, -1, -1, -1, -1, -1, -1};   // 当前按下态归属的显示轨
 
 void fold_inject_lanes(int disp, const int* lanes, int cnt, bool down) {
     if (disp < 0 || disp >= kLanes) return;
@@ -682,6 +713,8 @@ void fold_inject_lanes(int disp, const int* lanes, int cnt, bool down) {
             const unsigned int bit = 1u << lane;
             if (!(mask & bit)) continue;
             inject_key_raw(g_keys.lane[lane], false);  // 授权失效也必须松开
+            g_lane_injected[lane] = false;
+            if (g_lane_owner[lane] == disp) g_lane_owner[lane] = -1;
             mask &= ~bit;
         }
         return;
@@ -694,7 +727,20 @@ void fold_inject_lanes(int disp, const int* lanes, int cnt, bool down) {
         if (lane < 0 || lane >= kLanes) continue;
         const unsigned int bit = 1u << lane;
         if (mask & bit) continue;
+        if (g_lane_injected[lane]) {
+            // 该原始键还被另一条显示轨按着（长按未到松手时刻 / 同帧切换）：
+            // 先补一次 KEYUP 再 KEYDOWN 形成完整的新按下，并把所有权转给本显示轨，
+            // 旧显示轨之后松手不会再误放这个键。
+            const int old = g_lane_owner[lane];
+            if (old >= 0 && old < kLanes) {
+                g_fold_injected_mask[old] &= ~bit;
+                g_press_lanes_mask[old] &= ~bit;   // 旧显示轨不再持有该音，暂停恢复时不会抢回
+            }
+            inject_key_raw(g_keys.lane[lane], false);
+        }
         inject_key(g_keys.lane[lane], true);
+        g_lane_injected[lane] = true;
+        g_lane_owner[lane] = disp;
         mask |= bit;
     }
 }
@@ -832,10 +878,10 @@ bool replace_surface(HWND hwnd, int w, int h) {
     return true;
 }
 
-// 当前实际用于显示/判定的轨道数：自动弹奏、演示按谱面 7 级走（不折叠），
-// 手动跟弹才按用户选的折叠键数。这样自动弹奏的注入与判定始终对齐原始音级。
+// 当前实际用于显示/判定的轨道数：跟弹界面跟随谱面折叠键数（自动弹奏折叠谱
+// 同样按折叠轨下落）；只有内部演示模式按原始 7 轨直通。
 inline int display_keys() {
-    return (g_app.demo || auto_play_armed()) ? kLanes : g_fold_keys;
+    return g_app.demo ? kLanes : g_fold_keys;
 }
 inline bool display_folded() { return display_keys() < kLanes; }
 
@@ -1168,9 +1214,9 @@ void sync_fold_from_chart() {
     if (g_fold_keys < kFullKeys) fold_normalize_views(g_app.chart);
     g_fold_units = fold_collect_units(g_app.chart.notes.data(), g_app.chart.notes.size());
 
-    // 自动弹奏 / 演示按原始 7 轨逐音显示、判定与注入：合并组不压缩成长按，
-    // 否则一组只会注入首音键并按满整段，组内后续原始音既不会注入也不逐键切换。
-    if (g_fold_units.empty() || g_app.demo || auto_play_armed()) return;
+    // 演示模式按原始 7 轨直通，不压缩合并组；折叠谱的自动弹奏与手动跟弹一样
+    // 合并成单条长按视图，由折叠注入路径按原始时刻逐键切换（judge_at / tick_fold_units）。
+    if (g_fold_units.empty() || g_app.demo || (auto_play_armed() && !fold_active())) return;
     const size_t n = g_app.chart.notes.size();
     std::vector<char> consumed(n, 0);
     std::vector<Note> view;
@@ -1267,13 +1313,13 @@ void release_hold(int i, i64 tj) {
 }
 
 // 显示轨：折叠谱读谱面自带的 view（编辑期转换写入、玩家可改）；普通谱 view=-1 回退到 lane。
-// 演示/自动弹奏仍按原始 7 轨直通，避免与折叠显示错位。
+// 折叠谱的自动弹奏与手动跟弹走同一套折叠显示与判定；仅演示模式按原始 7 轨直通。
 inline bool note_on_display(const Note& n, int disp) {
     return note_display_lane(n) == disp;
 }
 
 inline int note_display_lane(const Note& n) {
-    if (g_app.demo || auto_play_armed()) return n.lane;
+    if (g_app.demo) return n.lane;
     return note_view(n);   // view>=0 用它；普通谱 view=-1 → lane
 }
 
@@ -1310,7 +1356,7 @@ void judge_at(int disp, i64 tj) {
 
     const Note& hit_note = notes[best];
     const int grade = bestd <= w.perfect ? kPerfect : (bestd <= w.great ? kGreat : kGood);
-    // 分组判定只在"显示折叠"时成立：演示 / 自动弹奏按原始 7 轨显示与判定（display_folded=false），
+    // 分组判定只在"显示折叠"时成立：非折叠显示（普通 7 键谱 / 演示）按原始 7 轨直通，
     // 不能再用 fold_active() 把原始轨上的同刻音当折叠和弦并进同一次按下。
     const bool group_chord = display_folded();
 
@@ -1371,7 +1417,7 @@ void judge_at(int disp, i64 tj) {
         fold_inject_lanes(disp, inject_lanes, inject_cnt, true);
         g_press_lanes_mask[disp] = hit_mask;
     } else {
-        // 非折叠显示（普通谱 / 演示 / 自动弹奏）：只记录命中原始音级供发声用，不做折叠映射注入
+        // 非折叠显示（普通 7 键谱 / 演示）：只记录命中原始音级供发声用，不做折叠映射注入
         g_press_lanes_mask[disp] = hit_mask;
     }
 }
@@ -1481,7 +1527,8 @@ void tick_fold_units(i64 tj) {
 
 // 恢复演奏时把暂停前仍按住的轨道重新注入游戏（暂停时已松开注入键，保持游戏侧状态一致）。
 void resume_injections() {
-    if (auto_play_armed()) {
+    // 非折叠的自动弹奏走 auto_press；折叠谱自动弹奏与手动跟弹统一由下方折叠注入恢复
+    if (auto_play_armed() && !display_folded()) {
         for (int l = 0; l < kLanes; ++l)
             if (g_app.held[l]) auto_press(l);
     }
@@ -1687,7 +1734,9 @@ void draw_manual_panel(Graphics& g, i64 now) {
              RectF(px + 22.0f, ty, pw - 44.0f, 18.0f), *g_app.f_tiny,
              rgba(210, 186, 178, 190), StringAlignmentNear, StringAlignmentCenter);
     ty += 19.0f;
-    put_text(g, L"Enter 保存并应用 · Esc 放弃并返回",
+    const std::wstring exit_key = studio::key_label(g_keys.exit);
+    const std::wstring save_hint = L"Enter 保存并应用 · Esc 放弃并返回 · " + exit_key + L" 退出";
+    put_text(g, save_hint.c_str(),
              RectF(px + 22.0f, ty, pw - 44.0f, 18.0f), *g_app.f_tiny,
              rgba(255, 244, 200, 160), StringAlignmentNear, StringAlignmentCenter);
     ty += 19.0f;
@@ -2275,21 +2324,22 @@ void handle_manual_key(int vk) {
 // 挪到主界面设置页，经命令行（或 settings.ini）在启动时决定，避免和游戏抢键。
 // 启动后先对齐并停在起点，按播放/暂停键才开始滚动；再按暂停/继续；结束后同一键再来一次。
 void handle_key(int vk) {
-    if (g_manual_mode) {               // 手动对齐中：按键只给调参面板用
+    // 退出键任何状态下都全局生效：手动对齐中、失焦在聊天窗口时都能按 F9 关掉叠加层
+    if (vk == g_keys.exit) {
+        if (g_log) {
+            fprintf(g_log, "key-action: exit vk=%d (manual=%d)\n", vk, (int)g_manual_mode);
+            fflush(g_log);
+        }
+        PostQuitMessage(0);
+        return;
+    }
+    if (g_manual_mode) {               // 手动对齐中：其余按键交给调参面板
         handle_manual_key(vk);
         return;
     }
     if (vk == VK_ESCAPE) {
         // 对齐游戏后 Esc 是游戏自己的菜单键，不能拿来退我们的层；Esc 不可改绑。
         if (!g_L.aligned) PostQuitMessage(0);
-        return;
-    }
-    if (vk == g_keys.exit) {
-        if (g_log) {
-            fprintf(g_log, "key-action: exit vk=%d\n", vk);
-            fflush(g_log);
-        }
-        PostQuitMessage(0);
         return;
     }
     if (vk == g_keys.play_pause) {
@@ -2625,9 +2675,10 @@ int run_gui(const std::wstring& chart_path) {
         // 跟着游戏窗口走：改分辨率 / 挪位置 / 迟到的对齐机会
         poll_game_window(now);
 
-        // 自动弹奏前台保护：只在游戏窗口处于前台时注入按键。切到其它窗口时
-        // 自动暂停并松开已注入键（不推进判定、不向别的窗口打字），回到游戏后续播。
-        if (!g_app.demo && auto_play_armed()) {
+        // 自动弹奏前台保护：只在游戏窗口确实存在、未处于手动对齐且离开前台时暂停
+        // 并松开已注入键（不向别的窗口打字），回到游戏后续播。游戏未运行时（桌面
+        // 独立显示层）没有注入目标，自动弹奏照常运行，不能因为“游戏不在前台”一直暂停。
+        if (!g_app.demo && !g_manual_mode && auto_play_armed() && game_window_present()) {
             if (!game_in_foreground()) {
                 if (g_app.running) {
                     pause_playing(now);
@@ -2739,8 +2790,10 @@ int run_gui(const std::wstring& chart_path) {
         i64 tj = s - (i64)(g_app.judge_ms * 1000.0);
         if (g_app.running) {
             // 演示与自动弹奏共用"按谱面时刻喂判定"这条路径：
-            // 演示(g_app.demo)只喂判定；自动弹奏(auto_play_armed)额外用 SendInput 把对应
-            // 轨道键注入游戏窗口，替玩家按下。注入键带 LLKHF_INJECTED，被 key_proc 过滤，
+            // 演示(g_app.demo)只喂判定；自动弹奏(auto_play_armed)额外把对应按键注入游戏窗口。
+            // 折叠谱的自动弹奏与手动跟弹一样按显示轨喂判定，注入交给折叠映射路径
+            // （press_lane → judge_at → fold_inject_lanes / tick_fold_units）；普通 7 键谱
+            // 仍由 auto_press 按原始轨道直接注入。注入键带 LLKHF_INJECTED，被 key_proc 过滤，
             // 不会再次进判定队列造成重复。
             if (g_app.demo || auto_play_armed()) {
                 // 显示轨 l 当前按住的音符对应的结算时刻（多条时取最早结束的那条）
@@ -2748,7 +2801,7 @@ int run_gui(const std::wstring& chart_path) {
                     bool found = false;
                     i64 best = 0;
                     for (size_t j = 0; j < g_app.chart.notes.size(); ++j) {
-                        if (!g_app.holding[j] || g_app.chart.notes[j].lane != l) continue;
+                        if (!g_app.holding[j] || note_display_lane(g_app.chart.notes[j]) != l) continue;
                         const Note& hn = g_app.chart.notes[j];
                         const i64 rel = hn.at + hn.hold - g_app.demo_cut_us;
                         if (!found || rel < best) {
@@ -2764,9 +2817,9 @@ int run_gui(const std::wstring& chart_path) {
                     const Note& n = g_app.chart.notes[i];
                     const i64 t_press = n.at + g_app.demo_off_us;
                     if (t_press > tj) continue;
-                    const int l = n.lane;
+                    const int l = note_display_lane(n);
                     if (g_app.held[l]) {
-                        // 该轨上一音还没抬起（帧延迟积压 / 同轨快速连续音）：先按上一音自己的
+                        // 该显示轨上一音还没抬起（帧延迟积压 / 同轨快速连续音）：先按上一音自己的
                         // 结束时刻结算并抬起，否则 press_lane 会被 held 挡掉，本音随后被误判 MISS。
                         if (g_app.press_t[l] == t_press) continue;   // 本音已按过但没接住判定，别每帧重发
                         i64 rel = 0;
@@ -2774,19 +2827,23 @@ int run_gui(const std::wstring& chart_path) {
                             release_lane(l, std::min(rel, t_press));
                         else
                             release_lane(l, std::min(g_app.press_t[l] + 60000, t_press));
-                        auto_release(l);
+                        if (!display_folded()) auto_release(l);
                     }
                     press_lane(l, t_press);
-                    auto_press(l);   // 自动弹奏：同一时刻把键注入游戏
+                    if (!display_folded()) auto_press(l);   // 自动弹奏：同一时刻把键注入游戏
                 }
-                for (int l = 0; l < kLanes; ++l) {
+                const int nkeys = display_keys();
+                for (int l = 0; l < nkeys; ++l) {
                     if (!g_app.held[l]) continue;
                     i64 rel = 0;
                     if (holding_end(l, &rel)) {
-                        if (tj >= rel) { release_lane(l, rel); auto_release(l); }
+                        if (tj >= rel) {
+                            release_lane(l, rel);
+                            if (!display_folded()) auto_release(l);
+                        }
                     } else if (tj - g_app.press_t[l] >= 60000) {
                         release_lane(l, tj);   // 单音：按 60ms 就抬，别挡住同轨下一个音
-                        auto_release(l);
+                        if (!display_folded()) auto_release(l);
                     }
                 }
             }
