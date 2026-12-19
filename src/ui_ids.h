@@ -95,6 +95,7 @@ inline constexpr const wchar_t* kRiskCancel = L"risk.cancel";
 inline constexpr const wchar_t* kRiskScroll = L"risk.scroll";
 
 // set
+inline constexpr const wchar_t* kSetAuthOpen = L"set.auth_open";
 inline constexpr const wchar_t* kSetAutocalToggle = L"set.autocal_toggle";
 inline constexpr const wchar_t* kSetAutoplayRevoke = L"set.autoplay_revoke";
 inline constexpr const wchar_t* kSetAutoplayToggle = L"set.autoplay_toggle";
@@ -117,6 +118,9 @@ inline constexpr const wchar_t* kSetReset = L"set.reset";
 inline constexpr const wchar_t* kSetSponsorPage = L"set.sponsor_page";
 inline constexpr const wchar_t* kSetSponsorHome = L"set.sponsor_home";
 inline constexpr const wchar_t* kSetSponsorGithub = L"set.sponsor_github";
+inline constexpr const wchar_t* kSetSpeedMinus = L"set.speed.minus";
+inline constexpr const wchar_t* kSetSpeedPlus = L"set.speed.plus";
+inline constexpr const wchar_t* kSetSpeedValue = L"set.speed.value";
 inline constexpr const wchar_t* kSetTabPrefix = L"set.tab.";
 inline constexpr const wchar_t* kSetTargetAdd = L"set.target.add";
 inline constexpr const wchar_t* kSetTargetDelPrefix = L"set.target.del.";

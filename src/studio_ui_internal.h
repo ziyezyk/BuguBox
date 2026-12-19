@@ -118,14 +118,16 @@ inline bool hovered(const Ctx& c, const std::wstring& id) { return c.hover == id
 constexpr float kEditorMinPrevH = 150.0f;
 constexpr float kEditorMinInfoH = 118.0f;
 constexpr float kEditorRightGap = 12.0f;
+// 编辑页底部留白：快捷键提示一行 + 谱面下方 MIDI 导入建议小字一行
+constexpr float kEditorFooterH = 46.0f;
 
 // 编辑页事件表可见行数（与 studio_pages.cpp 的 draw_editor 布局一致：
-// 内容区高度 − 工具栏 62 − 底部提示 28 − 卡片标题/表头/边距 100，每行 32px；
-// 折叠谱不再预留底部操作区，事件表与普通谱同高）。
+// 内容区高度 − 工具栏 62 − 底部提示区 kEditorFooterH − 卡片标题/表头/边距 100，
+// 每行 32px；折叠谱不再预留底部操作区，事件表与普通谱同高）。
 // 外壳处理 ↑↓ / 插入 / 删除 / 滚轮时用它做滚动与选中行可见性。
 inline int editor_rows_visible(int client_h) {
     const float aH = (float)client_h - (float)kContentTop - (float)kContentBottom;
-    const float workH = aH - 62.0f - 28.0f;
+    const float workH = aH - 62.0f - kEditorFooterH;
     const int rows = (int)((workH - 100.0f) / 32.0f);
     return rows < 1 ? 1 : rows;
 }
@@ -179,6 +181,9 @@ void draw_icon(Gdiplus::Graphics& g, Icon ic, const RectF& r, const Color& c, fl
 // ---------------------------------------------------------------- 页面
 // 偏移量的统一显示格式（"0 ms" / "+25 ms" / "-10 ms"）
 std::wstring offset_text(int ms);
+
+// 音符流速的统一显示格式（十分之一秒 → "2.4 秒"）
+std::wstring note_speed_text(int tenths);
 
 void draw_shell(Ctx& c);
 void draw_library(Ctx& c, const RectF& area);

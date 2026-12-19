@@ -403,6 +403,12 @@ std::wstring offset_text(int ms) {
     return buf;
 }
 
+std::wstring note_speed_text(int tenths) {
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%.1f 秒", studio::note_speed_seconds(tenths));
+    return buf;
+}
+
 void draw_library(Ctx& c, const RectF& a) {
     Graphics& g = c.g;
     const float tbY = a.Y;
@@ -1229,7 +1235,7 @@ void draw_editor(Ctx& c, const RectF& a) {
 
     // 工作区
     const float workY = a.Y + 62.0f;
-    const float footerH = 28.0f;   // 与 studio_ui_internal.h 的 editor_rows_visible 保持一致
+    const float footerH = kEditorFooterH;   // 与 studio_ui_internal.h 的 editor_rows_visible 保持一致
     const float workH = std::max(120.0f, a.GetBottom() - workY - footerH);
     const float gap = 18.0f;
     const float leftW = std::floor((a.Width - gap) * 0.575f);
@@ -1250,8 +1256,8 @@ void draw_editor(Ctx& c, const RectF& a) {
                2.0f, hovered(c, ids::kEditorSplit) ? pal::accent : pal::borderStrong);
     draw_editor_info(c, RectF(rightR.X, rightR.Y + prevH + kEditorRightGap, rightR.Width, infoH));
 
-    // 底部快捷键提示条
-    const float fy = a.GetBottom() - 18.0f;
+    // 底部快捷键提示条 + 谱面下方小字（推荐用外部软件制作 MIDI 后一键导入）
+    const float hintY = a.GetBottom() - 36.0f;
     const std::wstring hint =
         c.m.recording
             ? L"按键记录中：按 1–7 或 A S D F J K L 录入（结束插入到选中音符之后） · Esc / F2 结束 · Ctrl+Z 撤销"
@@ -1262,8 +1268,13 @@ void draw_editor(Ctx& c, const RectF& a) {
                      L"+/− 调整（Shift 1ms / Ctrl 100ms） · Del 删除 · Ctrl+Z/Y 撤销重做 · "
                      L"Ctrl+S 保存 · 空格 播放/暂停 · 拖动进度条定位 · "
                      L"点 BPM / 步进可直接修改 · Q 量化 · R 还原 · F2 按键记录");
-    draw_text(g, c.family, hint, RectF(a.X + 2.0f, fy, a.Width - 4.0f, 18.0f),
+    draw_text(g, c.family, hint, RectF(a.X + 2.0f, hintY, a.Width - 4.0f, 18.0f),
               10.5f, 400, pal::inkDim, 0, true);
+    const std::wstring midiTip =
+        L"相较于软件自带的谱面编辑，我们更推荐您使用其他软件制作 MIDI 文件然后进行一键导入，"
+        L"MIDI 文件内需只有 C4 区域的白键才可进行导入。";
+    draw_text(g, c.family, midiTip, RectF(a.X + 2.0f, hintY + 20.0f, a.Width - 4.0f, 16.0f),
+              10.0f, 400, pal::inkDim, 0, true);
 }
 
 // ---------------------------------------------------------------- 设置
@@ -1299,6 +1310,7 @@ void draw_about_box(Ctx& c, float ix, float y, float iw, const std::wstring& hea
 }
 
 void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
+    Graphics& g = c.g;
     const SettingsState& s = c.m.settings;
     setting_row(c, ix, iw, y, 70.0f, L"判定难度",
                 L"两档只改容差，档位语义与计分权重一致，ACC 可直接对比。", 190.0f);
@@ -1313,6 +1325,54 @@ void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
     draw_text(c.g, c.family, winText, RectF(ix + 16.0f, y, iw - 32.0f, 44.0f), 11.5f, 500,
               pal::accentText, 0, true);
     y += 44.0f + 12.0f;
+
+    setting_row(c, ix, iw, y, 56.0f, L"音符流速",
+                L"0.1–5.0 秒（精确到 0.1 秒）：数值越大下落越慢、间距越大；点数值可直接输入，± 每次 0.1 秒。", 190.0f);
+    {
+        // 自绘步进器：中间数值区可点击直接输入（只收最多一位小数，见 speed_input_*）
+        const RectF sr(ix + iw - 170.0f, y + 11.0f, 170.0f, 34.0f);
+        const bool editing = c.m.speed_edit_active;
+        const bool hovVal = hovered(c, ids::kSetSpeedValue);
+        round_fill(g, sr, 9.0f, pal::white);
+        round_stroke(g, sr, 9.0f, editing ? pal::accent : (hovVal ? pal::accent : pal::border),
+                     editing ? 1.5f : (hovVal ? 1.2f : 1.0f));
+        const float bw = 32.0f;
+        const RectF lm(sr.X, sr.Y + 2.0f, bw, sr.Height - 4.0f);
+        const RectF rm(sr.X + sr.Width - bw, sr.Y + 2.0f, bw, sr.Height - 4.0f);
+        if (hovered(c, ids::kSetSpeedMinus)) round_fill(g, lm, 7.0f, pal::softHover);
+        if (hovered(c, ids::kSetSpeedPlus)) round_fill(g, rm, 7.0f, pal::softHover);
+        draw_text(g, c.family, L"-", lm, 15.0f, 600, pal::inkSecond, 1, false);
+        draw_text(g, c.family, L"+", rm, 15.0f, 600, pal::inkSecond, 1, false);
+        const RectF sv(sr.X + bw, sr.Y, sr.Width - bw * 2.0f, sr.Height);
+        if (editing) {
+            const std::wstring& buf = c.m.speed_edit_buf;
+            const float tx = sv.X + 10.0f;
+            int sel_lo = 0, sel_hi = 0;
+            if (c.m.speed_input_sel_range(&sel_lo, &sel_hi)) {
+                const float x0 = tx + text_w(g, c.family, buf.substr(0, (size_t)sel_lo), 12.5f, 600);
+                const float x1 = tx + text_w(g, c.family, buf.substr(0, (size_t)sel_hi), 12.5f, 600);
+                SolidBrush sb(rgb(61, 111, 232, 70));
+                g.FillRectangle(&sb, RectF(x0, sv.Y + 5.0f, std::max(1.0f, x1 - x0),
+                                           sv.Height - 10.0f));
+            }
+            draw_text(g, c.family, buf, RectF(tx, sv.Y, sv.Width - 14.0f, sv.Height),
+                      12.5f, 600, pal::ink, 0, true);
+            if ((int)(c.now_ms / 530.0) % 2 == 0) {
+                const int caret = std::max(0, std::min((int)buf.size(), c.m.speed_edit_caret));
+                float cx = tx + text_w(g, c.family, buf.substr(0, (size_t)caret), 12.5f, 600) + 1.0f;
+                cx = std::max(tx, std::min(cx, sv.GetRight() - 4.0f));
+                Pen pen(pal::accent, 1.4f);
+                g.DrawLine(&pen, cx, sv.Y + 7.0f, cx, sv.GetBottom() - 7.0f);
+            }
+        } else {
+            draw_text(g, c.family, note_speed_text(s.note_speed), sv, 12.5f, 600,
+                      hovVal ? pal::accentText : pal::ink, 1, false);
+        }
+        c.hits.push_back({ids::kSetSpeedMinus, lm});
+        c.hits.push_back({ids::kSetSpeedPlus, rm});
+        c.hits.push_back({ids::kSetSpeedValue, sv});
+    }
+    y += 56.0f;
 
     setting_row(c, ix, iw, y, 56.0f, L"演奏 HUD",
                 L"演奏时显示标题、性能、得分与难度信息；关闭后只留音符与判定环。", 80.0f);
@@ -1339,15 +1399,30 @@ void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
     // 多键折叠已改为在「谱面编辑」里一次性转换为折叠谱，不再有全局运行时键数设置。
 
     const bool ackValid = studio::consent_valid(s.consent);
-    std::wstring apSub = L"按谱面自动注入按键；启用前必须阅读风险告知并留痕。";
-    if (ackValid) apSub = L"已授权（" + s.consent.date + L" · v" + s.consent.version +
-                          L"）；开启后下次跟弹生效。";
-    else if (s.consent.granted) apSub = L"授权已失效（版本或告知文案已更新），开启需重新阅读告知。";
-    setting_row(c, ix, iw, y, 56.0f, L"自动弹奏", apSub, 80.0f, true);
-    toggle_switch(c, ids::kSetAutoplayToggle, ix + iw - 42.0f, y + 16.0f, s.auto_play);
+
+    // 授权与自动弹奏分成两个独立入口：折叠谱按键映射和自动弹奏都需要授权，
+    // 玩家不必先打开「自动弹奏」开关才能找到风险告知入口。
+    std::wstring authSub;
+    if (ackValid) {
+        authSub = L"已授权（" + s.consent.date + L" · v" + s.consent.version +
+                  L"）；折叠谱按键映射与自动弹奏均已解锁。";
+    } else if (s.consent.granted) {
+        authSub = L"授权已失效（版本或告知文案已更新），需重新阅读告知并授权。";
+    } else {
+        authSub = L"使用自动弹奏或折叠谱跟弹前必须授权；未授权时折叠键无法转换为原谱按键。";
+    }
+    setting_row(c, ix, iw, y, 56.0f, L"风险告知授权", authSub, 150.0f);
+    if (ackValid) {
+        const float pw = pill_w(c.g, c.family, L"已授权", 11.0f, 600) + 12.0f;
+        draw_pill(c.g, c.family, RectF(ix + iw - pw, y + 14.0f, pw, 26.0f), L"已授权",
+                  pal::successSoft, pal::success, 11.0f, 600);
+    } else {
+        button(c, ids::kSetAuthOpen, RectF(ix + iw - 132.0f, y + 11.0f, 132.0f, 34.0f),
+               s.consent.granted ? L"重新授权" : L"阅读并授权", style_primary(), 12.0f, 8.0f);
+    }
     y += 56.0f;
 
-    // 授权留痕行：有效授权显示日期/版本/文案哈希与「撤销授权」；否则提示默认关闭
+    // 授权留痕行：有效授权或仍有旧开关时显示日期/版本/文案哈希与「撤销授权」
     if (s.consent.granted || s.auto_play) {
         std::wstring ack = L"留痕：" + (s.consent.date.empty() ? L"—" : s.consent.date) +
                            L" · " + (s.consent.version.empty() ? L"—" : s.consent.version) +
@@ -1359,6 +1434,17 @@ void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
                L"撤销授权", style_ghost(), 11.0f, 7.0f);
         y += 36.0f;
     }
+
+    std::wstring apSub;
+    if (!ackValid) {
+        apSub = s.auto_play ? L"授权已失效，当前不会注入按键；请先完成上方「风险告知授权」。"
+                            : L"需先完成上方「风险告知授权」后才能开启。";
+    } else {
+        apSub = L"按谱面自动注入按键；开启后下次跟弹生效。";
+    }
+    setting_row(c, ix, iw, y, 56.0f, L"自动弹奏", apSub, 80.0f, true);
+    toggle_switch(c, ids::kSetAutoplayToggle, ix + iw - 42.0f, y + 16.0f, s.auto_play);
+    y += 56.0f;
 
     draw_text(c.g, c.family,
               L"改动即时写入 settings.ini，下次「开始跟弹」生效；演奏中只响应「按键绑定」里绑定的按键。",
@@ -2100,7 +2186,7 @@ void draw_risk_dialog(Ctx& c) {
     else if (!timeOk)
         hint = L"请稍候 " + std::to_wstring((3000ULL - elapsed + 999ULL) / 1000ULL) + L" 秒";
     else
-        hint = L"你已阅读全部内容，可自行决定是否开启";
+        hint = L"你已阅读全部内容，可自行决定是否授权";
     draw_text(g, c.family, hint, RectF(ix, by, iw - 220.0f, 40.0f), 11.5f, 500,
               canAck ? pal::success : pal::warning, 0, true);
 
@@ -2108,11 +2194,11 @@ void draw_risk_dialog(Ctx& c) {
     button(c, ids::kRiskCancel, cancelR, L"取消", style_ghost(), 12.5f, 9.0f);
     const RectF ackR(cancelR.X - 12.0f - 152.0f, by, 152.0f, 40.0f);
     if (canAck) {
-        button(c, ids::kRiskAck, ackR, L"我已知晓 · 开启", style_danger(), 12.5f, 9.0f);
+        button(c, ids::kRiskAck, ackR, L"我已知晓 · 授权", style_danger(), 12.5f, 9.0f);
     } else {
         round_fill(g, ackR, 9.0f, pal::softBg);
         round_stroke(g, ackR, 9.0f, pal::border, 1.0f);
-        draw_text(g, c.family, L"我已知晓 · 开启", ackR, 12.5f, 600, pal::inkDim, 1);
+        draw_text(g, c.family, L"我已知晓 · 授权", ackR, 12.5f, 600, pal::inkDim, 1);
     }
 }
 

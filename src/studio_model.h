@@ -19,6 +19,78 @@ enum class SettingsTab { Gameplay, Keys, Sponsor, Target, Advanced };
 constexpr int kSettingsTabCount = 5;
 constexpr int kJudgeModeCount = 2;   // 0 普通 / 1 简单（与播放层 JudgeWindow 表同序）
 
+// 音符流速：以秒为单位的音符下落时长（从进场顶端落到判定点），内部用十分之一秒
+// 整数保存，保证精度恰好到小数点后一位（0.1–5.0 秒，默认 2.4 秒与原默认观感一致）。
+// 数值越大下落越慢、音符纵向间距越大；只改下落视觉，不影响判定时刻与曲速。
+constexpr int kNoteSpeedMin = 1;        // 0.1 秒
+constexpr int kNoteSpeedMax = 50;       // 5.0 秒
+constexpr int kNoteSpeedDefault = 24;   // 2.4 秒
+inline int clamp_note_speed(int tenths) {
+    return tenths < kNoteSpeedMin ? kNoteSpeedMin
+         : (tenths > kNoteSpeedMax ? kNoteSpeedMax : tenths);
+}
+inline double note_speed_travel_ms(int tenths) {
+    return (double)clamp_note_speed(tenths) * 100.0;
+}
+inline double note_speed_seconds(int tenths) {
+    return (double)clamp_note_speed(tenths) / 10.0;
+}
+
+// 玩家输入（秒，最多一位小数，范围 0.1–5.0）→ 十分之一秒整数；非法返回 -1。
+// 例："2.4"→24、"5"→50、".5"→5、"2."→20、"0.001"→-1、"5.1"→-1、"0"→-1、"abc"→-1。
+inline int parse_note_speed_seconds(const std::wstring& text) {
+    size_t a = 0, b = text.size();
+    auto is_space = [](wchar_t c) { return c == L' ' || c == L'\t' || c == 0x3000; };
+    while (a < b && is_space(text[a])) ++a;
+    while (b > a && is_space(text[b - 1])) --b;
+    if (a >= b) return -1;
+    int int_part = 0, int_digits = 0, frac_digit = 0, frac_digits = 0;
+    bool dot = false;
+    for (size_t i = a; i < b; ++i) {
+        const wchar_t ch = text[i];
+        if (ch == L'.') {
+            if (dot) return -1;
+            dot = true;
+        } else if (ch >= L'0' && ch <= L'9') {
+            if (dot) {
+                if (++frac_digits > 1) return -1;   // 只允许小数点后一位
+                frac_digit = (int)(ch - L'0');
+            } else {
+                if (++int_digits > 2) return -1;    // 最大 5.0，整数部分最多两位
+                int_part = int_part * 10 + (int)(ch - L'0');
+            }
+        } else {
+            return -1;
+        }
+    }
+    if (int_digits == 0 && frac_digits == 0) return -1;
+    const int tenths = int_part * 10 + frac_digit;
+    if (tenths < kNoteSpeedMin || tenths > kNoteSpeedMax) return -1;
+    return tenths;
+}
+
+// 行内输入逐字过滤用的形状约束：只允许数字 / 一个小数点，最多两位整数 + 一位小数，总长 ≤4。
+inline bool note_speed_input_shape_ok(const std::wstring& s) {
+    if (s.size() > 4) return false;
+    bool dot = false;
+    int int_digits = 0, frac_digits = 0;
+    for (wchar_t ch : s) {
+        if (ch == L'.') {
+            if (dot) return false;
+            dot = true;
+        } else if (ch >= L'0' && ch <= L'9') {
+            if (dot) {
+                if (++frac_digits > 1) return false;
+            } else {
+                if (++int_digits > 2) return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 // 编辑页事件表的占位行，字段与事件模型一致：
 // 键（lane）/ 起始 / 按下 / 到下一音的间隔。
 struct PreviewNote {
@@ -104,6 +176,7 @@ struct MeasureResult {
 struct SettingsState {
     bool show_track_preview = true;  // 编辑页右侧轨道预览
     int  judge_mode        = 0;      // 0 普通 / 1 简单 → 跟弹层 --judge=
+    int  note_speed        = kNoteSpeedDefault;  // 音符流速（十分之一秒，0.1–5.0 秒）→ --note-speed=
     int  visual_offset_ms  = 0;      // 只影响音符落点 → --visual-offset=
     int  judge_offset_ms   = 0;      // 只影响判定时刻 → --judge-offset=
     bool show_hud          = true;   // 演奏 HUD（原 F4）→ --hud=0
@@ -255,6 +328,13 @@ public:
     int    meta_edit_caret = 0;          // 输入光标（0..meta_edit_buf.size()），支持方向键局部修改
     int    meta_edit_sel_anchor = -1;    // 选区锚点（-1 = 无选区）；与 meta_edit_caret 组成选区，支持 Ctrl+A / Ctrl+C
 
+    // 设置页「音符流速」行内输入（秒，最多一位小数；光标 / 选区规则同 BPM / 步进）
+    bool   speed_edit_active = false;
+    bool   speed_edit_fresh = false;     // 首个数字覆盖整格旧值
+    std::wstring speed_edit_buf;
+    int    speed_edit_caret = 0;
+    int    speed_edit_sel_anchor = -1;
+
     bool   quantize_panel_visible = false;  // 量化选项面板
     int    quantize_grid = 8;               // 吸附网格 4 / 8 / 16 / 32
     int    quantize_strength = 100;         // 强度 25 / 50 / 75 / 100
@@ -364,6 +444,22 @@ public:
     std::wstring meta_input_selection() const;    // 当前选中的文字（无选区返回空串）
     void meta_input_cancel();
     std::wstring meta_input_commit(int rows_visible);
+
+    // 设置页「音符流速」行内输入（秒，只接受最多一位小数，范围 0.1–5.0）
+    void speed_input_begin();
+    void speed_input_char(wchar_t ch);            // 数字 / 小数点过滤；小数点后最多一位，多余输入直接忽略
+    void speed_input_backspace();
+    void speed_input_delete();
+    void speed_input_caret_left();
+    void speed_input_caret_right();
+    void speed_input_caret_home();
+    void speed_input_caret_end();
+    void speed_input_select_all();
+    bool speed_input_sel_range(int* lo, int* hi) const;
+    std::wstring speed_input_selection() const;
+    void speed_input_cancel();
+    // 提交：合法则写回 settings.note_speed（并置 *applied=true）；非法返回提示文案、不改动。
+    std::wstring speed_input_commit(bool* applied = nullptr);
     std::wstring editor_set_meta(double bpm, int step, int rows_visible);
     std::wstring editor_set_title(const std::wstring& title);   // 改标题（可撤销；空标题拒绝）
 
@@ -437,6 +533,7 @@ private:
     void commit_edit(const EditorEdit& e);
     std::wstring editor_set_value_us(int row, int field, int64_t us, int rows_visible);
     bool meta_erase_selection();        // 删除当前选区并把光标放到选区起点（无选区返回 false）
+    bool speed_erase_selection();       // 同上，用于设置页音符流速输入
     void clear_editor_session();
 
     std::vector<ChartSummary> charts_;

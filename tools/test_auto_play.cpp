@@ -112,6 +112,65 @@ int main() {
               std::string(studio::kRiskDocHash.begin(), studio::kRiskDocHash.end()));
     }
 
+    // [7] 音符流速 0.1–5.0 秒（十分之一秒整数）：默认 2.4 秒、输入解析/一位小数过滤、ini 往返
+    {
+        check(studio::kNoteSpeedDefault == 24 &&
+                  studio::note_speed_travel_ms(24) == 2400.0 &&
+                  studio::note_speed_seconds(24) == 2.4,
+              "note speed default 2.4s equals legacy 2400ms");
+        check(studio::note_speed_travel_ms(1) == 100.0 &&
+                  studio::note_speed_travel_ms(50) == 5000.0,
+              "note speed 0.1s/5.0s travel ms bounds");
+        check(studio::clamp_note_speed(0) == 1 && studio::clamp_note_speed(51) == 50,
+              "note speed clamps to 0.1..5.0s");
+        check(studio::parse_note_speed_seconds(L"2.4") == 24 &&
+                  studio::parse_note_speed_seconds(L"5") == 50 &&
+                  studio::parse_note_speed_seconds(L"0.1") == 1 &&
+                  studio::parse_note_speed_seconds(L".5") == 5,
+              "valid seconds text parses to tenths");
+        check(studio::parse_note_speed_seconds(L"0.001") == -1 &&
+                  studio::parse_note_speed_seconds(L"2.45") == -1 &&
+                  studio::parse_note_speed_seconds(L"5.1") == -1 &&
+                  studio::parse_note_speed_seconds(L"0") == -1 &&
+                  studio::parse_note_speed_seconds(L"abc") == -1,
+              "more than one decimal or out-of-range rejected");
+        // 行内输入：第二位小数被忽略，不允许输入 0.001 / 2.45
+        studio::StudioModel m;
+        m.settings.note_speed = 24;
+        m.speed_input_begin();
+        for (wchar_t ch : std::wstring(L"2.456")) m.speed_input_char(ch);
+        bool applied = false;
+        check(m.speed_edit_buf == L"2.4", "ui input stops at one decimal digit",
+              std::string(m.speed_edit_buf.begin(), m.speed_edit_buf.end()));
+        check(m.speed_input_commit(&applied).empty() && applied && m.settings.note_speed == 24,
+              "ui input 2.456 commits as 2.4s");
+        m.speed_input_begin();
+        for (wchar_t ch : std::wstring(L"0.001")) m.speed_input_char(ch);
+        applied = false;
+        const bool okZero = m.speed_input_commit(&applied).empty() && applied;
+        check(!okZero && !applied && m.settings.note_speed == 24,
+              "ui input 0.001 cannot be committed");
+        m.speed_input_begin();
+        for (wchar_t ch : std::wstring(L"9")) m.speed_input_char(ch);
+        applied = false;
+        check(!m.speed_input_commit(&applied).empty() && !applied && m.settings.note_speed == 24,
+              "out-of-range ui input rejected with message");
+
+        const std::wstring sp = L"build-test\\test_note_speed_settings.ini";
+        SettingsState s; KeyBindings kb; ManualAlign ma;
+        s.note_speed = 45;
+        check(studio::save_settings_ini(sp, s, kb, ma), "save note_speed");
+        SettingsState r; KeyBindings kb2; ManualAlign ma2;
+        check(studio::load_settings_ini(sp, r, kb2, ma2) && r.note_speed == 45,
+              "note_speed round-trips (4.5s)");
+        std::string raw = "[play]\r\nnote_speed=42\r\n";
+        FILE* f = _wfopen(sp.c_str(), L"wb");
+        if (f) { std::fwrite(raw.data(), 1, raw.size(), f); std::fclose(f); }
+        SettingsState c2; KeyBindings kb3; ManualAlign ma3;
+        check(studio::load_settings_ini(sp, c2, kb3, ma3) && c2.note_speed == 50,
+              "hand-edited note_speed is clamped to 5.0s");
+    }
+
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -66,7 +66,8 @@ i64 qpc_us() {
 // ---------------------------------------------------------------- 布局
 
 constexpr int kLanes   = kLaneCount;      // 7
-constexpr double kTravelMs = 2400.0;      // 音符从进场顶端走到判定点的时间
+int    g_note_speed = studio::kNoteSpeedDefault;   // 音符流速（十分之一秒，0.1–5.0 秒；--note-speed= / settings.ini）
+double g_travel_ms  = studio::note_speed_travel_ms(g_note_speed);  // 音符从进场顶端走到判定点的时间
 
 // 布局是运行期量。默认一套设计尺寸（画面居中放）；对齐游戏时换成实测的
 // 键帽几何（客户区像素坐标）——键帽圆心、轨距、半径都取实测值，不再靠估算。
@@ -89,7 +90,7 @@ struct Layout {
     float panel_l = 0.0f, panel_r = 554.0f, panel_t = 0.0f, panel_b = 780.0f;
 
     void finish() {
-        ppu      = (cy - top_y) / (kTravelMs * 1000.0);
+        ppu      = (cy - top_y) / (g_travel_ms * 1000.0);
         note_r   = key_r * (22.0f / 32.0f);
         k        = key_r / 32.0f;
         panel_l  = cx0 - spacing * 0.5f - 6.0f;
@@ -1798,7 +1799,7 @@ void draw_static(Graphics& g) {
     {
         wchar_t sub[128];
         swprintf(sub, 128, L"bpm %g · step %d · %d 音 · 下落 %.1fs%s", c.bpm, c.step,
-                 (int)c.notes.size(), kTravelMs / 1000.0,
+                 (int)c.notes.size(), g_travel_ms / 1000.0,
                  g_L.aligned ? L" · 已对齐游戏" : L"");
         put_text(g, sub, RectF(g_L.panel_l + 18.0f, 36.0f, 246.0f, 16.0f), *g_app.f_tiny,
                  g_L.aligned ? rgba(130, 226, 255, 255) : rgba(158, 168, 188, 255));
@@ -2100,6 +2101,7 @@ bool save_manual_alignment(const studio::ManualAlign& ma) {
     studio::SettingsState s;
     s.show_track_preview = true;
     s.judge_mode         = g_judge_mode;
+    s.note_speed         = g_note_speed;
     s.visual_offset_ms   = (int)std::lround(g_app.visual_ms);
     s.judge_offset_ms    = (int)std::lround(g_app.judge_ms);
     s.show_hud           = g_app.hud;
@@ -2625,9 +2627,10 @@ int run_gui(const std::wstring& chart_path) {
                     g_manual.client_h);
         fprintf(log, "env: elevated=%d raise_ok=%d\n", (int)g_was_elevated, (int)g_raise_ok);
         fprintf(log, "prefs: hud=%d panel=%d click_through=%d auto_align=%d visual_ms=%.0f "
-                     "judge_ms=%.0f\n",
+                     "judge_ms=%.0f note_speed=%.1f travel_ms=%.0f\n",
                 (int)g_app.hud, (int)g_app.panel, (int)g_click_through_pref,
-                (int)g_app.want_align, g_app.visual_ms, g_app.judge_ms);
+                (int)g_app.want_align, g_app.visual_ms, g_app.judge_ms,
+                studio::note_speed_seconds(g_note_speed), g_travel_ms);
         {
             std::string lanes;
             for (int i = 0; i < kLanes; ++i) {
@@ -3036,6 +3039,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         studio::ManualAlign ma;
         if (studio::load_settings_ini(studio::default_settings_path(), prefs, kb, ma)) {
             g_judge_mode = std::max(0, std::min(kJudgeWindowCount - 1, prefs.judge_mode));
+            g_note_speed = studio::clamp_note_speed(prefs.note_speed);
+            g_travel_ms = studio::note_speed_travel_ms(g_note_speed);
             g_app.hud = prefs.show_hud;
             g_app.panel = prefs.show_panel;
             g_app.visual_ms = (double)prefs.visual_offset_ms;
@@ -3191,6 +3196,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         else if (opt_value(a, L"--demo-offset=", &v)) {
             if (parse_double_strict(v, &num))
                 g_app.demo_off_us = (i64)(std::max(0.0, num) * 1000.0);
+        }
+        else if (opt_value(a, L"--note-speed=", &v)) {
+            const int tenths = studio::parse_note_speed_seconds(v);
+            if (tenths > 0) {
+                g_note_speed = studio::clamp_note_speed(tenths);
+                g_travel_ms = studio::note_speed_travel_ms(g_note_speed);
+            } else {
+                std::fwprintf(stderr,
+                              L"xbgd-studio: 忽略 --note-speed=「%ls」（需为 0.1–5.0 的秒数，"
+                              L"最多一位小数）\n",
+                              v.c_str());
+            }
         }
         else if (opt_value(a, L"--judge=", &v)) {
             for (int k = 0; k < kJudgeWindowCount; ++k)
