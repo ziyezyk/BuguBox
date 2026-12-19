@@ -516,7 +516,7 @@ struct Shell {
         }
         const RectF area = ui::content_rect(rc.right, rc.bottom);
         y = area.Y + 62.0f;
-        h = std::max(120.0f, area.GetBottom() - y - 28.0f);
+        h = std::max(120.0f, area.GetBottom() - y - ui::kEditorFooterH);
     }
 
     void preview_begin_seek(int mx) {
@@ -750,6 +750,20 @@ struct Shell {
         invalidate();
     }
 
+    // 设置页「音符流速」输入提交：合法则落盘并提示，非法只提示原因不修改
+    void commit_speed_edit() {
+        if (!model.speed_edit_active) return;
+        bool applied = false;
+        const std::wstring err = model.speed_input_commit(&applied);
+        if (applied) {
+            commit(L"音符流速：" + ui::note_speed_text(model.settings.note_speed) +
+                   L" · 下次开始跟弹生效");
+        } else if (!err.empty()) {
+            notify(err);
+        }
+        invalidate();
+    }
+
     // 统一的谱面信息卡提交入口：标题提交原生 EDIT 内容，BPM / 步进保持软件输入
     std::wstring commit_meta_input() {
         if (!model.meta_edit_active) return std::wstring();
@@ -971,7 +985,7 @@ struct Shell {
         invalidate();
     }
 
-    // ---- 自动弹奏授权----
+    // ---- 风险告知授权（自动弹奏与折叠谱按键映射共用）----
     static std::wstring today_wstring() {
         const std::time_t now = std::time(nullptr);
         std::tm lt{};
@@ -980,18 +994,18 @@ struct Shell {
         swprintf(buf, 16, L"%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
         return buf;
     }
-    void grant_auto_play() {
-        model.settings.auto_play = true;
+    // 只记录授权留痕，不自动打开「自动弹奏」开关：两者入口相互独立。
+    void grant_consent() {
         model.settings.consent.granted = true;
         model.settings.consent.date = today_wstring();
         model.settings.consent.version = studio::kAppVersion;
         model.settings.consent.doc_hash = studio::kRiskDocHash;
-        commit(L"自动弹奏已开启 · 风险告知已留痕（下次开始跟弹生效）");
+        commit(L"风险告知授权已完成 · 折叠谱按键映射与自动弹奏已解锁（下次开始跟弹生效）");
     }
     void revoke_auto_play() {
         model.settings.auto_play = false;
         model.settings.consent = studio::AutoPlayConsent{};
-        commit(L"已撤销自动弹奏授权 · 留痕已清除");
+        commit(L"已撤销风险告知授权 · 留痕已清除，自动弹奏已关闭");
     }
 
     void add_target(const studio::TargetEntry& t) {
@@ -1258,10 +1272,35 @@ struct Shell {
             return;
         }
 
+        // 折叠谱：未授权时按键无法转换为原谱按键，跟弹不能正常进行，先提示授权。
+        const SettingsState& s = model.settings;
+        const bool folded_chart = cs->fold_keys >= 1 && cs->fold_keys < keys::LaneCount;
+        if (folded_chart && !studio::consent_valid(s.consent)) {
+            const std::wstring msg =
+                L"这条谱面是 " + std::to_wstring(cs->fold_keys) + L" 键折叠谱。\n\n"
+                L"尚未完成风险告知授权：此时按下的折叠键无法转换为原谱按键发送给游戏，"
+                L"只能在本机判定，无法正常跟弹。\n\n"
+                L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
+            const int r = MessageBoxW(hwnd, msg.c_str(), L"折叠谱面需要授权",
+                                      MB_YESNO | MB_ICONWARNING);
+            if (r == IDYES) {
+                search_focus = false;
+                model.settings_tab = SettingsTab::Gameplay;
+                model.go(Page::Settings);
+                invalidate();
+            }
+            return;
+        }
+
         // 演奏中一切切换（难度 / HUD / 底板 / 穿透 / 偏移 / 键位）都由设置页决定，
         // 这里一次性拼成命令行交给播放层；演奏中只剩绑定的键本身会响应。
-        const SettingsState& s = model.settings;
         std::wstring args = L"\"" + chart + L"\" --judge=" + (s.judge_mode == 1 ? L"easy" : L"normal");
+        args += L" --note-speed=";
+        {
+            wchar_t spbuf[16] = {};
+            swprintf(spbuf, 16, L"%.1f", studio::note_speed_seconds(s.note_speed));
+            args += spbuf;
+        }
         if (!s.show_hud) args += L" --hud=0";
         if (!s.show_panel) args += L" --panel=0";
         if (!s.click_through) args += L" --no-click-through";
@@ -1378,7 +1417,7 @@ struct Shell {
                 const unsigned long long now = GetTickCount64();
                 const bool timeOk = now >= model.risk_open_ms + 3000ULL;
                 if (timeOk && model.risk_at_bottom()) {
-                    grant_auto_play();
+                    grant_consent();
                     model.risk_dialog_visible = false;
                 }
             } else if (id == ui::ids::kRiskScroll) {
@@ -1445,6 +1484,7 @@ struct Shell {
             const std::wstring msg = commit_meta_input();
             if (!msg.empty()) notify(msg);
         }
+        if (model.speed_edit_active && id != ui::ids::kSetSpeedValue) commit_speed_edit();
         // 离开编辑页前先处理未保存修改（保存 / 放弃 / 取消）
         if (model.page == Page::Editor &&
             (id == ui::ids::kNavLibrary || id == ui::ids::kNavSettings || id == ui::ids::kEditorBack)) {
@@ -1655,6 +1695,17 @@ struct Shell {
             model.settings.judge_mode = (id == ui::ids::kSetJudge1) ? 1 : 0;
             commit(model.settings.judge_mode ? L"判定难度：简单档 · 下次开始跟弹生效"
                                              : L"判定难度：普通档 · 下次开始跟弹生效");
+        } else if (id == ui::ids::kSetSpeedMinus) {
+            model.settings.note_speed = studio::clamp_note_speed(model.settings.note_speed - 1);
+            commit(L"音符流速：" + ui::note_speed_text(model.settings.note_speed) +
+                   L" · 下次开始跟弹生效");
+        } else if (id == ui::ids::kSetSpeedPlus) {
+            model.settings.note_speed = studio::clamp_note_speed(model.settings.note_speed + 1);
+            commit(L"音符流速：" + ui::note_speed_text(model.settings.note_speed) +
+                   L" · 下次开始跟弹生效");
+        } else if (id == ui::ids::kSetSpeedValue) {
+            if (!model.speed_edit_active) model.speed_input_begin();
+            invalidate();
         } else if (id == ui::ids::kSetHudToggle) {
             model.settings.show_hud = !model.settings.show_hud;
             commit(model.settings.show_hud ? L"演奏 HUD：显示 · 下次开始跟弹生效"
@@ -1679,19 +1730,20 @@ struct Shell {
             model.settings.judge_offset_ms =
                 std::min(100, model.settings.judge_offset_ms + 5);
             commit(L"判定偏移 " + ui::offset_text(model.settings.judge_offset_ms) + L" · 已保存");
+        } else if (id == ui::ids::kSetAuthOpen) {
+            // 独立授权入口：与「自动弹奏」开关分开，未授权用户也能直接找到风险告知
+            model.open_risk_dialog(GetTickCount64());
+            invalidate();
         } else if (id == ui::ids::kSetAutoplayToggle) {
             if (model.settings.auto_play) {
                 // 开启态：点一下先关闭功能（留痕保留，方便再次开启）
                 model.settings.auto_play = false;
                 commit(L"自动弹奏已关闭（授权留痕保留，可再次开启）");
             } else if (studio::consent_valid(model.settings.consent)) {
-                // 曾授权且版本 / 文案未变：直接重新开启，无需重读
                 model.settings.auto_play = true;
-                commit(L"自动弹奏已开启（沿用已有授权留痕）");
+                commit(L"自动弹奏已开启 · 下次开始跟弹生效");
             } else {
-                // 首次开启 / 留痕失效（版本或文案变更）：强制走完整风险告知
-                model.open_risk_dialog(GetTickCount64());
-                invalidate();
+                notify(L"请先点击上方「风险告知授权」完成阅读并授权，再开启自动弹奏");
             }
         } else if (id == ui::ids::kSetAutoplayRevoke) {
             revoke_auto_play();
@@ -1868,7 +1920,7 @@ struct Shell {
             risk_last_sec = -1;
             risk_was_ready = false;
         }
-        if (dirty) invalidate();
+        if (dirty || model.speed_edit_active) invalidate();   // 流速输入光标闪烁
     }
 };
 
@@ -2131,6 +2183,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const std::wstring commit_msg = sh->commit_meta_input();
                 if (!commit_msg.empty()) sh->notify(commit_msg);
             }
+            if (sh->model.speed_edit_active) sh->commit_speed_edit();
             if (sh->search_focus) {
                 sh->search_focus = false;
                 sh->invalidate();
@@ -2179,6 +2232,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (sh->model.import_report.visible || sh->model.quantize_panel_visible ||
             sh->model.fold_panel_visible || sh->model.target_picker_visible ||
             sh->model.risk_dialog_visible) return 0;
+        // 设置页「音符流速」（软件输入，只收数字与最多一位小数）
+        if (sh->model.speed_edit_active && sh->model.page == Page::Settings) {
+            const wchar_t ch = (wchar_t)wp;
+            if (ch == 8) sh->model.speed_input_backspace();
+            else sh->model.speed_input_char(ch);
+            sh->invalidate();
+            return 0;
+        }
         // BPM / 步进（软件输入，需要按数字过滤）：标题与搜索框已改用原生 EDIT，不会走到这里
         if (sh->model.meta_edit_active && sh->model.page == Page::Editor &&
             sh->model.meta_edit_field != 2) {
@@ -2235,7 +2296,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (vk == VK_RETURN) {
                 const unsigned long long now = GetTickCount64();
                 if (now >= sh->model.risk_open_ms + 3000ULL && sh->model.risk_at_bottom()) {
-                    sh->grant_auto_play();
+                    sh->grant_consent();
                     sh->model.risk_dialog_visible = false;
                 }
             }
@@ -2244,6 +2305,33 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (sh->capture_idx >= 0) {
             sh->on_capture_key(vk);
+            return 0;
+        }
+        // 设置页「音符流速」输入：Enter 提交，Esc 取消，方向键 / Home / End 移动光标，
+        // Delete 删光标处字符，Ctrl+A 全选、Ctrl+C 复制（与 BPM / 步进一致）
+        if (sh->model.speed_edit_active && sh->model.page == Page::Settings) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (vk == VK_RETURN) {
+                sh->commit_speed_edit();
+            } else if (vk == VK_ESCAPE) {
+                sh->model.speed_input_cancel();
+            } else if (vk == VK_LEFT) {
+                sh->model.speed_input_caret_left();
+            } else if (vk == VK_RIGHT) {
+                sh->model.speed_input_caret_right();
+            } else if (vk == VK_HOME) {
+                sh->model.speed_input_caret_home();
+            } else if (vk == VK_END) {
+                sh->model.speed_input_caret_end();
+            } else if (vk == VK_DELETE) {
+                sh->model.speed_input_delete();
+            } else if (vk == 'A' && ctrl) {
+                sh->model.speed_input_select_all();
+            } else if (vk == 'C' && ctrl) {
+                const std::wstring sel = sh->model.speed_input_selection();
+                if (!sel.empty()) sh->copy_text_to_clipboard(sel);
+            }
+            sh->invalidate();
             return 0;
         }
         // 谱面信息卡 BPM / 步进（软件输入）：Enter 确认，Esc 取消，

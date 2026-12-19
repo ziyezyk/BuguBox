@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cwctype>
@@ -160,6 +161,15 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
                 const std::wstring lv = lower(val);
                 if (lv == L"normal") s.judge_mode = 0;
                 else if (lv == L"easy") s.judge_mode = 1;
+            } else if (key == L"note_speed") {
+                // 秒（十进制文本，如 2.4）；手改值宽松解析后夹取到 0.1–5.0 秒（十分之一秒整数）
+                const std::wstring v = trim(val);
+                wchar_t* end = nullptr;
+                const double sec = wcstod(v.c_str(), &end);
+                if (end && end != v.c_str() && *end == L'\0' && std::isfinite(sec)) {
+                    const int tenths = (int)std::llround(sec * 10.0);
+                    s.note_speed = clamp_note_speed(tenths);
+                }
             } else if (key == L"hud") {
                 bool b = false;
                 if (parse_bool(val, &b)) s.show_hud = b;
@@ -286,6 +296,7 @@ bool save_settings_ini(const std::wstring& path, const SettingsState& s, const K
     fprintf(f, "; xbgd-studio settings (auto-generated; hand edits are fine and read on next launch)\r\n");
     fprintf(f, "[play]\r\n");
     fprintf(f, "judge=%s\r\n", s.judge_mode == 1 ? "easy" : "normal");
+    fprintf(f, "note_speed=%.1f\r\n", note_speed_seconds(s.note_speed));
     fprintf(f, "hud=%s\r\n", s.show_hud ? "true" : "false");
     fprintf(f, "panel=%s\r\n", s.show_panel ? "true" : "false");
     fprintf(f, "click_through=%s\r\n", s.click_through ? "true" : "false");

@@ -553,6 +553,7 @@ void StudioModel::go(Page p) {
     }
     page = p;
     if (p != Page::Editor) preview_playing = false;
+    if (p != Page::Settings) speed_input_cancel();
 }
 
 void StudioModel::back_to_library() {
@@ -1692,6 +1693,163 @@ std::wstring StudioModel::meta_input_commit(int rows_visible) {
         return editor_set_meta(v, editor_chart_.step, rows_visible);
     }
     return editor_set_meta(editor_chart_.bpm, _wtoi(buf.c_str()), rows_visible);
+}
+
+// ---------------------------------------------------------------- 设置页：音符流速输入
+void StudioModel::speed_input_begin() {
+    speed_edit_active = true;
+    wchar_t buf[16] = {};
+    swprintf(buf, 16, L"%.1f", note_speed_seconds(settings.note_speed));
+    speed_edit_buf = buf;
+    speed_edit_caret = (int)speed_edit_buf.size();
+    speed_edit_sel_anchor = -1;
+    speed_edit_fresh = true;   // 与 BPM / 步进一致：首个数字覆盖整格旧值
+}
+
+bool StudioModel::speed_input_sel_range(int* lo, int* hi) const {
+    if (!speed_edit_active || speed_edit_sel_anchor < 0 ||
+        speed_edit_sel_anchor == speed_edit_caret)
+        return false;
+    const int n = (int)speed_edit_buf.size();
+    int a = std::max(0, std::min(n, speed_edit_sel_anchor));
+    int c = std::max(0, std::min(n, speed_edit_caret));
+    if (a == c) return false;
+    if (lo) *lo = std::min(a, c);
+    if (hi) *hi = std::max(a, c);
+    return true;
+}
+
+std::wstring StudioModel::speed_input_selection() const {
+    int lo = 0, hi = 0;
+    if (!speed_input_sel_range(&lo, &hi)) return std::wstring();
+    return speed_edit_buf.substr((size_t)lo, (size_t)(hi - lo));
+}
+
+void StudioModel::speed_input_select_all() {
+    if (!speed_edit_active) return;
+    speed_edit_fresh = false;
+    speed_edit_sel_anchor = 0;
+    speed_edit_caret = (int)speed_edit_buf.size();
+}
+
+bool StudioModel::speed_erase_selection() {
+    int lo = 0, hi = 0;
+    if (!speed_input_sel_range(&lo, &hi)) return false;
+    speed_edit_buf.erase(speed_edit_buf.begin() + lo, speed_edit_buf.begin() + hi);
+    speed_edit_caret = lo;
+    speed_edit_sel_anchor = -1;
+    speed_edit_fresh = false;
+    return true;
+}
+
+void StudioModel::speed_input_char(wchar_t ch) {
+    if (!speed_edit_active) return;
+    if (ch != L'.' && (ch < L'0' || ch > L'9')) return;
+    if (speed_edit_caret < 0) speed_edit_caret = 0;
+    if (speed_edit_caret > (int)speed_edit_buf.size())
+        speed_edit_caret = (int)speed_edit_buf.size();
+    std::wstring cand = speed_edit_buf;
+    int caret = speed_edit_caret;
+    int lo = 0, hi = 0;
+    if (speed_input_sel_range(&lo, &hi)) {
+        cand.erase(cand.begin() + lo, cand.begin() + hi);
+        caret = lo;
+    }
+    if (speed_edit_fresh) {
+        cand.clear();
+        caret = 0;
+    }
+    cand.insert(cand.begin() + caret, ch);
+    if (!note_speed_input_shape_ok(cand)) return;   // 第二位小数等非法输入直接忽略
+    speed_edit_buf = cand;
+    speed_edit_caret = caret + 1;
+    speed_edit_sel_anchor = -1;
+    speed_edit_fresh = false;
+}
+
+void StudioModel::speed_input_backspace() {
+    if (!speed_edit_active) return;
+    if (speed_erase_selection()) return;
+    if (speed_edit_fresh) {
+        speed_edit_buf.clear();
+        speed_edit_caret = 0;
+        speed_edit_fresh = false;
+        return;
+    }
+    if (speed_edit_caret > (int)speed_edit_buf.size())
+        speed_edit_caret = (int)speed_edit_buf.size();
+    if (speed_edit_caret > 0) {
+        speed_edit_buf.erase(speed_edit_buf.begin() + (speed_edit_caret - 1));
+        --speed_edit_caret;
+    }
+}
+
+void StudioModel::speed_input_delete() {
+    if (!speed_edit_active) return;
+    if (speed_erase_selection()) return;
+    if (speed_edit_fresh) {
+        speed_edit_buf.clear();
+        speed_edit_caret = 0;
+        speed_edit_fresh = false;
+        return;
+    }
+    if (speed_edit_caret < 0) speed_edit_caret = 0;
+    if (speed_edit_caret < (int)speed_edit_buf.size())
+        speed_edit_buf.erase(speed_edit_buf.begin() + speed_edit_caret);
+}
+
+void StudioModel::speed_input_caret_left() {
+    if (!speed_edit_active) return;
+    speed_edit_sel_anchor = -1;
+    speed_edit_fresh = false;
+    if (speed_edit_caret > 0) --speed_edit_caret;
+    if (speed_edit_caret > (int)speed_edit_buf.size())
+        speed_edit_caret = (int)speed_edit_buf.size();
+}
+
+void StudioModel::speed_input_caret_right() {
+    if (!speed_edit_active) return;
+    speed_edit_sel_anchor = -1;
+    speed_edit_fresh = false;
+    if (speed_edit_caret < (int)speed_edit_buf.size()) ++speed_edit_caret;
+    if (speed_edit_caret < 0) speed_edit_caret = 0;
+}
+
+void StudioModel::speed_input_caret_home() {
+    if (!speed_edit_active) return;
+    speed_edit_sel_anchor = -1;
+    speed_edit_fresh = false;
+    speed_edit_caret = 0;
+}
+
+void StudioModel::speed_input_caret_end() {
+    if (!speed_edit_active) return;
+    speed_edit_sel_anchor = -1;
+    speed_edit_fresh = false;
+    speed_edit_caret = (int)speed_edit_buf.size();
+}
+
+void StudioModel::speed_input_cancel() {
+    speed_edit_active = false;
+    speed_edit_fresh = false;
+    speed_edit_buf.clear();
+    speed_edit_caret = 0;
+    speed_edit_sel_anchor = -1;
+}
+
+std::wstring StudioModel::speed_input_commit(bool* applied) {
+    if (applied) *applied = false;
+    if (!speed_edit_active) return std::wstring();
+    const std::wstring buf = speed_edit_buf;
+    const bool untouched = speed_edit_fresh;   // 只点开、没输入：不改动原值
+    speed_input_cancel();
+    if (untouched || buf.empty()) return std::wstring();
+    const int tenths = parse_note_speed_seconds(buf);
+    if (tenths < 0)
+        return L"音符流速需在 0.1–5.0 秒之间，且最多一位小数（未改动）";
+    settings.note_speed = clamp_note_speed(tenths);
+    if (applied) *applied = true;
+    return std::wstring();
 }
 
 std::wstring StudioModel::editor_set_title(const std::wstring& title) {

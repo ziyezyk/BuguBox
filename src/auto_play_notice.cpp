@@ -25,7 +25,7 @@ uint64_t hash_line(uint64_t h, int kind, const std::wstring& text) {
 }
 } // namespace
 
-const std::wstring kAppVersion = L"0.7.2";
+const std::wstring kAppVersion = L"0.7.3";
 
 std::wstring risk_doc_hash() {
     uint64_t h = kFnvOffset;
