@@ -1,7 +1,7 @@
-// test_midi.cpp —— MIDI 导入（smf 解析 / C4 白键校验 / 错误清单 / 谱面构建）自检
+// test_midi.cpp —— MIDI 导入（smf 解析 / C4、C5 单音域白键校验 / 错误清单 / 谱面构建）自检
 //
 // 构建：build-test.bat；正例用自制公有领域样本 tests/fixtures/twinkle.mid（由 tools/gen_midi_fixture.py 生成），
-// 反例在代码里手工构造（E_RANGE / E_BLACK / E_HANG / E_EMPTY / Format 2 / 截断 / 变速 / 重叠）。
+// 反例在代码里手工构造（E_MIXED / E_RANGE / E_BLACK / E_HANG / E_EMPTY / E_CHORD / Format 2 / 截断 / 变速 / 重叠）。
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -283,7 +283,7 @@ int main() {
     }
 
     // ---------------------------------------------------------------- 4. 越界硬失败 + 清单
-    std::printf("[4] E_RANGE (out-of-C4-range rejected with located list)\n");
+    std::printf("[4] E_RANGE (out-of-support-range rejected with located list)\n");
     {
         Track tr;
         tr.tempo(0, 500000);
@@ -291,8 +291,8 @@ int main() {
         tr.off(240, 0, 60);       // 0ms
         tr.on(480, 0, 59);        // 500ms B3
         tr.off(720, 0, 59);
-        tr.on(960, 0, 72);        // 1000ms C5
-        tr.off(1200, 0, 72);
+        tr.on(960, 0, 84);        // 1000ms C6
+        tr.off(1200, 0, 84);
         tr.on(1440, 0, 48);       // 1500ms C3
         tr.off(1680, 0, 48);
         tr.on(1920, 0, 71);       // 2000ms B4 white
@@ -302,21 +302,21 @@ int main() {
         check(!mi.ok, "rejected");
         check(mi.code == "E_RANGE", "code E_RANGE", mi.code);
         check(mi.issues.size() == 3, "3 issues", std::to_string(mi.issues.size()));
-        check(mi.msg == "第 2 个音符超出 C4 音域（当前 B3），请改用 C4–B4 范围内的白键 MIDI",
+        check(mi.msg == "第 2 个音符超出支持音域（当前 B3），请改用 C4–B4 或 C5–B5 范围内的白键 MIDI（两者只能选其一）",
               "first message", mi.msg);
         if (mi.issues.size() == 3) {
             check(mi.issues[0].index == 2 && mi.issues[0].pitch == 59 &&
                       mi.issues[0].at_us == 500000 && mi.issues[0].kind == MidiIssueKind::Range,
                   "issue #2 B3 @500000us");
-            check(mi.issues[1].index == 3 && mi.issues[1].pitch == 72 &&
+            check(mi.issues[1].index == 3 && mi.issues[1].pitch == 84 &&
                       mi.issues[1].at_us == 1000000,
-                  "issue #3 C5 @1000000us");
+                  "issue #3 C6 @1000000us");
             check(mi.issues[2].index == 4 && mi.issues[2].pitch == 48 &&
                       mi.issues[2].at_us == 1500000,
                   "issue #4 C3 @1500000us");
         }
         const std::string rep = midi_error_report(mi, "bad-range.mid");
-        check(has(rep, "第 4 个音符 · 00:01.500（1500 ms）· C3（MIDI 48）· 超出 C4 音域（当前 C3）"),
+        check(has(rep, "第 4 个音符 · 00:01.500（1500 ms）· C3（MIDI 48）· 超出支持音域（当前 C3）"),
               "report lists issue #4 with time");
     }
 
@@ -570,6 +570,227 @@ int main() {
         const MidiImport mrs = midi_import_bytes(one_tempo_track(trs));
         check(!mrs.ok && mrs.code == "E_NOHEAD" && has(mrs.msg, "缺少状态字节"),
               "system common clears running status", mrs.code + " " + mrs.msg);
+    }
+
+    // ---------------------------------------------------------------- 12. C5 音域与混用拒绝
+    std::printf("[12] C5 octave supported; mixed C4+C5 rejected with E_MIXED\n");
+    {
+        // C5 音域纯白键：映射到与 C4 相同的 0..6 轨道
+        Track tr;
+        tr.tempo(0, 500000);
+        static const int c5_white[7] = {72, 74, 76, 77, 79, 81, 83};
+        for (int i = 0; i < 7; ++i) {
+            tr.on((uint32_t)(i * 480), 0, c5_white[i]);
+            tr.off((uint32_t)(i * 480 + 240), 0, c5_white[i]);
+        }
+        tr.end(7 * 480);
+        const MidiImport mi = midi_import_bytes(one_tempo_track(tr));
+        check(mi.ok, "pure C5 white-key MIDI imports ok", mi.code + " " + mi.msg);
+        check(mi.pitch_min == 72 && mi.pitch_max == 83, "pitch span 72..83");
+        check(mi.notes.size() == 7, "7 notes", std::to_string(mi.notes.size()));
+        bool lane_ok = mi.notes.size() == 7;
+        for (int i = 0; i < 7 && lane_ok; ++i) {
+            if (mi.notes[(size_t)i].lane != i) lane_ok = false;
+            if (mi.notes[(size_t)i].at != (int64_t)i * 500000) lane_ok = false;
+            if (mi.notes[(size_t)i].hold != 250000) lane_ok = false;
+        }
+        check(lane_ok, "C5..B5 map to lanes 0..6 with same timing as C4");
+
+        // C4 + C5 白键各 1 个（数量相同）：最早出现的 C4 为主音域，副音域 C5 列入清单
+        Track tm;
+        tm.tempo(0, 500000);
+        tm.on(0, 0, 60);       // C4
+        tm.off(240, 0, 60);
+        tm.on(480, 0, 72);     // C5
+        tm.off(720, 0, 72);
+        tm.end(720);
+        const MidiImport mm = midi_import_bytes(one_tempo_track(tm));
+        check(!mm.ok, "mixed C4+C5 rejected");
+        check(mm.code == "E_MIXED", "code E_MIXED", mm.code);
+        check(mm.msg == "此 MIDI 文件同时包含 C4 与 C5 两个八度的音符，请只保留一个八度后重新导入",
+              "mixed message", mm.msg);
+        check(mm.notes.empty(), "no notes emitted for mixed file");
+        check(mm.issues.size() == 1, "tie -> earliest octave is main, secondary listed",
+              std::to_string(mm.issues.size()));
+        if (mm.issues.size() == 1) {
+            check(mm.issues[0].kind == MidiIssueKind::Mixed && mm.issues[0].pitch == 72 &&
+                      mm.issues[0].index == 2,
+                  "issue is the secondary C5 note #2");
+            const std::string ml = midi_issue_line(mm.issues[0]);
+            check(ml == "第 2 个音符 · 00:00.500（500 ms）· C5（MIDI 72）· "
+                        "属于副音域 C5（与主音域 C4 冲突），请统一到同一音域",
+                  "mixed issue line names secondary/main octave", ml);
+        }
+        const std::string mrep = midi_error_report(mm, "mixed.mid");
+        check(has(mrep, "导入失败：此 MIDI 文件同时包含 C4 与 C5 两个八度的音符，请只保留一个八度后重新导入"),
+              "mixed report head");
+        check(has(mrep, "违规音符（共 1 个，按出现顺序）：") &&
+                  has(mrep, "C5（MIDI 72）· 属于副音域 C5（与主音域 C4 冲突）"),
+              "mixed report lists secondary octave notes");
+
+        // 音符数多者为主音域：2 个 C4 + 1 个 C5 → 主 C4，清单只列 C5
+        Track tone;
+        tone.tempo(0, 500000);
+        tone.on(0, 0, 60);
+        tone.off(240, 0, 60);
+        tone.on(480, 0, 62);
+        tone.off(720, 0, 62);
+        tone.on(960, 0, 72);
+        tone.off(1200, 0, 72);
+        tone.end(1200);
+        const MidiImport mo = midi_import_bytes(one_tempo_track(tone));
+        check(!mo.ok && mo.code == "E_MIXED", "2x C4 + 1x C5 -> E_MIXED", mo.code + " " + mo.msg);
+        check(mo.issues.size() == 1 && mo.issues[0].pitch == 72 &&
+                  mo.issues[0].kind == MidiIssueKind::Mixed,
+              "majority C4 is main; only C5 listed");
+
+        // 反例：1 个 C4 + 2 个 C5 → 主 C5，清单列副音域 C4
+        Track t5;
+        t5.tempo(0, 500000);
+        t5.on(0, 0, 72);
+        t5.off(240, 0, 72);
+        t5.on(480, 0, 60);     // 副音域 C4
+        t5.off(720, 0, 60);
+        t5.on(960, 0, 74);
+        t5.off(1200, 0, 74);
+        t5.end(1200);
+        const MidiImport m5 = midi_import_bytes(one_tempo_track(t5));
+        check(!m5.ok && m5.code == "E_MIXED", "1x C4 + 2x C5 -> E_MIXED", m5.code + " " + m5.msg);
+        check(m5.issues.size() == 1 && m5.issues[0].index == 2 && m5.issues[0].pitch == 60 &&
+                  m5.issues[0].kind == MidiIssueKind::Mixed,
+              "majority C5 is main; only C4 listed", std::to_string(m5.issues.size()));
+        if (m5.issues.size() == 1)
+            check(midi_issue_reason(m5.issues[0]) ==
+                      "属于副音域 C4（与主音域 C5 冲突），请统一到同一音域",
+                  "reverse octave reason", midi_issue_reason(m5.issues[0]));
+
+        // 混用 + 副音域黑键：黑键与副音域白键都进清单，但优先报告更具体的黑键（E_BLACK）
+        Track tmb;
+        tmb.tempo(0, 500000);
+        tmb.on(0, 0, 60);      // C4
+        tmb.off(240, 0, 60);
+        tmb.on(480, 0, 62);    // C4
+        tmb.off(720, 0, 62);
+        tmb.on(960, 0, 76);    // E5 副音域白键
+        tmb.off(1200, 0, 76);
+        tmb.on(1440, 0, 78);   // F#5 黑键
+        tmb.off(1680, 0, 78);
+        tmb.end(1680);
+        const MidiImport mmb = midi_import_bytes(one_tempo_track(tmb));
+        check(!mmb.ok && mmb.code == "E_BLACK" && mmb.issues.size() == 2 &&
+                  mmb.issues[0].kind == MidiIssueKind::Mixed &&
+                  mmb.issues[1].kind == MidiIssueKind::Black,
+              "mixed + secondary black key -> specific E_BLACK wins, both issues listed",
+              mmb.code + " " + std::to_string(mmb.issues.size()));
+        check(mmb.msg == "第 4 个音符是黑键（F#5），本程序只支持白键",
+              "specific black message outranks E_MIXED", mmb.msg);
+
+        // C5 八度黑键：E_BLACK，音名显示 C#5
+        Track tb;
+        tb.tempo(0, 500000);
+        tb.on(0, 0, 72);
+        tb.off(240, 0, 72);
+        tb.on(480, 0, 73);     // C#5
+        tb.off(720, 0, 73);
+        tb.on(960, 0, 82);     // A#5
+        tb.off(1200, 0, 82);
+        tb.end(1200);
+        const MidiImport mb = midi_import_bytes(one_tempo_track(tb));
+        check(!mb.ok && mb.code == "E_BLACK", "C5 black key -> E_BLACK", mb.code + " " + mb.msg);
+        check(mb.issues.size() == 2 && mb.msg == "第 2 个音符是黑键（C#5），本程序只支持白键",
+              "C5 black message", mb.msg);
+        if (mb.issues.size() == 2)
+            check(midi_issue_line(mb.issues[1]) ==
+                      "第 3 个音符 · 00:01.000（1000 ms）· A#5（MIDI 82）· 黑键（A#5），只支持白键",
+                  "C5 black issue line", midi_issue_line(mb.issues[1]));
+
+        // C5 音域下的越界（C6）仍是 E_RANGE
+        Track trg;
+        trg.tempo(0, 500000);
+        trg.on(0, 0, 72);
+        trg.off(240, 0, 72);
+        trg.on(480, 0, 84);    // C6
+        trg.off(720, 0, 84);
+        trg.end(720);
+        const MidiImport mr = midi_import_bytes(one_tempo_track(trg));
+        check(!mr.ok && mr.code == "E_RANGE", "C6 out of range", mr.code + " " + mr.msg);
+        check(mr.msg == "第 2 个音符超出支持音域（当前 C6），请改用 C4–B4 或 C5–B5 范围内的白键 MIDI（两者只能选其一）",
+              "C5-range E_RANGE message", mr.msg);
+    }
+
+    // ---------------------------------------------------------------- 13. 跨轨同刻（和弦）拒绝
+    std::printf("[13] cross-track same-time chord rejected with E_CHORD\n");
+    {
+        // 轨道 0：C4 @0；轨道 1：E4 @0（格式 1，两轨）
+        Track t0;
+        t0.tempo(0, 500000);
+        t0.on(0, 0, 60);
+        t0.off(480, 0, 60);
+        t0.end(480);
+        Track t1;
+        t1.on(0, 0, 64);
+        t1.off(480, 0, 64);
+        t1.end(480);
+        std::vector<Track> ts2;
+        ts2.push_back(t0);
+        ts2.push_back(t1);
+        const MidiImport mc = midi_import_bytes(smf(1, 480, ts2));
+        check(!mc.ok && mc.code == "E_CHORD", "chord -> E_CHORD", mc.code + " " + mc.msg);
+        check(mc.notes.empty(), "no notes emitted for chord file");
+        check(mc.issues.size() == 2, "both simultaneous notes listed",
+              std::to_string(mc.issues.size()));
+        if (mc.issues.size() == 2) {
+            check(mc.issues[0].kind == MidiIssueKind::Chord && mc.issues[0].index == 1 &&
+                      mc.issues[0].pitch == 60 && mc.issues[0].at_us == 0 &&
+                      mc.issues[0].hold_us == 500000,
+                  "chord issue #1 C4 @0");
+            check(mc.issues[1].kind == MidiIssueKind::Chord && mc.issues[1].index == 2 &&
+                      mc.issues[1].pitch == 64 && mc.issues[1].at_us == 0 &&
+                      mc.issues[1].hold_us == 500000,
+                  "chord issue #2 E4 @0");
+            check(midi_issue_reason(mc.issues[0]) ==
+                      "与其他音符同时开始（和弦），本程序只支持单声部谱面",
+                  "chord issue reason", midi_issue_reason(mc.issues[0]));
+        }
+        check(mc.msg == "第 1 个音符（C4）与其他音符同时开始（和弦）；本程序只支持单声部谱面，"
+                        "请把同时按下的音错开或只保留一个后再导入",
+              "chord message names note + single-voice rule", mc.msg);
+        const std::string mrep = midi_error_report(mc, "chord.mid");
+        check(has(mrep, "导入失败：第 1 个音符（C4）与其他音符同时开始（和弦）") &&
+                  has(mrep, "违规音符（共 2 个，按出现顺序）：") &&
+                  has(mrep, "第 2 个音符 · 00:00.000（0 ms）· E4（MIDI 64）· 与其他音符同时开始（和弦）"),
+              "chord report lists both notes");
+
+        // 不同轨道同音高同刻：重叠合并为 1 个音，不误报和弦
+        Track t2;
+        t2.on(0, 0, 60);
+        t2.off(480, 0, 60);
+        t2.end(480);
+        Track t3;
+        t3.on(0, 1, 60);
+        t3.off(240, 1, 60);
+        t3.end(240);
+        std::vector<Track> same;
+        same.push_back(t2);
+        same.push_back(t3);
+        const MidiImport ms = midi_import_bytes(smf(1, 480, same));
+        check(ms.ok && ms.notes.size() == 1 && ms.notes[0].at == 0 && ms.notes[0].hold == 500000,
+              "same pitch across tracks merges, not a chord",
+              ms.code + " " + std::to_string(ms.notes.size()));
+
+        // 同刻不同音高位于同一轨道不同通道：同样按和弦拒绝
+        Track t4;
+        t4.tempo(0, 500000);
+        t4.on(0, 0, 60);
+        t4.on(0, 1, 67);
+        t4.off(480, 0, 60);
+        t4.off(480, 1, 67);
+        t4.end(480);
+        const MidiImport m4 = midi_import_bytes(one_tempo_track(t4));
+        check(!m4.ok && m4.code == "E_CHORD" && m4.issues.size() == 2 &&
+                  m4.issues[0].pitch == 60 && m4.issues[1].pitch == 67,
+              "same-track two-channel chord rejected",
+              m4.code + " " + std::to_string(m4.issues.size()));
     }
 
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);

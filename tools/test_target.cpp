@@ -1,11 +1,13 @@
 // test_target.cpp —— 目标窗口配置（settings.ini [target.*]）读写的自检
 // 构建：build-test.bat。只覆盖不依赖窗口 / GDI 的数据层。
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "settings_store.h"
+#include "target_finder.h"
 
 using studio::SettingsState;
 using studio::KeyBindings;
@@ -96,6 +98,41 @@ int main() {
         while ((n = std::fread(buf, 1, sizeof buf, g)) > 0) all.append(buf, n);
         std::fclose(g);
         check(all.find("[target.") == std::string::npos, "no target section when list empty");
+    }
+
+    // [4] 键帽检测：装饰条带让奶白最多的行偏离圆心时仍能识别（回归：自动识别误报弦样本不足）
+    {
+        const int w = 2560, h = 1440;
+        std::vector<uint32_t> px((size_t)w * h, 0x00203020u);
+        const uint32_t cream = 0x00F1E9D8u;
+        const float cx0 = 597.5f, spacing = 227.2f, cy = 1187.0f, r = 86.0f;
+        auto put = [&](int x, int y) {
+            if (x >= 0 && x < w && y >= 0 && y < h) px[(size_t)y * w + x] = cream;
+        };
+        for (int j = 0; j < 7; ++j) {
+            const float cx = cx0 + spacing * (float)j;
+            for (int y = (int)(cy - r); y <= (int)(cy + r); ++y) {
+                const float dy = (float)y - cy;
+                const float dx = std::sqrt(std::max(0.0f, r * r - dy * dy));
+                for (int x = (int)(cx - dx); x <= (int)(cx + dx); ++x) put(x, y);
+            }
+        }
+        // 圆心上方加一条独立奶白装饰带（不在键帽列上），让"最多奶白行"偏到 y≈1140
+        for (int y = 1132; y <= 1148; ++y)
+            for (int x = 0; x <= 380; ++x) put(x, y);
+        tf::TargetGeom gg;
+        gg.w = w; gg.h = h;
+        std::string why;
+        const bool ok = tf::detect_keys(px, gg, &why);
+        check(ok, "detect keycaps with off-center best_y", why);
+        if (ok) {
+            check(std::fabs(gg.cy - cy) < 4.0f, "detected cy near circle centers",
+                  std::to_string(gg.cy));
+            check(std::fabs(gg.key_r - r) < 5.0f, "detected key radius",
+                  std::to_string(gg.key_r));
+            check(std::fabs(gg.spacing - spacing) < 4.0f, "detected lane spacing",
+                  std::to_string(gg.spacing));
+        }
     }
 
     std::printf("\n%s\n", g_fail == 0 ? "ALL PASS (0 failures)" : "FAILED");

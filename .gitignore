@@ -16,3 +16,6 @@ ratings.txt
 render-probe.txt
 # --dump-grab 的抓图（调试产物，含屏幕内容）
 grab.bmp
+
+# 本地发行打包输出（发布时单独生成，不入库）
+release/

@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -310,8 +311,8 @@ bool detect_keys(const std::vector<uint32_t>& px, TargetGeom& gg, std::string* w
             if (std::fabs(wj - wm) > wm * 0.30f) same = false;
         }
         if (!same) continue;
-        float cs[7];
-        for (int j = 0; j < lanes; ++j) cs[j] = (segs[i + j].a + segs[i + j].b) * 0.5f;
+        std::array<float, xg::kLaneCount> cs;
+        for (int j = 0; j < lanes; ++j) cs[(size_t)j] = (segs[i + j].a + segs[i + j].b) * 0.5f;
         float ds = 0.0f;
         for (int j = 1; j < lanes; ++j) ds += cs[j] - cs[j - 1];
         const float dm = ds / (lanes - 1);
@@ -332,10 +333,10 @@ bool detect_keys(const std::vector<uint32_t>& px, TargetGeom& gg, std::string* w
         }
         return false;
     }
-    float cxs[7];
+    std::array<float, xg::kLaneCount> cxs;
     for (int j = 0; j < lanes; ++j) {
         const Seg& sg = segs[pick + j];
-        cxs[j] = (sg.a + sg.b) * 0.5f;
+        cxs[(size_t)j] = (sg.a + sg.b) * 0.5f;
     }
     const float r_h = [&] {
         float wm = 0.0f;
@@ -354,7 +355,7 @@ bool detect_keys(const std::vector<uint32_t>& px, TargetGeom& gg, std::string* w
     const float spacing = den > 0.0f ? num / den : pick_d;
     const float cx0 = cxm - spacing * (lanes - 1) * 0.5f;
 
-    float key_cy[7], key_rr[7];
+    std::array<float, xg::kLaneCount> key_cy, key_rr;
     for (int j = 0; j < lanes; ++j) {
         const float cx = cx0 + spacing * (float)j;
         std::vector<float> mids, radii;
@@ -364,7 +365,9 @@ bool detect_keys(const std::vector<uint32_t>& px, TargetGeom& gg, std::string* w
                 const int x = (int)std::lround(cx + dx);
                 if (x < 0 || x >= w) continue;
                 int seed = -1;
-                const int span = (int)(r_h * 0.35f);
+                // 起点在 best_y 上下 0.6r 内找：best_y 只是奶白像素最多的一行，
+                // 受装饰线 / 文字间隙影响可能偏离键帽圆心，不能直接拿它当圆心。
+                const int span = (int)(r_h * 0.60f);
                 for (int d = 0; d <= span && seed < 0; ++d) {
                     if (best_y - d >= 0 && is_cream(px[(size_t)(best_y - d) * w + x])) seed = best_y - d;
                     else if (best_y + d < h && is_cream(px[(size_t)(best_y + d) * w + x])) seed = best_y + d;
@@ -376,7 +379,6 @@ bool detect_keys(const std::vector<uint32_t>& px, TargetGeom& gg, std::string* w
                 const float hh = (float)(b - a + 1);
                 if (hh < r_h * 0.9f || hh > r_h * 2.2f) continue;
                 const float mid = (a + b) * 0.5f;
-                if (std::fabs(mid - (float)best_y) > r_h * 0.45f) continue;
                 mids.push_back(mid);
                 radii.push_back(std::sqrt(hh * hh * 0.25f + dx * dx));
             }
@@ -385,10 +387,21 @@ bool detect_keys(const std::vector<uint32_t>& px, TargetGeom& gg, std::string* w
             if (why) *why = "键帽的纵向轮廓被挡住了（圆弦样本不足）";
             return false;
         }
+        // 以本轨所有弦中点的中位数作为圆心估计，只保留贴近圆心的弦，
+        // 避免某一行奶白偏多时整体误判（例如装饰线让 best_y 落在键帽上沿）。
         std::sort(mids.begin(), mids.end());
-        std::sort(radii.begin(), radii.end());
-        key_cy[j] = mids[mids.size() / 2];
-        key_rr[j] = radii[radii.size() / 2];
+        const float med = mids[mids.size() / 2];
+        std::vector<float> kept_r;
+        for (size_t i = 0; i < mids.size(); ++i) {
+            if (std::fabs(mids[i] - med) <= r_h * 0.30f) kept_r.push_back(radii[i]);
+        }
+        if (kept_r.size() < 8) {
+            if (why) *why = "键帽的纵向轮廓被挡住了（圆弦样本不足）";
+            return false;
+        }
+        std::sort(kept_r.begin(), kept_r.end());
+        key_cy[j] = med;
+        key_rr[j] = kept_r[kept_r.size() / 2];
     }
     float cy_min = key_cy[0], cy_max = key_cy[0], cy_sum = 0.0f, rr_sum = 0.0f;
     for (int j = 0; j < lanes; ++j) {

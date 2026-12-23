@@ -77,7 +77,7 @@ int main() {
     check(grid_chart.step == 4, "step 4", std::to_string(grid_chart.step));
     check(grid_chart.notes[0].lane == 0, "first lane = do(A)", std::to_string(grid_chart.notes[0].lane));
     check(grid_chart.notes[0].at == 0, "first at 0", std::to_string(grid_chart.notes[0].at));
-    check(std::llabs(grid_chart.notes[0].hold - kTapHoldUs) < 2000, "first is tap 280ms",
+    check(std::llabs(grid_chart.notes[0].hold - kTapHoldUs) < 2000, "first is tap 200ms",
           std::to_string(grid_chart.notes[0].hold));
     {
         // 第 7 个音是 5~（do re mi 那段的 so，二分音符 = 2 格）
@@ -124,8 +124,8 @@ int main() {
     {
         Chart q;
         q.bpm = 120; q.step = 4;   // grid = 500ms
-        Note a; a.lane = 0; a.at = 0; a.hold = 280000;
-        Note b; b.lane = 1; b.at = 500000; b.hold = 280000;
+        Note a; a.lane = 0; a.at = 0; a.hold = kTapHoldUs;
+        Note b; b.lane = 1; b.at = 500000; b.hold = kTapHoldUs;
         q.notes = {a, b};
         const int64_t err = chart_quantize_to_grid(q, 4, 40000);
         check(err == 0, "on-grid chart quantizes with 0 worst err", std::to_string(err));
@@ -134,7 +134,7 @@ int main() {
         // 偏差在容差内：被吸附并报告最大偏差
         Chart q2;
         q2.bpm = 120; q2.step = 8;
-        Note c; c.lane = 0; c.at = 20000; c.hold = 280000;   // 距 0 格 20ms
+        Note c; c.lane = 0; c.at = 20000; c.hold = kTapHoldUs;   // 距 0 格 20ms
         q2.notes = {c};
         const int64_t err2 = chart_quantize_to_grid(q2, 8, 40000);
         check(err2 == 20000, "snaps within tolerance and reports worst err", std::to_string(err2));
@@ -152,8 +152,8 @@ int main() {
         // 量化后重叠（两音吸入同一格）必须拒绝，且不改动原谱
         Chart ov;
         ov.bpm = 120; ov.step = 4;   // grid = 500ms
-        Note a; a.lane = 0; a.at = 10000; a.hold = 280000;
-        Note b; b.lane = 1; b.at = 15000; b.hold = 280000;
+        Note a; a.lane = 0; a.at = 10000; a.hold = kTapHoldUs;
+        Note b; b.lane = 1; b.at = 15000; b.hold = kTapHoldUs;
         ov.notes = {a, b};
         const int64_t err = chart_quantize_to_grid(ov, 4, 40000);
         check(err < 0, "rejects quantized overlap", std::to_string(err));
@@ -168,7 +168,7 @@ int main() {
         // 网格非整毫秒时，量化结果仍统一取整到整毫秒
         Chart q5;
         q5.bpm = 135; q5.step = 8;
-        Note m; m.lane = 0; m.at = 0; m.hold = 280000;
+        Note m; m.lane = 0; m.at = 0; m.hold = kTapHoldUs;
         q5.notes = {m};
         const int64_t err5 = chart_quantize_to_grid(q5, 8, 40000);
         check(err5 >= 0 && q5.notes[0].at % 1000 == 0 && q5.notes[0].hold % 1000 == 0,
@@ -195,15 +195,24 @@ int main() {
         notes_round_ms(ov);
         check(ov[0].at == 0 && ov[1].at == 250000, "pre-existing overlap preserved", "");
 
-        // 取整不制造重叠（原 1501..3002 / 3002..4002 取整后前音 2000..4000）
+        // 取整不制造重叠（原 1501..3002 / 3002..4002）：优先裁短前音、保住后音起点
         Note e; e.lane = 0; e.at = 1501; e.hold = 1501;
         Note f; f.lane = 1; f.at = 3002; f.hold = 1000;
         std::vector<Note> risky{e, f};
         notes_round_ms(risky);
-        check(risky[0].at == 2000 && risky[0].hold == 2000 && risky[1].at == 4000 &&
+        check(risky[0].at == 2000 && risky[0].hold == 1000 && risky[1].at == 3000 &&
                   risky[1].at >= risky[0].at + risky[0].hold,
-              "rounding never introduces overlap",
+              "rounding never introduces overlap (trim previous hold)",
               nums({risky[0].at, risky[0].hold, risky[1].at, risky[1].hold}));
+
+        // 一长串首尾相接的 187.5ms 音（160 BPM 八分音符）不再被 1ms 级联顺延
+        std::vector<Note> chain;
+        for (int i = 0; i < 8; ++i) chain.push_back(Note{i % 7, (int64_t)std::llround(i * 187500.0), 187500, -1, -1});
+        notes_round_ms(chain);
+        check(chain[0].at == 0 && chain[1].at == 188000 && chain[2].at == 375000 &&
+                  chain[3].at == 563000 && chain[7].at == 1313000 && chain[7].at <= 1313000,
+              "gapless chain keeps onset grid (no cumulative drift)",
+              nums({chain[1].at, chain[2].at, chain[3].at, chain[7].at}));
 
         // 读取带小数事件行的谱面也统一取整到整毫秒
         Chart c2;
@@ -253,6 +262,43 @@ int main() {
             ParseResult r12 = chart_parse("fold: 7\nmode: event\n@100 7 200 7\n", f7);
             check(r12.ok && f7.notes.size() == 1 && f7.notes[0].view == 6,
                   "fold 7 view 7 accepted", r12.msg);
+        }
+        {
+            // 横向2K：fold: 2 + fold_style: horizontal
+            Chart h2;
+            ParseResult rh = chart_parse(
+                "fold: 2\nfold_style: horizontal\nmode: event\n@100 1 200 1\n", h2);
+            check(rh.ok && h2.fold_keys == 2 && h2.fold_horizontal,
+                  "fold_style horizontal accepted with fold: 2", rh.msg);
+            Chart hv;
+            ParseResult rv = chart_parse(
+                "fold: 2\nfold_style: vertical\nmode: event\n@100 1 200 1\n", hv);
+            check(rv.ok && hv.fold_keys == 2 && !hv.fold_horizontal,
+                  "fold_style vertical keeps vertical layout", rv.msg);
+            Chart hd;
+            ParseResult rd = chart_parse(
+                "fold: 2\nfold_style: default\nmode: event\n@100 1 200 1\n", hd);
+            check(rd.ok && !hd.fold_horizontal, "fold_style default keeps vertical layout",
+                  rd.msg);
+            Chart hx;
+            ParseResult rx = chart_parse(
+                "fold: 4\nfold_style: horizontal\nmode: event\n@100 1 200 1\n", hx);
+            check(!rx.ok, "fold_style horizontal rejected unless fold: 2", rx.msg);
+            Chart hy;
+            ParseResult ry = chart_parse(
+                "fold: 2\nfold_style: sideways\nmode: event\n@100 1 200 1\n", hy);
+            check(!ry.ok, "unknown fold_style rejected", ry.msg);
+            const std::string ser = chart_serialize(h2);
+            check(ser.find("fold_style: horizontal") != std::string::npos,
+                  "horizontal 2k serialized with fold_style header");
+            Chart hrt;
+            ParseResult rr = chart_parse(ser, hrt);
+            check(rr.ok && hrt.fold_keys == 2 && hrt.fold_horizontal,
+                  "horizontal 2k round-trips through serialize/parse", rr.msg);
+            Chart v2;
+            ParseResult rv2 = chart_parse("fold: 2\nmode: event\n@100 1 200 1\n", v2);
+            check(rv2.ok && chart_serialize(v2).find("fold_style") == std::string::npos,
+                  "vertical folded chart omits fold_style header");
         }
 
         // NaN / Inf / 超大数值 / 小数整数字段：一律拒绝，不发生溢出或未定义行为
