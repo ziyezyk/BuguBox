@@ -25,7 +25,7 @@ struct WindowInfo {
     std::wstring cls;             // 窗口类名，如 UnityWndClass
     std::wstring exe;             // 进程 exe 文件名，如 target.exe
     int   x = 0, y = 0, w = 0, h = 0;   // 客户区屏幕矩形
-    int   area = 0;               // 客户区面积（用于排序 / 面积门槛）
+    int64_t area = 0;             // 客户区面积（用于排序 / 面积门槛；int64 防大客户区溢出）
     bool  foreground = false;
 };
 

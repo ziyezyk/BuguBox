@@ -37,7 +37,7 @@ std::wstring key_from_path(const std::wstring& path);
 std::wstring ratings_path(const std::wstring& base_dir);
 
 // ratings.txt 格式：每行 "<key>\\t<token>"，UTF-8 无 BOM；读取时兼容跳过 BOM、
-// 空行、去首尾空白，损坏行忽略，重复键以后出现的为准。
+// 空行、去首尾空白，损坏行忽略；同一键出现多行时保留更高评分（只升不降）。
 std::vector<std::pair<std::wstring, Grade>> load(const std::wstring& base_dir);
 Grade lookup(const std::vector<std::pair<std::wstring, Grade>>& list, const std::wstring& key);
 bool save(const std::wstring& base_dir,

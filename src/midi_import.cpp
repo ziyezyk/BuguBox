@@ -20,6 +20,8 @@ namespace {
 
 // 超过 30s 视为疑似未闭合的挂音
 constexpr int64_t kHangMaxUs = 30000000;
+// tick 累加上限：防止多事件累加溢出 int64（1e12 tick 远大于任何真实曲目，超限即拒绝）
+constexpr int64_t kMaxMidiTicks = 1000000000000LL;
 // 开场预备：第一个音前保留的 lead 上限（取 first_ms - 800）
 constexpr int64_t kLeadMarginUs = 800000;
 
@@ -244,6 +246,8 @@ MidiImport midi_import_bytes(const std::string& bytes) {
             uint32_t delta = 0;
             if (!read_vlq(bytes, i, iend, delta))
                 return fail("E_NOHEAD", "不是有效的 MIDI 文件（事件增量时间损坏）");
+            if ((int64_t)delta > kMaxMidiTicks - tick)
+                return fail("E_TIME", "MIDI 时间轴超过 10 小时上限，无法导入");
             tick += (int64_t)delta;
             if (tick > last_tick_any) last_tick_any = tick;
             if (i >= iend)
@@ -375,6 +379,8 @@ MidiImport midi_import_bytes(const std::string& bytes) {
     out.bpm = std::round(60000000.0 / (double)tempo_first * 1000.0) / 1000.0;
 
     const int64_t div = (int64_t)division;
+    const long double max_us = static_cast<long double>(kMaxTimelineUs);
+    bool time_overflow = false;
     auto tick_to_us = [&](int64_t tick) -> int64_t {
         size_t lo = 0;
         size_t hi = segs.size();
@@ -386,7 +392,14 @@ MidiImport midi_import_bytes(const std::string& bytes) {
         const Seg& s = segs[lo];
         const long double num =
             s.cum + (long double)(tick - s.tick) * (long double)s.tempo;
-        return (int64_t)std::llround(num / (long double)div);
+        const long double us = num / (long double)div;
+        // 与 .xbgd 解析器共用 10 小时上限：先以 long double 判范围再转 int64，
+        // 避免超范围时 llround 溢出未定义行为，也保证导入结果能被自身回读。
+        if (!std::isfinite(us) || us < 0.0L || us > max_us) {
+            time_overflow = true;
+            return 0;
+        }
+        return (int64_t)std::llround(us);
     };
 
     {
@@ -460,6 +473,8 @@ MidiImport midi_import_bytes(const std::string& bytes) {
         c.unclosed = rp.unclosed;
         cands.push_back(c);
     }
+    if (time_overflow)
+        return fail("E_TIME", "MIDI 时间轴超过 10 小时上限，无法导入");
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         if (a.on_us != b.on_us) return a.on_us < b.on_us;
         if (a.pitch != b.pitch) return a.pitch < b.pitch;
@@ -598,6 +613,17 @@ MidiImport midi_import_bytes(const std::string& bytes) {
         Note m = kn.note;
         m.at -= first_us;
         out.notes.push_back(m);
+    }
+    // ---- 自动消除相邻重叠（连奏）----
+    // 单线事件谱面要求前一个音在后一个音开始前松开；MIDI 常见前音松键晚于后音按下，
+    // 这里保留后音起始时刻，把前音时值截到后音起点（间隔 0），不产生级联位移。
+    // 同刻起音（limit == 0）留给后面的和弦检查拒绝，避免产生 0 时值音符。
+    for (size_t i = 0; i + 1 < out.notes.size(); ++i) {
+        const int64_t limit = out.notes[i + 1].at - out.notes[i].at;
+        if (limit > 0 && out.notes[i].hold > limit) {
+            out.notes[i].hold = limit;
+            ++out.overlaps_trimmed;
+        }
     }
     notes_round_ms(out.notes);
 

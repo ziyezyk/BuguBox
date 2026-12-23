@@ -167,6 +167,7 @@ int main() {
         check(c.title == "小星星" && c.event_mode, "chart title & event_mode");
         check(std::fabs(c.bpm - 120.0) < 0.01 && c.step == 8, "chart bpm 120 step 8");
         check(c.lead_us == 1200000, "chart lead_us");
+        check(c.instrument == Instrument::Recorder, "MIDI import defaults to recorder (flute)");
         check(c.notes.size() == 42, "chart 42 notes");
         check(c.meta_extra.size() == 4, "4 meta lines", std::to_string(c.meta_extra.size()));
         const std::string text = chart_serialize(c);
@@ -175,6 +176,7 @@ int main() {
         check(has(text, "imported: 2026-12-16T17:30"), "header imported: emitted");
         check(has(text, "midi: format0 tracks1 tempo120"), "header midi: emitted");
         check(has(text, "quantize: none"), "header quantize: none emitted");
+        check(!has(text, "instrument:"), "MIDI chart omits instrument header (recorder default)");
         check(has(text, "@0 1 500\n@500 1 500\n@1000 5 500"), "first event lines @0/@500/@1000");
 
         Chart back;
@@ -452,6 +454,45 @@ int main() {
                   std::to_string(mc.notes[0].hold));
     }
 
+    // ---------------------------------------------------------------- 8b. 相邻连奏重叠自动消除
+    std::printf("[8b] adjacent legato overlap auto-trim\n");
+    {
+        Track tr;
+        tr.tempo(0, 500000);
+        tr.on(0, 0, 60);           // C4 0..1000ms
+        tr.on(240, 1, 62);         // D4 250..750ms（与前音重叠）
+        tr.off(720, 1, 62);
+        tr.on(720, 0, 64);         // E4 750..1000ms（与 D4 首尾相接，不重叠）
+        tr.off(960, 0, 60);
+        tr.off(960, 0, 64);
+        tr.end(960);
+        const MidiImport mi = midi_import_bytes(one_tempo_track(tr));
+        check(mi.ok, "legato overlap imports ok", mi.code + " " + mi.msg);
+        check(mi.notes.size() == 3, "legato 3 notes", std::to_string(mi.notes.size()));
+        check(mi.overlaps_trimmed == 1, "legato trimmed count 1",
+              std::to_string(mi.overlaps_trimmed));
+        if (mi.notes.size() == 3) {
+            check(mi.notes[0].at == 0 && mi.notes[0].hold == 250000,
+                  "legato prev hold trimmed to next onset",
+                  std::to_string(mi.notes[0].at) + "/" + std::to_string(mi.notes[0].hold));
+            check(mi.notes[1].at == 250000 && mi.notes[1].hold == 500000,
+                  "legato middle note untouched (touching next onset)",
+                  std::to_string(mi.notes[1].at) + "/" + std::to_string(mi.notes[1].hold));
+            check(mi.notes[2].at == 750000 && mi.notes[2].hold == 250000,
+                  "legato last note untouched",
+                  std::to_string(mi.notes[2].at) + "/" + std::to_string(mi.notes[2].hold));
+            bool no_overlap = true;
+            for (size_t i = 0; i + 1 < mi.notes.size(); ++i)
+                if (mi.notes[i].at + mi.notes[i].hold > mi.notes[i + 1].at) no_overlap = false;
+            check(no_overlap, "legato import yields no negative gaps");
+        }
+        const Chart c = midi_import_chart(mi, "legato", "legato.mid", "2026-12-23T20:00");
+        bool chart_no_overlap = true;
+        for (size_t i = 0; i + 1 < c.notes.size(); ++i)
+            if (c.gap_us(i) < 0) chart_no_overlap = false;
+        check(chart_no_overlap, "imported chart has no overlap gap");
+    }
+
     // ---------------------------------------------------------------- 9. running status / vel0 / 其它通道消息
     std::printf("[9] running status, note-on vel 0, program change\n");
     {
@@ -467,8 +508,8 @@ int main() {
         check(mi.ok, "running status parsed ok", mi.code + " " + mi.msg);
         check(mi.notes.size() == 2, "2 notes", std::to_string(mi.notes.size()));
         if (mi.notes.size() == 2) {
-            check(mi.notes[0].lane == 0 && mi.notes[0].at == 0 && mi.notes[0].hold == 500000,
-                  "C4 0..500ms via vel0 off",
+            check(mi.notes[0].lane == 0 && mi.notes[0].at == 0 && mi.notes[0].hold == 250000,
+                  "C4 0..250ms via vel0 off (legato trimmed before D4)",
                   std::to_string(mi.notes[0].at) + "/" + std::to_string(mi.notes[0].hold));
             check(mi.notes[1].lane == 1 && mi.notes[1].at == 250000 &&
                       mi.notes[1].hold == 500000,
@@ -791,6 +832,29 @@ int main() {
                   m4.issues[0].pitch == 60 && m4.issues[1].pitch == 67,
               "same-track two-channel chord rejected",
               m4.code + " " + std::to_string(m4.issues.size()));
+    }
+
+    // ---------------------------------------------------------------- 9. 时间轴上限（与 .xbgd 一致：10 小时）
+    std::printf("[9] timeline limit (E_TIME, shared with .xbgd 10h cap)\n");
+    {
+        // 极慢速度 0xFFFFFF µs/拍（480 division）：1200000 tick ≈ 41943 秒 > 10 小时
+        Track tl;
+        tl.tempo(0, 0xFFFFFF);
+        tl.on(0, 0, 60);
+        tl.off(1200000, 0, 60);
+        tl.end(1200000);
+        const MidiImport ml = midi_import_bytes(one_tempo_track(tl));
+        check(!ml.ok && ml.code == "E_TIME" && has(ml.msg, "10 小时"),
+              "over 10h MIDI timeline -> E_TIME", ml.code + " " + ml.msg);
+
+        // 上限内（3000 tick 在 480 division、120BPM 下只有 3.125 秒）仍正常导入
+        Track to;
+        to.on(0, 0, 60);
+        to.off(3000, 0, 60);
+        to.end(3000);
+        const MidiImport mo = midi_import_bytes(one_tempo_track(to));
+        check(mo.ok && mo.notes.size() == 1 && mo.notes[0].hold == 3125000,
+              "normal timeline still imports", mo.code + " " + std::to_string(mo.notes.size()));
     }
 
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);

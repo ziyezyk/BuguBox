@@ -30,7 +30,7 @@ namespace xg {
 
 struct JsonChartImport {
     bool        ok = false;
-    std::string code;     // "" 成功；E_JSON / E_NO_SHEET / E_BPM / E_TOKEN / E_EMPTY / E_GRID
+    std::string code;     // "" 成功；E_JSON / E_NO_SHEET / E_BPM / E_TOKEN / E_EMPTY / E_GRID / E_TIME
     std::string msg;      // 首条错误（UTF-8，含小节 / 记号定位）；成功为空
     Chart       chart;    // 成功时生成的谱面（事件写法，整毫秒）
 
@@ -45,7 +45,8 @@ struct JsonChartImport {
 // 解析 JSON 字节并生成谱面；bytes 为文件原始内容（自动跳过 UTF-8 BOM）。
 // fallback_title：JSON 未给 title 或 title 为空时用作曲名（通常为文件名主干）。
 // source_name / imported_iso 写入谱面头 source: / imported:。
-// 规模上限：200000 拍 / 2000000 个符号格（与导出上限对称），超限返回 E_GRID。
+// 规模上限：200000 拍 / 2000000 个符号格（与导出上限对称），超限返回 E_GRID；
+// 时间轴上限与 .xbgd 一致（10 小时），超限返回 E_TIME。
 // 失败时不修改 chart，只填 code / msg。
 JsonChartImport json_chart_import_bytes(const std::string& bytes,
                                         const std::string& fallback_title,

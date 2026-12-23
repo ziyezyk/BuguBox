@@ -76,7 +76,7 @@ WindowInfo describe(HWND h, bool foreground) {
     info.cls = cls_of(h);
     info.exe = exe_of(h);
     client_rect(h, &info.x, &info.y, &info.w, &info.h);
-    info.area = info.w * info.h;
+    info.area = static_cast<int64_t>(info.w) * static_cast<int64_t>(info.h);
     info.foreground = foreground;
     return info;
 }
@@ -180,14 +180,14 @@ bool find_target(const std::vector<TargetEntry>& targets, TargetGeom* out,
     return true;
 }
 
-struct AutoCtx { HWND best; int best_area; HWND exclude; };
+struct AutoCtx { HWND best; int64_t best_area; HWND exclude; };
 BOOL CALLBACK auto_pick_proc(HWND h, LPARAM lp) {
     auto* c = reinterpret_cast<AutoCtx*>(lp);
     if (!eligible(h, reinterpret_cast<void*>(c->exclude))) return TRUE;
     if (!xg::w_iequals(cls_of(h), L"unitywndclass")) return TRUE;
     int x, y, w, hh;
     if (!client_rect(h, &x, &y, &w, &hh)) return TRUE;
-    const int area = w * hh;
+    const int64_t area = static_cast<int64_t>(w) * static_cast<int64_t>(hh);
     if (area > c->best_area) { c->best_area = area; c->best = h; }
     return TRUE;
 }

@@ -23,7 +23,7 @@ static void check(bool ok, const char* what, const std::string& detail = std::st
 int main() {
     const std::wstring path = L"build-test\\test_target_settings.ini";
 
-    // [1] 写入多条目标 → 读回完全一致（含中文 / 类名 / 标题片段）
+    // [1] 目标窗口只绑定一个：多条时只保留最后一条有效项（含中文 / 类名 / 标题片段）
     {
         SettingsState s;
         KeyBindings kb;
@@ -41,13 +41,11 @@ int main() {
         KeyBindings kb2;
         ManualAlign ma2;
         check(studio::load_settings_ini(path, r, kb2, ma2), "load settings back");
-        check(r.targets.size() == 2, "invalid target skipped on save",
+        check(r.targets.size() == 1, "single target kept on save/load",
               std::to_string(r.targets.size()));
-        check(r.targets[0].exe == L"target.exe" && r.targets[0].cls == L"UnityWndClass" &&
-                  r.targets[0].name == L"目标游戏",
-              "target[0] round-trips (exe/cls/name)");
-        check(r.targets[1].exe == L"other.exe" && r.targets[1].title == L"别的游戏窗口",
-              "target[1] round-trips (exe/title)");
+        check(r.targets[0].exe == L"other.exe" && r.targets[0].title == L"别的游戏窗口" &&
+                  r.targets[0].name == L"备用",
+              "latest valid target round-trips (exe/title/name)");
     }
 
     // [2] 手改坏档：编号跳号 / 半截项 / 非法行，坏项忽略、其余保留、不整文件失败
@@ -73,10 +71,10 @@ int main() {
         KeyBindings kb;
         ManualAlign ma;
         check(studio::load_settings_ini(path, r, kb, ma), "load hand-edited ini");
-        check(r.targets.size() == 2, "half-empty target ignored, valid kept",
+        check(r.targets.size() == 1, "half-empty target ignored, only latest valid kept",
               std::to_string(r.targets.size()));
-        check(r.targets[0].exe == L"two.exe" && r.targets[1].exe == L"seven.exe",
-              "targets sorted by section number");
+        check(r.targets[0].exe == L"seven.exe",
+              "highest section number (latest binding) wins");
         check(r.judge_mode == 1, "other sections still parsed after bad target");
     }
 

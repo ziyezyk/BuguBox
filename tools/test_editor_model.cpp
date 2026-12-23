@@ -106,6 +106,25 @@ int main() {
     check(m.editor_chart().notes[2].at - before_tail == 300000 - 880000,
           "tail shifted by gap delta", std::to_string(m.editor_chart().notes[2].at - before_tail));
 
+    // 按下增大到间隔为 0 后继续增大：保持间隔 0，后方音符起始整体后移（可撤销）
+    {
+        m.editor_select_row(1);
+        m.editor_set_field(1);
+        const int64_t hold1 = m.editor_chart().notes[1].hold;
+        const int64_t at2 = m.editor_chart().notes[2].at;
+        m.editor_adjust(100, 20);
+        check(m.editor_chart().gap_us(1) == 0, "按下超过间隔后保持间隔 0",
+              std::to_string(m.editor_chart().gap_us(1)));
+        const int64_t push = m.editor_chart().notes[2].at - at2;
+        check(m.editor_chart().notes[1].hold == hold1 + 100000 && push > 0,
+              "按下继续增大时后移后方音符起始",
+              std::to_string(m.editor_chart().notes[1].hold - hold1) + " push=" +
+                  std::to_string(push));
+        m.editor_undo(20);
+        check(m.editor_chart().notes[1].hold == hold1 && m.editor_chart().notes[2].at == at2,
+              "undo restores hold and tail position");
+    }
+
     // 最后一个音没有间隔；Esc 取消、Backspace 逐字删除
     check(m.editor_input_begin(2, 2, 20).find(L"没有") != std::wstring::npos,
           "last note has no 间隔 cell");
@@ -676,6 +695,8 @@ int main() {
               "delete test: three charts loaded");
         check(dm.charts()[0].builtin && !dm.charts()[1].builtin,
               "delete test: builtin flag set only for 小星星");
+        check(dm.charts()[0].instrument == L"recorder" && dm.charts()[0].difficulty == 1,
+              "builtin chart defaults to recorder instrument and 1-star difficulty");
 
         // 内置谱面仍保留到最后一轮再删，避免影响后续索引
         std::string still;
@@ -1542,6 +1563,167 @@ int main() {
         _wunlink((dir + L"\\" + r.rel_path).c_str());
         _wunlink(src.c_str());
         _wunlink((dir + L"\\" + off_rel).c_str());
+        _wrmdir(chartsDir.c_str());
+        _wrmdir(dir.c_str());
+    }
+
+
+    std::printf("\n[14] 音色（instrument）：编辑 / 撤销 / 保存 / 曲库摘要\n");
+    {
+        const std::wstring dir = L".\\test_instrument_tmp";
+        const std::wstring chartsDir = dir + L"\\charts";
+        _wmkdir(dir.c_str());
+        _wmkdir(chartsDir.c_str());
+        const std::wstring rel = L"charts\\音色测试.xbgd";
+        const std::string base =
+            "title: 音色测试\nbpm: 120\nstep: 8\nlead: 2000ms\n\n1 2 3 4\n";
+        xg::file_write_all(dir + L"\\" + rel, base);
+        StudioModel m;
+        m.set_base_dir(dir);
+        check(m.add_chart_from_text(rel, base), "instrument: load base chart");
+        int idx = -1;
+        for (int i = 0; i < (int)m.charts().size(); ++i)
+            if (m.charts()[i].chart_file == rel) { idx = i; break; }
+        check(idx >= 0 && m.open_editor(idx), "instrument: open editor");
+        check(m.editor_chart().instrument == xg::Instrument::Recorder,
+              "default instrument recorder in editor");
+        check(m.charts()[(size_t)idx].instrument.empty(),
+              "recorder not annotated in summary");
+        const std::wstring msg = m.editor_set_instrument(xg::Instrument::Guitar);
+        check(msg.find(L"吉他") != std::wstring::npos &&
+                  m.editor_chart().instrument == xg::Instrument::Guitar,
+              "switch to guitar in editor", xg::to_u8(msg));
+        check(m.editor_dirty(), "instrument change marks dirty");
+        check(m.editor_set_instrument(xg::Instrument::Guitar).find(L"没有变化") !=
+                  std::wstring::npos,
+              "same instrument is a no-op");
+        check(m.editor_undo(20).find(L"撤销") != std::wstring::npos &&
+                  m.editor_chart().instrument == xg::Instrument::Recorder,
+              "instrument change undoable");
+        m.editor_redo(20);
+        check(m.editor_chart().instrument == xg::Instrument::Guitar, "instrument redo");
+        std::wstring smsg, err;
+        check(m.editor_save(&smsg, &err), "save guitar chart", xg::to_u8(err));
+        std::string saved;
+        check(xg::file_read_all(dir + L"\\" + rel, saved) &&
+                  saved.find("instrument: guitar") != std::string::npos,
+              "saved .xbgd writes instrument: guitar");
+        check(m.charts()[(size_t)idx].instrument == L"guitar",
+              "summary shows guitar after save");
+        StudioModel m2;
+        m2.set_base_dir(dir);
+        check(m2.add_chart_from_text(rel, saved), "reload guitar chart from disk");
+        check(m2.charts().size() == 1 && m2.charts()[0].instrument == L"guitar" &&
+                  m2.charts()[0].chart_file == rel,
+              "reloaded summary keeps guitar");
+        check(m2.open_editor(0) &&
+                  m2.editor_chart().instrument == xg::Instrument::Guitar,
+              "reloaded chart opens with guitar");
+        check(m2.editor_set_instrument(xg::Instrument::Recorder).find(L"竖笛") !=
+                  std::wstring::npos,
+              "switch back to recorder");
+        std::wstring smsg2, err2;
+        check(m2.editor_save(&smsg2, &err2), "save recorder chart", xg::to_u8(err2));
+        saved.clear();
+        check(xg::file_read_all(dir + L"\\" + rel, saved) &&
+                  saved.find("instrument:") == std::string::npos,
+              "recorder save drops instrument line");
+        check(m2.charts()[0].instrument.empty(), "summary clears guitar label");
+        // MIDI 导入（source: .mid + midi: 头）摘要带 midi_import 标记，详情卡据此显示「※ mid导入没有有效信息」；
+        // JSON 导入（json: 头）不置该标记。
+        const std::string midiLike =
+            "title: MIDI导入样例\nbpm: 120\nstep: 8\nmode: event\nsource: demo.mid\n"
+            "imported: 2026-12-23T19:00\nmidi: tracks1 notes2 bpm120\nquantize: none\n\n"
+            "@0 1 200\n";
+        const std::wstring midiRel = L"charts\\MIDI导入样例.xbgd";
+        xg::file_write_all(dir + L"\\" + midiRel, midiLike);
+        check(m2.add_chart_from_text(midiRel, midiLike) &&
+                  m2.charts().size() == 2 && m2.charts()[1].midi_import &&
+                  !m2.charts()[0].midi_import,
+              "midi-imported summary flagged, json/local not");
+        const std::string jsonLike =
+            "title: JSON导入样例\nbpm: 120\nstep: 8\nmode: event\nsource: demo.json\n"
+            "imported: 2026-12-23T19:00\njson: measures1 tokens2 bpm120 notes2\n\n"
+            "@0 1 200\n";
+        const std::wstring jsonRel = L"charts\\JSON导入样例.xbgd";
+        xg::file_write_all(dir + L"\\" + jsonRel, jsonLike);
+        check(m2.add_chart_from_text(jsonRel, jsonLike) &&
+                  m2.charts().size() == 3 && !m2.charts()[2].midi_import,
+              "json-imported summary not flagged as midi");
+        _wunlink((dir + L"\\" + midiRel).c_str());
+        _wunlink((dir + L"\\" + jsonRel).c_str());
+        _wunlink((dir + L"\\" + rel).c_str());
+        _wrmdir(chartsDir.c_str());
+        _wrmdir(dir.c_str());
+    }
+
+    std::printf("\n[15] 难度（difficulty）：编辑 0..5 / 撤销 / 保存 / 旧注释回退\n");
+    {
+        const std::wstring dir = L".\\test_difficulty_tmp";
+        const std::wstring chartsDir = dir + L"\\charts";
+        _wmkdir(dir.c_str());
+        _wmkdir(chartsDir.c_str());
+        const std::wstring rel = L"charts\\难度测试.xbgd";
+        const std::string base =
+            "title: 难度测试\nbpm: 120\nstep: 8\nlead: 2000ms\n\n1 2 3 4\n";
+        xg::file_write_all(dir + L"\\" + rel, base);
+        StudioModel m;
+        m.set_base_dir(dir);
+        check(m.add_chart_from_text(rel, base) && m.open_editor(0), "difficulty: load & open");
+        check(m.charts()[0].difficulty == 0 && m.editor_chart().difficulty == -1,
+              "difficulty: unset defaults (summary 0, chart -1)");
+        check(m.editor_set_difficulty(6).find(L"0..5") != std::wstring::npos &&
+                  m.editor_set_difficulty(-1).find(L"0..5") != std::wstring::npos,
+              "difficulty: out of range 0..5 rejected");
+        // 软件输入通路：点难度格首个数字覆盖旧值，Enter 提交
+        check(m.meta_input_begin(3).empty() && m.meta_edit_buf == L"0", "difficulty: input begins at 0");
+        m.meta_input_char(L'5');
+        const std::wstring imsg = m.meta_input_commit(20);
+        check(imsg.find(L"难度已设为 5") != std::wstring::npos &&
+                  m.editor_chart().difficulty == 5 && m.editor_dirty(),
+              "difficulty: meta input sets 5", xg::to_u8(imsg));
+        check(m.editor_set_difficulty(5).find(L"没有变化") != std::wstring::npos,
+              "difficulty: same value is a no-op");
+        check(m.editor_undo(20).find(L"撤销") != std::wstring::npos &&
+                  m.editor_chart().difficulty == 0,
+              "difficulty: change undoable");
+        m.editor_redo(20);
+        check(m.editor_chart().difficulty == 5, "difficulty: redo restores 5");
+        std::wstring smsg, err;
+        check(m.editor_save(&smsg, &err), "difficulty: save", xg::to_u8(err));
+        std::string saved;
+        check(xg::file_read_all(dir + L"\\" + rel, saved) &&
+                  saved.find("difficulty: 5") != std::string::npos,
+              "difficulty: saved .xbgd writes difficulty: 5");
+        check(m.charts()[0].difficulty == 5, "difficulty: summary updated to 5");
+        StudioModel m2;
+        m2.set_base_dir(dir);
+        check(m2.add_chart_from_text(rel, saved) && m2.charts()[0].difficulty == 5 &&
+                  m2.open_editor(0) && m2.editor_chart().difficulty == 5,
+              "difficulty: reload from header");
+        // 设为 0 明确写 difficulty: 0，覆盖旧 JSON 注释里的难度，避免重载后复活
+        const std::string legacy =
+            "# 难度：4\n# 乐器：guitar\ntitle: 旧注释\ndifficulty: 0\nbpm: 120\nstep: 8\n\n1 2\n";
+        const std::wstring legacyRel = L"charts\\旧注释.xbgd";
+        xg::file_write_all(dir + L"\\" + legacyRel, legacy);
+        check(m2.add_chart_from_text(legacyRel, legacy) &&
+                  m2.charts()[1].difficulty == 0,
+              "difficulty: explicit 0 header overrides legacy # 难度 comment");
+        // 只有旧注释时回退取注释难度（0..5）
+        const std::string legacyOnly =
+            "# 难度：4\ntitle: 旧注释2\nbpm: 120\nstep: 8\n\n1 2\n";
+        const std::wstring legacyRel2 = L"charts\\旧注释2.xbgd";
+        xg::file_write_all(dir + L"\\" + legacyRel2, legacyOnly);
+        check(m2.add_chart_from_text(legacyRel2, legacyOnly) &&
+                  m2.charts()[2].difficulty == 4,
+              "difficulty: legacy comment fallback 4");
+        xg::Chart bad;
+        const xg::ParseResult pr = xg::chart_parse("title: x\ndifficulty: 6\n\n1\n", bad);
+        check(!pr.ok && pr.msg.find("0..5") != std::string::npos,
+              "difficulty: header validation 0..5");
+        _wunlink((dir + L"\\" + rel).c_str());
+        _wunlink((dir + L"\\" + legacyRel).c_str());
+        _wunlink((dir + L"\\" + legacyRel2).c_str());
         _wrmdir(chartsDir.c_str());
         _wrmdir(dir.c_str());
     }

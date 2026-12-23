@@ -538,17 +538,28 @@ JsonChartImport json_chart_import_bytes(const std::string& bytes,
     // ---- 时刻：一拍 = 60000 / bpm 毫秒；首音归零，首音前留白写入 lead ----
     const long double us_per_beat = 60000000.0L / static_cast<long double>(bpm);
     const long double first_beat = raw.front().start;
-    const int64_t first_us = static_cast<int64_t>(std::llround(first_beat * us_per_beat));
+    // 时间轴上限与 .xbgd 解析器一致（10 小时）：超限谱面写盘后无法被自身回读，
+    // 且 long double 直接转 int64 在超出范围时是未定义行为。先以 long double 校验再取整。
+    const long double max_us = static_cast<long double>(kMaxTimelineUs);
+    const long double first_us_ld = first_beat * us_per_beat;
+    if (!std::isfinite(first_us_ld) || first_us_ld < 0.0L || first_us_ld > max_us)
+        return fail("E_TIME", "谱面时间轴超过 10 小时上限，无法导入");
+    const int64_t first_us = static_cast<int64_t>(std::llround(first_us_ld));
     const int64_t first_us_rounded = ((first_us + 500) / 1000) * 1000;
     const int64_t lead_us = first_us_rounded > 800000 ? first_us_rounded - 800000 : 0;
 
     std::vector<Note> notes;
     notes.reserve(raw.size());
     for (const RawNote& rn : raw) {
+        const long double at_ld = (rn.start - first_beat) * us_per_beat;
+        const long double hold_ld = rn.dur * us_per_beat;
+        if (!std::isfinite(at_ld) || !std::isfinite(hold_ld) || at_ld < 0.0L || at_ld > max_us ||
+            hold_ld > max_us)
+            return fail("E_TIME", "谱面时间轴超过 10 小时上限，无法导入");
         Note nt;
         nt.lane = rn.lane;
-        nt.at = static_cast<int64_t>(std::llround((rn.start - first_beat) * us_per_beat));
-        nt.hold = static_cast<int64_t>(std::llround(rn.dur * us_per_beat));
+        nt.at = static_cast<int64_t>(std::llround(at_ld));
+        nt.hold = static_cast<int64_t>(std::llround(hold_ld));
         if (nt.hold < 1000) nt.hold = 1000;
         notes.push_back(nt);
     }
@@ -573,8 +584,13 @@ JsonChartImport json_chart_import_bytes(const std::string& bytes,
         add_comment(c.preamble, "副标题", v->str);
     if (const JVal* v = obj_get(root, "author"); v && v->type == JVal::Type::Str)
         add_comment(c.preamble, "作者", v->str);
-    if (const JVal* v = obj_get(root, "instrument"); v && v->type == JVal::Type::Str)
+    if (const JVal* v = obj_get(root, "instrument"); v && v->type == JVal::Type::Str) {
         add_comment(c.preamble, "乐器", v->str);
+        // 乐器同时落成谱面音色（播放 / 预览采样）；未知值只按注释保留展示
+        const std::string inst = u8_lower(u8_trim(v->str));
+        if (inst == "guitar") c.instrument = Instrument::Guitar;
+        else if (inst == "recorder") c.instrument = Instrument::Recorder;
+    }
     if (const JVal* v = obj_get(root, "tags"); v && v->type == JVal::Type::Arr) {
         std::string tags;
         for (const JVal& t : v->arr) {

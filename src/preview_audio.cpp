@@ -1,4 +1,4 @@
-// preview_audio.cpp —— 预览播放音频：系统 MIDI 钢琴音色（GS Wavetable）+ 内置合成器兜底
+// preview_audio.cpp —— 预览播放音频：游戏乐器采样（竖笛 recorder.wav / 吉他 guitar.wav）+ WinMM waveOut 实时混音
 #include "preview_audio.h"
 
 #include <windows.h>
@@ -9,45 +9,27 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <vector>
+
+#include "instrument_sample.h"
 
 namespace xg {
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
-
-// 轨道 0..6 → C4..B4（与 MIDI 导入的 C4 白键 60/62/64/65/67/69/71 等音）
+// 轨道 0..6 → C5..B5（与游戏 / 按键发声采样一致，MIDI 72..83）
 constexpr double kLaneFreq[7] = {
-    261.6255653005986,   // C4
-    293.6647679174076,   // D4
-    329.6275569128700,   // E4
-    349.2282314330039,   // F4
-    391.9954359817493,   // G4
-    440.0000000000000,   // A4
-    493.8833012561241,   // B4
+    523.2511306011972,   // C5
+    587.3295358348151,   // D5
+    659.2551138257398,   // E5
+    698.4564628660078,   // F5
+    783.9908719634986,   // G5
+    880.0000000000000,   // A5
+    987.7666025122483,   // B5
 };
 
-// 轨道 0..6 → GM 音高（C4..B4 白键）
-constexpr int kLaneMidi[7] = {60, 62, 64, 65, 67, 69, 71};
-
-// 系统 MIDI 合成器：通道 0，GM Program 0（Acoustic Grand Piano）
-constexpr int    kMidiChannel  = 0;
-constexpr int    kMidiProgram  = 0;
-constexpr int    kMidiVelocity = 100;
-constexpr int    kMidiTailMs   = 700;      // 最后一个 note-off 后留给钢琴释放尾音的时间
-constexpr int64_t kMidiTailUs  = (int64_t)kMidiTailMs * 1000;
-
-// 兜底合成器的钢琴式谐波：幅度、轻微非整数倍泛音、独立衰减时间常数（秒）
-constexpr int    kHarm        = 4;
-constexpr double kHarmAmp[kHarm]   = {1.00, 0.46, 0.20, 0.09};
-constexpr double kHarmRatio[kHarm] = {1.000, 2.003, 3.008, 4.015};
-constexpr double kHarmTau[kHarm]   = {1.35, 0.82, 0.48, 0.30};
-constexpr double kVoiceGain  = 0.25;
-constexpr double kAttackSec  = 0.004;
-constexpr double kReleaseSec = 0.085;
-
-long long us_to_frame(int64_t us) {
+inline int64_t us_to_frame(int64_t us) {
     if (us <= 0) return 0;
-    return (long long)std::llround((long double)us * (long double)kPreviewSampleRate / 1000000.0L);
+    return (int64_t)std::llround((long double)us * (long double)kPreviewSampleRate / 1000000.0L);
 }
 
 } // namespace
@@ -75,9 +57,10 @@ std::vector<PreviewAudioNote> preview_audio_notes(const Chart& c) {
     return out;
 }
 
-// ---------------------------------------------------------------- PreviewSynth（兜底）
+// ---------------------------------------------------------------- PreviewSynth（采样播放器）
 
-PreviewSynth::PreviewSynth(const std::vector<PreviewAudioNote>& notes) {
+PreviewSynth::PreviewSynth(const std::vector<PreviewAudioNote>& notes, Instrument instrument)
+    : instrument_(instrument) {
     struct Tmp {
         int64_t on_frame, off_frame;
         int lane, id;
@@ -87,14 +70,14 @@ PreviewSynth::PreviewSynth(const std::vector<PreviewAudioNote>& notes) {
     int id = 0;
     for (const PreviewAudioNote& n : notes) {
         if (n.lane < 0 || n.lane >= 7) continue;
-        int64_t st = n.start_us > 0 ? n.start_us : 0;
+        const int64_t st = n.start_us > 0 ? n.start_us : 0;
         int64_t en = n.end_us > st ? n.end_us : n.start_us + 10000;   // 极短音也给 10ms 发声
         if (en <= st) en = st + 10000;
-        const long long f_on = us_to_frame(st);
-        long long f_off = us_to_frame(en);
+        const int64_t f_on = us_to_frame(st);
+        int64_t f_off = us_to_frame(en);
         if (f_off <= f_on) f_off = f_on + 1;
-        tmp.push_back({(int64_t)f_on, (int64_t)f_off, n.lane, id++});
-        total_frames_ = std::max(total_frames_, (int64_t)f_off);
+        tmp.push_back({f_on, f_off, n.lane, id++});
+        total_frames_ = std::max(total_frames_, f_off);
     }
     events_.reserve(tmp.size() * 2);
     for (const Tmp& t : tmp) {
@@ -110,32 +93,37 @@ PreviewSynth::PreviewSynth(const std::vector<PreviewAudioNote>& notes) {
     });
 }
 
+int PreviewSynth::release_frames() const {
+    return sample_release_frames(instrument_);
+}
+
 void PreviewSynth::trigger(int lane, int id) {
     Voice& v = voices_[lane];
-    v = Voice{};
-    v.active = true;
-    v.lane = lane;
-    v.id = id;
-    const double f = preview_lane_freq(lane);
-    for (int k = 0; k < kHarm; ++k) {
-        v.phase[k] = 0.0;
-        v.inc[k] = 2.0 * kPi * f * kHarmRatio[k] / (double)kPreviewSampleRate;
-        v.amp[k] = kHarmAmp[k] * kVoiceGain;
-        v.decay[k] = std::exp(-1.0 / (kHarmTau[k] * (double)kPreviewSampleRate));
+    if (v.active) {
+        Tail& t = tails_[lane];
+        t.active = true;
+        t.cursor = v.cursor;
+        t.gain = v.gain;
+        t.step = v.gain / (double)sample_tail_frames(instrument_);
     }
+    v.active = true;
+    v.releasing = false;
+    v.id = id;
+    v.cursor = 0;
+    v.gain = 1.0;
+    v.release_step = 0.0;
 }
 
 void PreviewSynth::release(int lane, int id) {
     Voice& v = voices_[lane];
     if (!v.active || v.id != id || v.releasing) return;
     v.releasing = true;
-    v.release_total = std::max(1, (int)std::llround(kReleaseSec * (double)kPreviewSampleRate));
-    v.release_left = v.release_total;
+    v.release_step = v.gain / (double)sample_release_frames(instrument_);
 }
 
 void PreviewSynth::render(int16_t* out, int frames) {
     if (!out || frames <= 0) return;
-    const int attack_len = std::max(1, (int)std::llround(kAttackSec * (double)kPreviewSampleRate));
+    const std::vector<int16_t>* pcm = sample_pcm(instrument_);
     for (int i = 0; i < frames; ++i, ++pos_frames_) {
         while (next_ < events_.size() && events_[next_].frame <= pos_frames_) {
             const Event& e = events_[next_++];
@@ -145,37 +133,36 @@ void PreviewSynth::render(int16_t* out, int frames) {
         double mix = 0.0;
         for (int lane = 0; lane < kVoiceCount; ++lane) {
             Voice& v = voices_[lane];
-            if (!v.active) continue;
-            double env = 1.0;
-            if (v.attack < attack_len) {
-                ++v.attack;
-                env = (double)v.attack / (double)attack_len;
-            }
-            if (v.releasing) {
-                env *= (double)v.release_left / (double)v.release_total;
-                if (--v.release_left <= 0) {
-                    // 本采样仍按最后一级输出（可能已很小），随后关闭
-                    v.active = false;
+            if (v.active) {
+                if (pcm) mix += (double)sample_at(instrument_, *pcm, lane, v.cursor) * v.gain;
+                ++v.cursor;
+                if (sample_finished(instrument_, v.cursor)) {
+                    v.active = false;   // 吉他：2.8s 单次采样自然播完
+                    v.releasing = false;
+                    v.gain = 0.0;
+                } else if (v.releasing) {
+                    v.gain -= v.release_step;
+                    if (v.gain <= 0.0) {
+                        v.gain = 0.0;
+                        v.active = false;
+                        v.releasing = false;
+                    }
                 }
             }
-            double s = 0.0;
-            for (int k = 0; k < kHarm; ++k) {
-                s += v.amp[k] * std::sin(v.phase[k]);
-                v.phase[k] += v.inc[k];
-                if (v.phase[k] >= 2.0 * kPi) v.phase[k] -= 2.0 * kPi;
-                v.amp[k] *= v.decay[k];
+            Tail& t = tails_[lane];
+            if (t.active) {
+                if (pcm) mix += (double)sample_at(instrument_, *pcm, lane, t.cursor) * t.gain;
+                ++t.cursor;
+                t.gain -= t.step;
+                if (t.gain <= 0.0 || sample_finished(instrument_, t.cursor)) {
+                    t.gain = 0.0;
+                    t.active = false;
+                }
             }
-            mix += s * env;
         }
-        if (mix > -1e-6 && mix < 1e-6) {
-            out[i] = 0;
-        } else {
-            const double y = std::tanh(mix);   // 多音叠加软限幅，避免削波
-            int v = (int)std::llround(y * 30000.0);
-            if (v > 32767) v = 32767;
-            if (v < -32768) v = -32768;
-            out[i] = (int16_t)v;
-        }
+        if (mix >= 32767.0) out[i] = 32767;
+        else if (mix <= -32768.0) out[i] = -32768;
+        else out[i] = (int16_t)std::llround(mix);
     }
 }
 
@@ -188,148 +175,13 @@ void PreviewSynth::render_fade(int16_t* out, int frames) {
     }
 }
 
-// ---------------------------------------------------------------- PreviewAudio
+// ---------------------------------------------------------------- PreviewAudio（waveOut 流式输出）
 
 namespace {
 
-// ---- 系统 MIDI 合成器（主音源） ----
-
-struct MidiEvent {
-    int64_t us  = 0;
-    int     pitch = 0;
-    int     vel = 0;
-    int     lane = 0;
-    int     seq = 0;
-    bool    on  = false;
-};
-
-struct MidiStream {
-    HMIDIOUT  hmo = nullptr;
-    HANDLE    thread = nullptr;
-    bool      timer_raised = false;
-    LARGE_INTEGER freq{};
-    LARGE_INTEGER start{};
-    std::vector<MidiEvent> events;
-    int64_t   tail_end_us = 0;
-    std::atomic<bool> stop_req{false};
-    std::atomic<bool> playing{false};
-    // 关闭超时后的所有权交接（mu 保护）：finished=线程已到收尾点、等待关闭方销毁；
-    // detached=关闭方已放手，线程退出时必须自行销毁；两者互斥，保证只销毁一次。
-    std::mutex mu;
-    bool detached = false;
-    bool finished = false;
-};
-
-int64_t qpc_elapsed_us(const MidiStream& ms) {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    LONGLONG d = now.QuadPart - ms.start.QuadPart;
-    if (d < 0) d = 0;
-    return (int64_t)((double)d * 1000000.0 / (double)ms.freq.QuadPart);
-}
-
-void midi_silence(HMIDIOUT hmo) {
-    if (!hmo) return;
-    for (int ch = 0; ch < 16; ++ch)
-        midiOutShortMsg(hmo, 0xB0u | (DWORD)ch | (120u << 8));   // CC120 All Sound Off
-    midiOutReset(hmo);
-}
-
-// 线程已确认退出后调用：释放设备、句柄并删除对象
-void destroy_midi_stream(MidiStream* ms) {
-    if (!ms) return;
-    if (ms->thread) {
-        CloseHandle(ms->thread);
-        ms->thread = nullptr;
-    }
-    if (ms->hmo) {
-        midi_silence(ms->hmo);
-        midiOutClose(ms->hmo);
-        ms->hmo = nullptr;
-    }
-    if (ms->timer_raised) {
-        timeEndPeriod(1);
-        ms->timer_raised = false;
-    }
-    ms->playing.store(false);
-    delete ms;
-}
-
-void shutdown_midi(MidiStream* ms) {
-    if (!ms) return;
-    ms->stop_req.store(true);
-    if (ms->thread) {
-        WaitForSingleObject(ms->thread, 1500);   // 超时不再阻塞界面
-        bool main_frees = false;
-        {
-            std::lock_guard<std::mutex> lk(ms->mu);
-            if (ms->finished) main_frees = true;
-            else ms->detached = true;            // 线程仍卡在驱动调用里：交手给它退出时自清理
-        }
-        if (!main_frees) return;
-    }
-    destroy_midi_stream(ms);
-}
-
-// 按绝对 QPC 时间发送 note-on/off；同一音高重叠时累计计数，最后一个 off 才真正松键。
-DWORD WINAPI preview_midi_thread(LPVOID param) {
-    auto* ms = static_cast<MidiStream*>(param);
-    size_t i = 0;
-    int active[128] = {};
-    for (;;) {
-        if (ms->stop_req.load(std::memory_order_relaxed)) break;
-        if (i >= ms->events.size()) {
-            // 最后一个音松键后留一段释放尾音，让钢琴自然衰减
-            const int64_t remain = ms->tail_end_us - qpc_elapsed_us(*ms);
-            if (remain <= 0) break;
-            int64_t ms_sleep = remain / 1000;
-            if (ms_sleep > 5) ms_sleep = 5;
-            if (ms_sleep < 1) ms_sleep = 1;
-            Sleep((DWORD)ms_sleep);
-            continue;
-        }
-        const MidiEvent& e = ms->events[i];
-        const int64_t now = qpc_elapsed_us(*ms);
-        if (e.us <= now) {
-            const DWORD key = (DWORD)e.pitch << 8;
-            if (e.on) {
-                if (active[e.pitch] > 0)
-                    midiOutShortMsg(ms->hmo, 0x80u | key | (64u << 16));
-                ++active[e.pitch];
-                midiOutShortMsg(ms->hmo, 0x90u | key | ((DWORD)e.vel << 16));
-            } else {
-                if (active[e.pitch] > 0) --active[e.pitch];
-                if (active[e.pitch] == 0)
-                    midiOutShortMsg(ms->hmo, 0x80u | key | (64u << 16));
-            }
-            ++i;
-            continue;
-        }
-        const int64_t remain = e.us - now;
-        if (remain > 2000) {
-            int64_t ms_sleep = (remain - 1000) / 1000;
-            if (ms_sleep > 5) ms_sleep = 5;
-            if (ms_sleep < 1) ms_sleep = 1;
-            Sleep((DWORD)ms_sleep);
-        }
-        // 最后 2ms 自旋等待，保证事件时刻误差在毫秒内（播放线程独立，不占 UI 线程）
-    }
-    ms->playing.store(false);
-    bool free_me = false;
-    {
-        std::lock_guard<std::mutex> lk(ms->mu);
-        if (ms->detached) free_me = true;
-        else ms->finished = true;
-    }
-    if (free_me) destroy_midi_stream(ms);
-    return 0;
-}
-
-// ---- 内置合成器兜底（waveOut 流式播放） ----
-
 struct WaveStream {
-    static constexpr int kFrames = 512;   // 11.6ms @ 44.1k
-    static constexpr int kBufs = 3;
+    static constexpr int kFrames = 240;   // 10ms @24k，降低预览起音延迟
+    static constexpr int kBufs = 4;
 
     HWAVEOUT  hwo = nullptr;
     HANDLE    thread = nullptr;
@@ -344,7 +196,7 @@ struct WaveStream {
     std::atomic<bool> fade_req{false};    // stop()：自然淡出后收尾（不立即截断）
     std::atomic<bool> abort_req{false};   // 超时兜底：立即重置
     std::atomic<bool> playing{false};
-    // 关闭超时后的所有权交接（mu 保护），语义同 MidiStream：detached 与 finished 互斥。
+    // 关闭超时后的所有权交接（mu 保护）：detached 与 finished 互斥，保证只销毁一次。
     std::mutex mu;
     bool detached = false;
     bool finished = false;
@@ -387,7 +239,7 @@ DWORD WINAPI preview_wave_thread(LPVOID param) {
     for (;;) {
         if (im->abort_req.load(std::memory_order_relaxed)) break;
         if (fade_written) {
-            // 淡出缓冲已排到队尾：等所有已入队缓冲播完再退出（不截断）
+            // 淡出 / 自然收尾后不再补缓冲：等所有已入队缓冲播完再退出（不截断）
             bool pending = false;
             for (int i = 0; i < WaveStream::kBufs; ++i) {
                 if (im->prepared[i] && !(im->hdr[i].dwFlags & WHDR_DONE)) {
@@ -403,7 +255,7 @@ DWORD WINAPI preview_wave_thread(LPVOID param) {
             if (im->abort_req.load(std::memory_order_relaxed)) break;
             if (!im->prepared[i]) continue;
             if (!(im->hdr[i].dwFlags & WHDR_DONE)) continue;
-            if (fade_written) continue;   // 淡出之后不再补缓冲，等队尾播完
+            if (fade_written) continue;
 
             MMRESULT r = waveOutUnprepareHeader(im->hwo, &im->hdr[i], sizeof(WAVEHDR));
             if (r != MMSYSERR_NOERROR && r != WAVERR_STILLPLAYING) {
@@ -418,6 +270,12 @@ DWORD WINAPI preview_wave_thread(LPVOID param) {
             if (im->fade_req.load(std::memory_order_relaxed)) {
                 im->synth->render_fade(im->buf[i], WaveStream::kFrames);
                 fade_written = true;
+            } else if (im->synth->total_frames() <= 0 ||
+                       im->synth->position_frames() >=
+                           im->synth->total_frames() + im->synth->release_frames()) {
+                // 自然播完（含最后一个音的释放尾音）：不再补缓冲，等队列里剩余缓冲播完自行收尾
+                fade_written = true;
+                break;
             } else {
                 im->synth->render(im->buf[i], WaveStream::kFrames);
             }
@@ -453,7 +311,7 @@ DWORD WINAPI preview_wave_thread(LPVOID param) {
 
 void shutdown_wave(WaveStream* im) {
     if (!im) return;
-    // 先让队列里的缓冲 + 一段淡出自然播完（避免直接 reset 截断波形产生爆音）
+    // 先让队列里的缓冲 + 一小段淡出自然播完（避免直接 reset 截断波形产生爆音）
     im->fade_req.store(true);
     if (im->evt) SetEvent(im->evt);   // 唤醒等待中的音频线程
     if (im->thread) {
@@ -474,82 +332,29 @@ void shutdown_wave(WaveStream* im) {
     destroy_wave_stream(im);
 }
 
-bool start_midi_stream(MidiStream*& out, const std::vector<PreviewAudioNote>& notes, std::wstring* err) {
-    auto* ms = new MidiStream();
-    out = ms;
+bool start_wave_stream(WaveStream*& out, const std::vector<PreviewAudioNote>& notes, Instrument inst,
+                       std::wstring* err) {
+    auto* im = new WaveStream();
+    out = im;
     auto fail = [&](const wchar_t* what, MMRESULT code) {
         if (err) {
             if (code == 0) *err = what;
             else *err = std::wstring(what) + L"（错误 " + std::to_wstring((unsigned)code) + L"）";
-        }
-        shutdown_midi(ms);
-        out = nullptr;
-        return false;
-    };
-
-    if (midiOutGetNumDevs() == 0) return fail(L"未检测到系统 MIDI 合成器", 0);
-    MMRESULT r = midiOutOpen(&ms->hmo, MIDI_MAPPER, 0, 0, CALLBACK_NULL);
-    if (r != MMSYSERR_NOERROR) {
-        r = midiOutOpen(&ms->hmo, 0, 0, 0, CALLBACK_NULL);
-    }
-    if (r != MMSYSERR_NOERROR) return fail(L"无法打开系统 MIDI 合成器", r);
-
-    // 清掉设备上可能残留的旧音，再选 GM 0 号钢琴音色
-    midiOutShortMsg(ms->hmo, 0xB0u | (DWORD)kMidiChannel | (120u << 8));
-    midiOutShortMsg(ms->hmo, 0xB0u | (DWORD)kMidiChannel | (123u << 8));
-    midiOutShortMsg(ms->hmo, 0xB0u | (DWORD)kMidiChannel | (121u << 8));
-    midiOutShortMsg(ms->hmo, 0xC0u | (DWORD)kMidiChannel | ((DWORD)kMidiProgram << 8));
-
-    std::vector<MidiEvent> evs;
-    evs.reserve(notes.size() * 2);
-    int seq = 0;
-    int64_t last_us = 0;
-    for (const PreviewAudioNote& n : notes) {
-        if (n.lane < 0 || n.lane >= 7) continue;
-        const int64_t st = n.start_us > 0 ? n.start_us : 0;
-        int64_t en = n.end_us > st ? n.end_us : n.start_us + 10000;   // 极短音也给 10ms 发声
-        if (en <= st) en = st + 10000;
-        const int pitch = kLaneMidi[n.lane];
-        evs.push_back({st, pitch, kMidiVelocity, n.lane, seq++, true});
-        evs.push_back({en, pitch, 64, n.lane, seq++, false});
-        if (en > last_us) last_us = en;
-    }
-    // 同刻先 off 后 on（同轨重触发不被旧 off 误关）
-    std::sort(evs.begin(), evs.end(), [](const MidiEvent& a, const MidiEvent& b) {
-        if (a.us != b.us) return a.us < b.us;
-        if (a.on != b.on) return !a.on;
-        if (a.lane != b.lane) return a.lane < b.lane;
-        return a.seq < b.seq;
-    });
-    ms->events = std::move(evs);
-    ms->tail_end_us = ms->events.empty() ? 0 : (last_us + kMidiTailUs);
-
-    if (timeBeginPeriod(1) == TIMERR_NOERROR) ms->timer_raised = true;
-    QueryPerformanceFrequency(&ms->freq);
-    if (ms->freq.QuadPart <= 0) return fail(L"无法读取系统时钟频率", 0);
-    ms->stop_req.store(false);
-    QueryPerformanceCounter(&ms->start);
-    ms->playing.store(true);
-    ms->thread = CreateThread(nullptr, 0, preview_midi_thread, ms, 0, nullptr);
-    if (!ms->thread) return fail(L"无法创建音频线程", 0);
-    return true;
-}
-
-bool start_wave_stream(WaveStream*& out, const std::vector<PreviewAudioNote>& notes, std::wstring* err) {
-    auto* im = new WaveStream();
-    out = im;
-    im->synth = new PreviewSynth(notes);
-    auto fail = [&](const wchar_t* what, MMRESULT code) {
-        if (err) {
-            *err = std::wstring(what) + L"（错误 " + std::to_wstring((unsigned)code) + L"）";
         }
         shutdown_wave(im);
         out = nullptr;
         return false;
     };
 
+    if (!sample_pcm(inst)) {
+        const std::wstring what =
+            std::wstring(L"缺少游戏音色采样（") + sample_spec(inst).file + L"）";
+        return fail(what.c_str(), 0);
+    }
+    im->synth = new PreviewSynth(notes, inst);
+
     im->evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!im->evt) return fail(L"无法创建音频事件", 0);
+    if (!im->evt) return fail(L"无法创建音频事件", (MMRESULT)GetLastError());
 
     WAVEFORMATEX fmt{};
     fmt.wFormatTag = WAVE_FORMAT_PCM;
@@ -580,25 +385,9 @@ bool start_wave_stream(WaveStream*& out, const std::vector<PreviewAudioNote>& no
     im->abort_req.store(false);
     im->playing.store(true);
     im->thread = CreateThread(nullptr, 0, preview_wave_thread, im, 0, nullptr);
-    if (!im->thread) return fail(L"无法创建音频线程", 0);
+    if (!im->thread) return fail(L"无法创建音频线程", (MMRESULT)GetLastError());
     return true;
 }
-
-} // namespace
-
-struct PreviewAudio::Impl {
-    PreviewAudioBackend backend = PreviewAudioBackend::None;
-    MidiStream* midi = nullptr;
-    WaveStream* wave = nullptr;
-};
-
-PreviewAudio::PreviewAudio() = default;
-
-PreviewAudio::~PreviewAudio() {
-    stop();
-}
-
-namespace {
 
 // 把预览音符平移到从 start_us 开始的相对时间轴：跨过起点的长音保留剩余时长，
 // 已经结束的音直接丢弃（暂停续播 / 拖动进度条定位都走这一处）。
@@ -621,66 +410,53 @@ std::vector<PreviewAudioNote> offset_notes(const std::vector<PreviewAudioNote>& 
 
 } // namespace
 
-bool PreviewAudio::start(const std::vector<PreviewAudioNote>& notes, std::wstring* err,
-                         PreviewAudioBackend backend, int64_t start_us) {
+struct PreviewAudio::Impl {
+    PreviewAudioBackend backend = PreviewAudioBackend::None;
+    WaveStream* wave = nullptr;
+};
+
+PreviewAudio::PreviewAudio() = default;
+
+PreviewAudio::~PreviewAudio() {
     stop();
-    const std::vector<PreviewAudioNote> shifted = offset_notes(notes, start_us);
-    const std::vector<PreviewAudioNote>& src = shifted;
-    std::wstring midi_err;
-    if (backend == PreviewAudioBackend::Auto || backend == PreviewAudioBackend::MidiSynth) {
-        auto* im = new Impl();
-        impl_ = im;
-        if (start_midi_stream(im->midi, src, &midi_err)) {
-            im->backend = PreviewAudioBackend::MidiSynth;
-            return true;
-        }
-        stop();   // 释放部分初始化的 MIDI 资源
-        if (backend == PreviewAudioBackend::MidiSynth) {
-            if (err) *err = midi_err;
-            return false;
-        }
+}
+
+bool PreviewAudio::start(const std::vector<PreviewAudioNote>& notes, std::wstring* err,
+                         PreviewAudioBackend backend, int64_t start_us, Instrument instrument) {
+    stop();
+    if (backend == PreviewAudioBackend::None) {
+        if (err) *err = L"未指定音频输出后端";
+        return false;
     }
-    std::wstring wave_err;
+    const std::vector<PreviewAudioNote> shifted = offset_notes(notes, start_us);
     auto* im = new Impl();
     impl_ = im;
-    if (start_wave_stream(im->wave, src, &wave_err)) {
-        im->backend = PreviewAudioBackend::WaveSynth;
+    std::wstring wave_err;
+    if (start_wave_stream(im->wave, shifted, instrument, &wave_err)) {
+        im->backend = PreviewAudioBackend::Sample;
         return true;
     }
     stop();
-    if (err) {
-        if (!midi_err.empty())
-            *err = L"系统 MIDI 合成器：" + midi_err + L"；备用音频设备：" + wave_err;
-        else
-            *err = wave_err;
-    }
+    if (err) *err = wave_err;
     return false;
 }
 
 void PreviewAudio::finish() {
-    if (!impl_) return;
-    if (impl_->backend == PreviewAudioBackend::WaveSynth) {
-        stop();   // 波形回退没有自然收尾，走淡出
-        return;
-    }
-    // MIDI：事件线程播完剩余音符后留出释放尾音，再自行结束；设备在下一次 stop() 释放
+    // 采样播放：事件线程播完剩余音符与释放尾音后自行停下；设备在下一次 stop() 释放
 }
 
 void PreviewAudio::stop() {
     if (!impl_) return;
     Impl* im = impl_;
     impl_ = nullptr;
-    if (im->midi) shutdown_midi(im->midi);
     if (im->wave) shutdown_wave(im->wave);
     im->backend = PreviewAudioBackend::None;
     delete im;
 }
 
 bool PreviewAudio::playing() const {
-    if (!impl_) return false;
-    if (impl_->midi) return impl_->midi->playing.load(std::memory_order_relaxed);
-    if (impl_->wave) return impl_->wave->playing.load(std::memory_order_relaxed);
-    return false;
+    if (!impl_ || !impl_->wave) return false;
+    return impl_->wave->playing.load(std::memory_order_relaxed);
 }
 
 PreviewAudioBackend PreviewAudio::backend() const {
@@ -688,20 +464,17 @@ PreviewAudioBackend PreviewAudio::backend() const {
 }
 
 int64_t PreviewAudio::played_frames() const {
-    if (!impl_) return -1;
-    if (impl_->midi) {
-        const MidiStream* ms = impl_->midi;
-        if (ms->freq.QuadPart <= 0) return -1;
-        const int64_t us = qpc_elapsed_us(*ms);
-        return (int64_t)((double)us * (double)kPreviewSampleRate / 1000000.0);
-    }
-    if (impl_->wave && impl_->wave->hwo) {
-        MMTIME mt{};
-        mt.wType = TIME_SAMPLES;
-        if (waveOutGetPosition(impl_->wave->hwo, &mt, sizeof(mt)) != MMSYSERR_NOERROR) return -1;
-        if (mt.wType == TIME_SAMPLES) return (int64_t)mt.u.sample;
-        if (mt.wType == TIME_BYTES) return (int64_t)mt.u.cb / 2;
-    }
+    if (!impl_ || !impl_->wave) return -1;
+    WaveStream* w = impl_->wave;
+    // 持 mu 检查并调用：音频线程收尾（detached）或主线程销毁（finished）后 hwo 可能已关闭，
+    // 无锁读取会与 destroy_wave_stream() 竞争；持锁期间线程无法进入收尾销毁分支。
+    std::lock_guard<std::mutex> lk(w->mu);
+    if (w->detached || w->finished || !w->hwo) return -1;
+    MMTIME mt{};
+    mt.wType = TIME_SAMPLES;
+    if (waveOutGetPosition(w->hwo, &mt, sizeof(mt)) != MMSYSERR_NOERROR) return -1;
+    if (mt.wType == TIME_SAMPLES) return (int64_t)mt.u.sample;
+    if (mt.wType == TIME_BYTES) return (int64_t)mt.u.cb / 2;
     return -1;
 }
 
