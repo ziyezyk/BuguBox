@@ -66,31 +66,17 @@ void notes_round_ms(std::vector<Note>& notes) {
         notes[i].hold = round_ms_us(notes[i].hold);
         if (notes[i].hold < 1000) notes[i].hold = 1000;   // 最短 1ms，取整后不为 0
     }
-    // 两轮交替调整（顺延起点 / 裁短时长）在链式相邻音上可能互相影响：
-    // 反复执行直到本轮不再变化，保证取整后不新引入重叠。
-    const int max_rounds = (int)n * 2 + 4;
-    for (int round = 0; round < max_rounds; ++round) {
-        bool changed = false;
-        // 原本不重叠的相邻音：若取整后叠到前一音里，把起始顺延到前一音结束
-        int64_t prev_end = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (i > 0 && orig_at[i] >= orig_at[i - 1] + orig_hold[i - 1] &&
-                notes[i].at < prev_end) {
-                notes[i].at = prev_end;
-                changed = true;
-            }
-            prev_end = notes[i].at + notes[i].hold;
+    // 原本不重叠（含首尾相接）的相邻音：若取整后前音盖到后音起点，优先把前音裁短到
+    // 后音起点，保住后音起点；只有前音已不足 1ms 无法裁短时才顺延后音起点。
+    // 单趟从左到右处理即可：裁短只会缩短前音，不会制造新的重叠；也避免一长串首尾相接
+    // 的音符（如 160 BPM 的八分音符）被 1ms 级联顺延而整段漂移。
+    for (size_t i = 0; i + 1 < n; ++i) {
+        if (orig_at[i] + orig_hold[i] > orig_at[i + 1]) continue;   // 原本就重叠：保持原样
+        const int64_t limit = notes[i + 1].at - notes[i].at;
+        if (notes[i].hold > limit) {
+            if (limit >= 1000) notes[i].hold = limit;
+            else notes[i + 1].at = notes[i].at + notes[i].hold;
         }
-        // 原本不重叠的相邻音：若前一音取整后盖到下一音开始，裁短前一音时长
-        for (size_t i = 0; i + 1 < n; ++i) {
-            if (orig_at[i] + orig_hold[i] > orig_at[i + 1]) continue;   // 原本就重叠：保持原样
-            const int64_t limit = notes[i + 1].at - notes[i].at;
-            if (notes[i].hold > limit && limit >= 1000) {
-                notes[i].hold = limit;
-                changed = true;
-            }
-        }
-        if (!changed) break;
     }
 }
 
@@ -241,8 +227,24 @@ bool file_write_all(const std::wstring& path, const std::string& text) {
     return true;
 }
 
+bool ensure_directory(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES) return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (CreateDirectoryW(path.c_str(), nullptr)) return true;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        attr = GetFileAttributesW(path.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    return false;
+}
+
 bool file_remove(const std::wstring& path) {
     return DeleteFileW(path.c_str()) != 0;
+}
+
+bool file_exists(const std::wstring& path) {
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 // ---------------------------------------------------------------- 解析
@@ -299,7 +301,7 @@ std::string strip_ms(std::string s) {
     return s;
 }
 
-// "@1234.5 5 280" 或折叠谱 "@1234.5 5 280 4 0" → 事件行
+// "@1234.5 5 100" 或折叠谱 "@1234.5 5 100 4 0" → 事件行
 // 第 4 段为可选显示轨 view（1..fold_keys），第 5 段为可选 merge_group（0..N）。
 // 老谱只有三段：view / merge_group 保持默认（-1），行为与折叠前完全一致。
 bool parse_event_line(const std::string& body, Note& n, std::string& why) {
@@ -476,6 +478,16 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
                         return r;
                     }
                     out.fold_keys = static_cast<int>(v);
+                } else if (key == "fold_style") {
+                    const std::string m = u8_lower(u8_trim(val));
+                    if (m == "horizontal") out.fold_horizontal = true;
+                    else if (m == "vertical" || m == "default") out.fold_horizontal = false;
+                    else {
+                        r.ok = false;
+                        r.msg = "fold_style 只能是 horizontal 或 vertical";
+                        r.line = lineno;
+                        return r;
+                    }
                 } else if (key == "tempo") {
                     // tempo: multi 表示导入的多段变速谱（bpm 仅记录首段）；
                     // single / fixed 显式写单段；其余值按未识别头原样保留（兼容旧自定义头）
@@ -564,6 +576,14 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
         }
     }
 
+    // 横向2K 仅适用于 fold: 2；其它键数无横向布局含义，视为错误而非静默忽略
+    if (out.fold_horizontal && out.fold_keys != 2) {
+        r.ok = false;
+        r.msg = "fold_style: horizontal 只能与 fold: 2 搭配（横向2K）";
+        r.line = 0;
+        return r;
+    }
+
     // 折叠谱显示轨合法范围：view（缺省按 lane 回退）必须落在 0..fold_keys-1。
     // 跟弹层只监听 fold_keys 个物理键，越界显示轨永远无法命中且绘制会跑出轨道。
     if (out.fold_keys >= 1 && out.fold_keys < kLaneCount) {
@@ -624,6 +644,7 @@ std::string write_header(const Chart& c) {
     s += "lead: " + ms_str(c.lead_us) + "ms\n";
     if (c.fold_keys >= 1 && c.fold_keys < kLaneCount)
         s += "fold: " + std::to_string(c.fold_keys) + "\n";
+    if (c.fold_keys == 2 && c.fold_horizontal) s += "fold_style: horizontal\n";
     if (c.multi_tempo) s += "tempo: multi\n";
     for (const std::string& l : c.meta_extra) {
         s += l;
@@ -655,7 +676,7 @@ std::string write_event(const Chart& c) {
     return s;
 }
 
-// 网格写法的容差与格数上限，与解析器规则保持一致（`~` 表示按住 2..16 格，单音固定 280ms）。
+// 网格写法的容差与格数上限，与解析器规则保持一致（`~` 表示按住 2..16 格，单音固定 200ms）。
 // 容差要求严格小于 1ms：谱面时值已取整到整毫秒，1ms 正好是相邻毫秒的分界，
 // 允许“等于 1ms”会把单音/长音的时长与格数在写回时静默改掉。
 constexpr int64_t kGridFitTolUs = 1000;

@@ -405,6 +405,7 @@ int fold_convert_chart(Chart& chart, int n) {
     chart.sort_notes();
     if (fold_layout_notes(chart.notes.data(), chart.notes.size(), n) < 0) return -1;
     chart.fold_keys = n;
+    chart.fold_horizontal = false;   // 横向布局由调用方在 2 键折叠后显式设置
     chart.event_mode = true;   // view / group 只能落进事件格式
     return (int)chart.notes.size();
 }

@@ -1,6 +1,7 @@
 // studio_model.cpp —— 主界面状态、真实曲库装载与编谱器编辑内核
 #include "studio_model.h"
 
+#include "json_chart.h"
 #include "key_fold.h"
 #include "midi_import.h"
 #include "pinyin_initials.h"
@@ -111,8 +112,22 @@ std::string local_iso_minute() {
 }
 
 bool rel_exists(const std::wstring& base_dir, const std::wstring& rel) {
-    std::string probe;
-    return xg::file_read_all(base_dir + L"\\" + rel, probe);
+    return xg::file_exists(base_dir + L"\\" + rel);
+}
+
+// charts 目录可能不存在（用户只拷贝了 exe 到空目录）：任何写入前先确保目录存在。
+bool ensure_charts_dir(const std::wstring& base_dir) {
+    if (base_dir.empty()) return false;
+    return xg::ensure_directory(base_dir + L"\\charts");
+}
+
+// 是否由外部格式（MIDI / JSON）导入并带有 imported: 头：这类谱面打开即保存原始时值快照，
+// 供「R 还原」回到导入时的状态；非导入谱（本地 / 内置 / 草稿）仍在首次量化前懒保存。
+bool chart_is_imported(const xg::Chart& c) {
+    for (const std::string& line : c.meta_extra) {
+        if (xg::u8_lower(xg::u8_trim(line)).rfind("imported:", 0) == 0) return true;
+    }
+    return false;
 }
 
 // 事件表显示行：普通谱一行=一个音符；折叠谱里同一 merge_group 的音符压缩为一行。
@@ -178,6 +193,12 @@ std::vector<StudioModel::EditorViewRow> build_editor_rows(const xg::Chart& c) {
 
 // 去掉标题/文件名末尾已有的 "-Nk" 折叠后缀（N=1..6，k 不区分大小写），避免重复叠加。
 std::wstring strip_fold_suffix(const std::wstring& s) {
+    // 横向2K 后缀带「横向」：先剥 "-Nk横向"，再剥普通 "-Nk"
+    for (int n = 1; n <= 6; ++n) {
+        const std::wstring sufh = L"-" + std::to_wstring(n) + L"k横向";
+        if (s.size() > sufh.size() && lower_w(s.substr(s.size() - sufh.size())) == sufh)
+            return s.substr(0, s.size() - sufh.size());
+    }
     for (int n = 1; n <= 6; ++n) {
         const std::wstring suf = L"-" + std::to_wstring(n) + L"k";
         if (s.size() > suf.size() && lower_w(s.substr(s.size() - suf.size())) == suf)
@@ -186,9 +207,25 @@ std::wstring strip_fold_suffix(const std::wstring& s) {
     return s;
 }
 
-// 从路径取文件名主干（去目录与 .xbgd 扩展名）。
+// 是否为多键折叠谱摘要（折叠键数 1–6）。
 bool is_folded_summary(const ChartSummary& c) {
     return c.fold_keys >= 1 && c.fold_keys < xg::kLaneCount;
+}
+
+// 折叠谱统一标注来源与标签：横向2K 单独命名，其余仍按键数。
+void apply_fold_meta(ChartSummary& s) {
+    if (!(s.fold_keys >= 1 && s.fold_keys < 7)) return;
+    if (s.fold_keys == 2 && s.fold_horizontal) {
+        s.source = L"多键折叠 · 横向2K";
+        s.description = L"由原谱转换的横向 2 键折叠谱（左侧两键竖排、音符横向滚动）；"
+                        L"显示轨与原始音级分离，可在编辑页继续改轨 / 合并长按。";
+        s.tags = {L"折叠", L"横向2K"};
+        return;
+    }
+    s.source = L"多键折叠 · " + std::to_wstring(s.fold_keys) + L" 键";
+    s.description = L"由原谱转换的 " + std::to_wstring(s.fold_keys) +
+                    L" 键折叠谱；显示轨与原始音级分离，可在编辑页继续改轨 / 合并长按。";
+    s.tags = {L"折叠", std::to_wstring(s.fold_keys) + L"键"};
 }
 
 bool is_ascii_alnum(const std::wstring& s) {
@@ -198,6 +235,7 @@ bool is_ascii_alnum(const std::wstring& s) {
     return true;
 }
 
+// 从路径取文件名主干（去目录与 .xbgd 扩展名）。
 std::wstring file_stem(const std::wstring& path) {
     std::wstring f = path;
     const size_t slash = f.find_last_of(L"\\/");
@@ -216,12 +254,17 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
     ChartSummary s;
     const std::wstring stem = file_stem(rel_path);   // 校验 .xbgd 后再去后缀，非 .xbgd 走去扩展名兜底
 
-    const std::wstring title = xg::from_u8(c.title);
+    std::wstring title = xg::from_u8(c.title);
+    // 横向2K 显示标题统一带「横向」：旧版转换出的 "-2k" 谱面也按此展示
+    if (c.fold_keys == 2 && c.fold_horizontal &&
+        (title.size() < 2 || title.compare(title.size() - 2, 2, L"横向") != 0))
+        title += L"横向";
     s.chart_file = rel_path;
     s.title = title.empty() ? std::wstring(L"未命名") : title;
     s.bpm = (int)std::lround(c.bpm);
     s.note_count = (int)c.notes.size();
     s.fold_keys = c.fold_keys;
+    s.fold_horizontal = (c.fold_keys == 2 && c.fold_horizontal);
     s.duration_sec = (int)std::ceil(
         static_cast<double>(xg::effective_lead_us(c) + c.end_us()) / 1000000.0);
     if (s.duration_sec < 1 && !c.notes.empty()) s.duration_sec = 1;
@@ -236,6 +279,57 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
             import_source = xg::from_u8(xg::u8_trim(l.substr(7)));
         else if (low.rfind("builtin:", 0) == 0)
             builtin_id = xg::u8_trim(l.substr(8));
+    }
+
+    // JSON 谱面自带的标注（写在生成谱面的注释里；MIDI 导入没有这些行，保持为空）：
+    //   # 副标题：…（歌曲出处）  # 作者：…（谱面创作者）  # 乐器：recorder / guitar
+    //   # 难度：1..3  # 标签：a / b  # 说明：…（可多行，合并为一行）
+    std::wstring j_subtitle, j_author, j_instrument, j_notes;
+    std::vector<std::wstring> j_tags;
+    int j_difficulty = 0;
+    for (const std::string& pl : c.preamble) {
+        auto trim_w = [](const std::wstring& v) {
+            size_t a = 0, b = v.size();
+            while (a < b && (v[a] == L' ' || v[a] == L'\t' || v[a] == L'\r' || v[a] == L'\n')) ++a;
+            while (b > a && (v[b - 1] == L' ' || v[b - 1] == L'\t' || v[b - 1] == L'\r' ||
+                             v[b - 1] == L'\n'))
+                --b;
+            return v.substr(a, b - a);
+        };
+        const std::wstring t = trim_w(xg::from_u8(pl));
+        if (t.rfind(L"# ", 0) != 0) continue;
+        const std::wstring body = trim_w(t.substr(2));
+        auto after = [&](const wchar_t* prefix) -> std::wstring {
+            const std::wstring p(prefix);
+            if (body.compare(0, p.size(), p) != 0) return std::wstring();
+            return trim_w(body.substr(p.size()));
+        };
+        std::wstring v;
+        if (!(v = after(L"副标题：")).empty()) {
+            j_subtitle = v;
+        } else if (!(v = after(L"作者：")).empty()) {
+            j_author = v;
+        } else if (!(v = after(L"乐器：")).empty()) {
+            j_instrument = v;
+        } else if (!(v = after(L"标签：")).empty()) {
+            j_tags.clear();
+            size_t pos = 0;
+            while (pos <= v.size()) {
+                const size_t sep = v.find(L" / ", pos);
+                const size_t end = sep == std::wstring::npos ? v.size() : sep;
+                const std::wstring tag = trim_w(v.substr(pos, end - pos));
+                if (!tag.empty()) j_tags.push_back(tag);
+                if (sep == std::wstring::npos) break;
+                pos = sep + 3;
+            }
+        } else if (!(v = after(L"说明：")).empty()) {
+            if (!j_notes.empty()) j_notes += L" ";
+            j_notes += v;
+        } else if (!(v = after(L"难度：")).empty()) {
+            wchar_t* endp = nullptr;
+            const long d = std::wcstol(v.c_str(), &endp, 10);
+            if (endp && *endp == L'\0' && d >= 1 && d <= 3) j_difficulty = (int)d;
+        }
     }
 
     // 内置曲目按谱面头部的 builtin: 标识识别（不再按标题猜），避免本地同名谱被误判。
@@ -281,11 +375,22 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
     } else if (!import_source.empty()) {
         s.id = stem;
         s.source = L"导入谱面 · " + import_source;
-        s.description = L"由 " + import_source +
-                        L" 导入的事件谱（未量化）；可在编辑页继续打磨，保存后自动更新音符数与时长。";
+        s.subtitle = j_subtitle;
+        s.author = j_author;
+        s.instrument = j_instrument;
+        s.notes_text = j_notes;
+        s.difficulty = j_difficulty;
+        s.description =
+            j_notes.empty()
+                ? L"由 " + import_source +
+                      L" 导入的事件谱（未量化）；可在编辑页继续打磨，保存后自动更新音符数与时长。"
+                : j_notes;
         s.builtin = false;
         s.accent = accent_for_title(s.title);
         s.tags = {L"导入"};
+        // JSON 谱面自带的标签跟在「导入」之后（去重）；MIDI 导入仍只有「导入」
+        for (const std::wstring& tag : j_tags)
+            if (std::find(s.tags.begin(), s.tags.end(), tag) == s.tags.end()) s.tags.push_back(tag);
     } else {
         s.id = stem;
         s.source = L"本地谱面 · charts 目录";
@@ -295,12 +400,7 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
         s.tags = {L"本地"};
     }
     // 折叠谱统一标注来源与标签，方便在「多键折叠库」筛选里识别。
-    if (s.fold_keys >= 1 && s.fold_keys < 7) {
-        s.source = L"多键折叠 · " + std::to_wstring(s.fold_keys) + L" 键";
-        s.description = L"由原谱转换的 " + std::to_wstring(s.fold_keys) +
-                        L" 键折叠谱；显示轨与原始音级分离，可在编辑页继续改轨 / 合并长按。";
-        s.tags = {L"折叠", std::to_wstring(s.fold_keys) + L"键"};
-    }
+    apply_fold_meta(s);
     return s;
 }
 
@@ -309,7 +409,7 @@ ChartSummary make_draft_summary(int n) {
     c.id = L"draft-" + std::to_wstring(n);
     c.title = L"新谱面";
     c.source = L"本地草稿 · 未保存";
-    c.description = L"新建的空白谱面：按 1–7 录入音符，Ctrl+S 保存到 charts 目录后即可跟弹。";
+    c.description = L"新建的空白谱面：按 1–7 或 A S D F J K L 录入音符，Ctrl+S 保存到 charts 目录后即可跟弹。";
     c.bpm = 120;
     c.duration_sec = 0;
     c.note_count = 0;
@@ -331,6 +431,44 @@ xg::Chart draft_chart(const ChartSummary& sm) {
 }
 
 } // namespace
+
+std::wstring instrument_label(const std::wstring& raw) {
+    const std::wstring l = xg::w_lower(raw);
+    if (l == L"recorder") return L"竖笛";
+    if (l == L"guitar") return L"吉他";
+    return raw;
+}
+
+std::wstring difficulty_label(int difficulty) {
+    switch (difficulty) {
+    case 1:  return L"入门";
+    case 2:  return L"进阶";
+    case 3:  return L"挑战";
+    default: return std::wstring();
+    }
+}
+
+bool load_chart_with_summary(const std::wstring& abs_path, xg::Chart& chart, ChartSummary& summary,
+                             std::wstring& err) {
+    err.clear();
+    std::string text;
+    if (!xg::file_read_all(abs_path, text)) {
+        err = L"读不到文件：" + abs_path;
+        return false;
+    }
+    const xg::ParseResult pr = xg::chart_parse(text, chart);
+    if (!pr.ok) {
+        err = L"谱面解析失败";
+        if (pr.line > 0) err += L"（第 " + std::to_wstring(pr.line) + L" 行）";
+        err += L"：" + xg::from_u8(pr.msg);
+        return false;
+    }
+    std::wstring name = abs_path;
+    const size_t slash = name.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) name = name.substr(slash + 1);
+    summary = summary_from_chart(L"charts\\" + name, chart);
+    return true;
+}
 
 StudioModel::StudioModel() = default;
 
@@ -443,6 +581,7 @@ void StudioModel::clear_library() {
     preview_panel_ratio = 0.74;
     fold_panel_visible = false;
     fold_panel_keys = 4;
+    fold_panel_horiz = false;
     quantize_panel_visible = false;
     quantize_grid = 8;
     quantize_strength = 100;
@@ -553,7 +692,10 @@ void StudioModel::go(Page p) {
     }
     page = p;
     if (p != Page::Editor) preview_playing = false;
-    if (p != Page::Settings) speed_input_cancel();
+    if (p != Page::Settings) {
+        speed_input_cancel();
+        settings_keys_detail = false;
+    }
 }
 
 void StudioModel::back_to_library() {
@@ -581,7 +723,16 @@ void StudioModel::clear_editor_session() {
     undo_.clear();
     redo_.clear();
     imported_raw_.clear();
+    imported_raw_step_ = 8;
+    imported_raw_event_mode_ = false;
     has_raw_ = false;
+}
+
+void StudioModel::save_import_snapshot() {
+    imported_raw_ = editor_chart_.notes;
+    imported_raw_step_ = editor_chart_.step;
+    imported_raw_event_mode_ = editor_chart_.event_mode;
+    has_raw_ = true;
 }
 
 // ---- 轨道预览缩放（判定线固定底部，谱面从上往下落） ----
@@ -666,6 +817,7 @@ bool StudioModel::open_editor(int chart_index) {
     editor_loaded_ = true;
     editor_dirty_ = false;
     clear_editor_session();
+    if (chart_is_imported(editor_chart_)) save_import_snapshot();   // 导入时快照，R 可随时还原
     rebuild_visible();
     page = Page::Editor;
     return true;
@@ -744,8 +896,12 @@ bool matches_chart(const ChartSummary& c, Filter f, int fold_type, const std::ws
     if (!has_query) return true;
     if (xg::w_icontains(c.title, q_lower) ||
         xg::w_icontains(c.source, q_lower) ||
-        xg::w_icontains(c.description, q_lower))
+        xg::w_icontains(c.description, q_lower) ||
+        xg::w_icontains(c.subtitle, q_lower) ||
+        xg::w_icontains(c.author, q_lower))
         return true;
+    for (const std::wstring& tag : c.tags)
+        if (xg::w_icontains(tag, q_lower)) return true;
     // 拼音首字母搜索：查询为纯 ASCII 字母/数字时，按标题各字（含拉丁字母、数字）
     // 的首字母串前缀匹配。例：标题「小星星」→ 首字母串 "xxx"，输入 x / xx 都能命中。
     if (is_ascii_alnum(q_lower)) {
@@ -829,6 +985,8 @@ void StudioModel::apply_edit(const EditorEdit& e, bool forward) {
             editor_chart_ = forward ? e.after : e.before;
             imported_raw_ = forward ? e.raw_after : e.raw_before;
             has_raw_ = forward ? e.has_raw_after : e.has_raw_before;
+            imported_raw_step_ = forward ? e.raw_step_after : e.raw_step_before;
+            imported_raw_event_mode_ = forward ? e.raw_event_after : e.raw_event_before;
         } else {
             editor_chart_.bpm = forward ? e.bpm_after : e.bpm_before;
             editor_chart_.step = forward ? e.step_after : e.step_before;
@@ -1167,9 +1325,10 @@ std::wstring StudioModel::editor_set_value_ms(int row, int field, int64_t ms, in
 }
 
 // ---- 多键折叠（编辑期）：所有批量改动用整谱 Load edit 包装，可撤销 ----
-std::wstring StudioModel::editor_convert_fold(int n) {
+std::wstring StudioModel::editor_convert_fold(int n, bool horizontal) {
     if (!editor_loaded_) return L"请先打开谱面";
     if (!xg::valid_fold_keys(n) || n >= 7) return L"折叠键数需在 1..6 之间";
+    if (horizontal && n != 2) return L"横向2K 仅支持 2 键";
     if (editor_chart_.notes.empty()) return L"谱面还没有音符";
 
     // 复制一份再转换：原谱（内存谱面 + 磁盘文件 + 曲库条目）完全不动。
@@ -1182,9 +1341,13 @@ std::wstring StudioModel::editor_convert_fold(int n) {
                        }),
         fold.meta_extra.end());
     if (xg::fold_convert_chart(fold, n) < 0) return L"转换失败";
+    fold.fold_horizontal = horizontal && n == 2;
 
-    // 新谱命名「原谱面名-Nk」：标题与文件名都加后缀，避免重复转换叠加。
-    const std::wstring suffix = L"-" + std::to_wstring(n) + L"k";
+    // 新谱命名「原谱面名-Nk」：标题与文件名都加后缀，避免重复转换叠加；
+    // 横向2K 用「-2k横向」与普通 2 键折叠谱区分。
+    const std::wstring suffix = (horizontal && n == 2)
+        ? std::wstring(L"-2k横向")
+        : (L"-" + std::to_wstring(n) + L"k");
     const std::wstring oldTitle = xg::from_u8(fold.title);
     fold.title = xg::to_u8(strip_fold_suffix(oldTitle) + suffix);
 
@@ -1203,11 +1366,14 @@ std::wstring StudioModel::editor_convert_fold(int n) {
     const std::wstring abs = base_dir_ + L"\\" + rel;
 
     // 折叠谱只能写事件格式；直接落盘为新文件，不碰原谱文件。
+    ensure_charts_dir(base_dir_);
     const std::string text = xg::chart_serialize(fold);
     if (!xg::file_write_all(abs, text)) return L"写入折叠谱副本失败：" + rel;
 
     // 把副本加入曲库并切换到它，原谱条目保持原样。
-    charts_.push_back(summary_from_chart(rel, fold));
+    ChartSummary fold_summary = summary_from_chart(rel, fold);
+    fold_summary.id = unique_chart_id(charts_, fold_summary.id);   // 与其它入库路径一致
+    charts_.push_back(fold_summary);
     const int newIndex = (int)charts_.size() - 1;
     editing_ = newIndex;
     selected_ = newIndex;
@@ -1223,7 +1389,7 @@ std::wstring StudioModel::editor_convert_fold(int n) {
     page = Page::Editor;
 
     return L"已复制为「" + xg::from_u8(fold.title) + L"」并保存（" + rel +
-           L"）；原谱未改动，正在编辑副本";
+           L"）；原谱未改动，正在编辑副本（收藏与评分不随副本继承）";
 }
 
 std::wstring StudioModel::editor_unfold() {
@@ -1232,6 +1398,7 @@ std::wstring StudioModel::editor_unfold() {
     xg::Chart after = before;
     for (xg::Note& n : after.notes) { n.view = -1; n.merge_group = -1; }
     after.fold_keys = 7;
+    after.fold_horizontal = false;
     after.event_mode = false;
     EditorEdit e;
     e.kind = EditorEdit::Load;
@@ -1927,6 +2094,8 @@ std::wstring StudioModel::editor_set_meta(double bpm, int step, int rows_visible
         e.before = editor_chart_;
         e.raw_before = imported_raw_;
         e.has_raw_before = has_raw_;
+        e.raw_step_before = imported_raw_step_;
+        e.raw_event_before = imported_raw_event_mode_;
         xg::Chart after = editor_chart_;
         scale_chart_time(after, ratio);
         after.bpm = bpm;
@@ -1934,6 +2103,8 @@ std::wstring StudioModel::editor_set_meta(double bpm, int step, int rows_visible
         e.after = after;
         e.raw_after = imported_raw_;
         e.has_raw_after = has_raw_;
+        e.raw_step_after = imported_raw_step_;
+        e.raw_event_after = imported_raw_event_mode_;
         if (has_raw_) scale_note_times(e.raw_after, ratio);
         commit_edit(e);
         editor_ensure_visible(rows_visible);
@@ -2075,13 +2246,10 @@ std::wstring StudioModel::editor_quantize(int rows_visible) {
     if (editor_chart_.multi_tempo)
         return L"多段变速谱的 BPM 只记录首段，不能按单一网格量化";
     if (editor_chart_.notes.empty()) return L"还没有音符可吸附";
-    if (!has_raw_) {
-        imported_raw_ = editor_chart_.notes;
-        has_raw_ = true;
-    }
     xg::Chart tmp = editor_chart_;
     const int64_t err = xg::chart_quantize_to_grid(tmp, editor_chart_.step, 40000);
     if (err < 0) return L"有音符离网格太远（>40ms），不做量化；可用「间隔」逐音微调";
+    if (!has_raw_) save_import_snapshot();   // 首次量化前才存快照；失败不置位
     EditorEdit e;
     e.kind = EditorEdit::Load;
     e.before = editor_chart_;
@@ -2101,14 +2269,11 @@ std::wstring StudioModel::editor_quantize_ex(int grid, int strength, int rows_vi
     if (editor_chart_.notes.empty()) return L"还没有音符可量化";
     if (grid != 4 && grid != 8 && grid != 16 && grid != 32) grid = editor_chart_.step;
     strength = std::max(25, std::min(100, strength));
-    if (!has_raw_) {
-        imported_raw_ = editor_chart_.notes;
-        has_raw_ = true;
-    }
     xg::Chart tmp = editor_chart_;
     tmp.step = grid;
     const double us = tmp.grid_us();
     if (us < 1.0) return L"量化网格无效";
+    if (!has_raw_) save_import_snapshot();   // 首次量化前才存快照；失败不置位
     const double k = strength / 100.0;
     int moved = 0;
     for (size_t i = 0; i < tmp.notes.size(); ++i) {
@@ -2152,7 +2317,8 @@ std::wstring StudioModel::editor_restore_raw(int rows_visible) {
     if (!has_raw_) return L"没有可还原的原始导入数据";
     xg::Chart tmp = editor_chart_;
     tmp.notes = imported_raw_;
-    tmp.event_mode = true;
+    tmp.step = imported_raw_step_;               // 连同量化时可能改掉的步进一起还原
+    tmp.event_mode = imported_raw_event_mode_;   // 原始快照若为网格写法，还原后仍可走网格
     EditorEdit e;
     e.kind = EditorEdit::Load;
     e.before = editor_chart_;
@@ -2160,7 +2326,7 @@ std::wstring StudioModel::editor_restore_raw(int rows_visible) {
     commit_edit(e);
     editor_reset_selection_to_active();
     editor_ensure_visible(rows_visible);
-    return L"已还原为导入时的原始时值";
+    return L"已还原为导入时的原始时值（非导入谱为首次量化前）";
 }
 
 bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
@@ -2171,12 +2337,15 @@ bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
     if (!editor_loaded_ || editing_ < 0 || editing_ >= (int)charts_.size())
         return fail(L"没有打开的谱面");
     if (editor_chart_.notes.empty())
-        return fail(L"谱面里没有音符：按 1–7 录入至少一个音再保存");
+        return fail(L"谱面里没有音符：按 1–7 或 A S D F J K L 录入至少一个音再保存");
     for (size_t i = 0; i + 1 < editor_chart_.notes.size(); ++i) {
         if (editor_chart_.gap_us(i) < 0) {
             const int rr = editor_view_row_of_note((int)i);
             editor_row = rr >= 0 ? rr : 0;
             if (!editor_is_folded()) editor_selected.assign(1, editor_row);
+            if (editor_chart_.notes[i + 1].at == editor_chart_.notes[i].at)
+                return fail(L"第 " + std::to_wstring(i + 1) +
+                            L" 个音符与下一个同时开始（和弦）；本程序只支持单声部谱面，请错开或只保留一个再保存");
             return fail(L"第 " + std::to_wstring(i + 1) + L" 个音符与下一个重叠，先把「间隔」调正再保存");
         }
     }
@@ -2185,22 +2354,29 @@ bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
     std::wstring rel = sm.chart_file;
     std::wstring abs = editor_path_;
     if (abs.empty()) {
-        // 新草稿：<程序目录>\charts\<标题>.xbgd；重名自动加 -2、-3…
+        // 新草稿：<程序目录>\charts\<标题>.xbgd；重名自动加 -2、-3…（探测有上限，防极端死循环）
         const std::wstring clean = sanitize_stem(xg::from_u8(editor_chart_.title));
-        std::wstring cand = L"charts\\" + clean + L".xbgd";
-        int suffix = 2;
-        for (;;) {
-            std::string probe;
-            if (!xg::file_read_all(base_dir_ + L"\\" + cand, probe)) break;
-            cand = L"charts\\" + clean + L"-" + std::to_wstring(suffix) + L".xbgd";
-            ++suffix;
+        std::wstring cand;
+        bool found = false;
+        for (int n = 1; n <= 9999; ++n) {
+            const std::wstring try_cand = n == 1
+                ? L"charts\\" + clean + L".xbgd"
+                : L"charts\\" + clean + L"-" + std::to_wstring(n) + L".xbgd";
+            if (!xg::file_exists(base_dir_ + L"\\" + try_cand)) {
+                cand = try_cand;
+                found = true;
+                break;
+            }
         }
+        if (!found)
+            return fail(L"同名文件过多：「" + clean + L"」在 charts 目录已有 9999 个重名文件，请先清理或改用其它标题");
         rel = cand;
         abs = base_dir_ + L"\\" + rel;
     }
 
+    ensure_charts_dir(base_dir_);
     const std::string text = xg::chart_serialize(editor_chart_);
-    if (!xg::file_write_all(abs, text)) return fail(L"写文件失败：" + rel);
+    if (!xg::file_write_all(abs, text)) return fail(L"写文件失败：" + rel + L"（检查 charts 目录权限）");
 
     editor_path_ = abs;
     // 与 chart_serialize 共用同一判定，不靠搜索序列化文本里的 "mode: event" 猜测
@@ -2213,6 +2389,7 @@ bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
     sm.title = xg::from_u8(editor_chart_.title);
     sm.bpm = (int)std::lround(editor_chart_.bpm);
     sm.fold_keys = editor_chart_.fold_keys;
+    sm.fold_horizontal = (editor_chart_.fold_keys == 2 && editor_chart_.fold_horizontal);
     sm.note_count = (int)editor_chart_.notes.size();
     sm.duration_sec = (int)std::ceil(static_cast<double>(
         xg::effective_lead_us(editor_chart_) + editor_chart_.end_us()) / 1000000.0);
@@ -2222,10 +2399,7 @@ bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
     // 折叠状态随保存同步：折叠谱只归「多键折叠库」，拆回普通谱后归回「全部」。
     const bool now_folded = is_folded_summary(sm);
     if (now_folded) {
-        sm.source = L"多键折叠 · " + std::to_wstring(sm.fold_keys) + L" 键";
-        sm.description = L"由原谱转换的 " + std::to_wstring(sm.fold_keys) +
-                         L" 键折叠谱；显示轨与原始音级分离，可在编辑页继续改轨 / 合并长按。";
-        sm.tags = {L"折叠", std::to_wstring(sm.fold_keys) + L"键"};
+        apply_fold_meta(sm);
         sm.accent = accent_for_title(sm.title);
         if (fold_type_ != 0 && fold_type_ != sm.fold_keys) fold_type_ = 0;
     } else if (was_folded) {
@@ -2276,6 +2450,7 @@ bool StudioModel::editor_reload() {
     editor_loaded_ = true;
     editor_dirty_ = false;
     clear_editor_session();
+    if (chart_is_imported(editor_chart_)) save_import_snapshot();   // 与 open_editor 一致：重载后仍可 R 还原
     // 放弃未保存修改回到磁盘版本：曲库筛选按磁盘谱面的折叠状态重新对齐（与 open_editor 一致）
     if (is_folded_summary(sm)) {
         filter_ = Filter::Folded;
@@ -2295,56 +2470,37 @@ ImportOutcome StudioModel::import_chart_file(const std::wstring& abs_path) {
     import_report = ImportOutcome::Report{};
     const std::wstring fname = file_name_w(abs_path);
     auto fail = [&](const std::wstring& title, const std::wstring& head, const std::wstring& code) {
-        out.ok = false;
-        out.report = ImportOutcome::Report{};
-        out.report.visible = true;
-        out.report.title = title;
-        out.report.head = head;
-        out.report.code = code;
-        out.report.source = fname;
-        out.report.report_all = head + (fname.empty() ? std::wstring() : L"\n文件：" + fname);
-        return out;
+        ImportOutcome r;
+        r.ok = false;
+        r.report.visible = true;
+        r.report.title = title;
+        r.report.head = head;
+        r.report.code = code;
+        r.report.source = fname;
+        r.report.report_all = head + (fname.empty() ? std::wstring() : L"\n文件：" + fname);
+        return r;
     };
-    if (fname.empty()) return fail(L"无法导入谱面", L"路径为空", L"");
-    std::string bytes;
-    if (!xg::file_read_all(abs_path, bytes))
-        return fail(L"无法导入谱面", L"读不到文件：" + fname, L"");
-    const std::wstring ext = ext_lower_w(abs_path);
-
-    // ---- MIDI（.mid / .midi）----
-    if (ext == L"mid" || ext == L"midi") {
-        out.midi = true;
-        const xg::MidiImport mi = xg::midi_import_bytes(bytes);
-        if (!mi.ok) {
-            out.report = ImportOutcome::Report{};
-            out.report.visible = true;
-            out.report.title = L"无法导入 MIDI";
-            out.report.code = xg::from_u8(mi.code);
-            out.report.head = xg::from_u8(mi.msg);
-            out.report.source = fname;
-            out.report.total = (int)mi.issues.size();
-            for (size_t i = 0; i < mi.issues.size() && i < 10; ++i)
-                out.report.rows.push_back(xg::from_u8(xg::midi_issue_line(mi.issues[i])));
-            out.report.report_all = xg::from_u8(xg::midi_error_report(mi, xg::to_u8(fname)));
-            return out;
-        }
-        const std::wstring raw_stem = stem_w(fname);
-        const std::wstring title_w = raw_stem.empty() ? std::wstring(L"未命名") : raw_stem;
-        const xg::Chart c = xg::midi_import_chart(mi, xg::to_u8(title_w), xg::to_u8(fname),
-                                                  local_iso_minute());
+    // 把生成的谱面（MIDI / JSON 导入）写入 charts 并入库选中；文件名取曲名，重名自动加 -2/-3
+    auto save_generated = [&](const xg::Chart& c, const std::wstring& title_w,
+                              const std::wstring& lib_fail_title) -> ImportOutcome {
+        ImportOutcome r;
         const std::string text = xg::chart_serialize(c);
         const std::wstring clean = sanitize_stem(title_w);
         std::wstring rel;
-        for (int n = 1;; ++n) {
+        bool found_name = false;
+        for (int n = 1; n <= 9999; ++n) {
             const std::wstring name =
                 clean + (n == 1 ? std::wstring() : L"-" + std::to_wstring(n)) + L".xbgd";
             rel = L"charts\\" + name;
-            if (!rel_exists(base_dir_, rel)) break;
+            if (!rel_exists(base_dir_, rel)) { found_name = true; break; }
         }
+        if (!found_name)
+            return fail(L"无法保存导入的谱面",
+                        L"同名文件过多：「" + clean + L"」已占用 9999 个文件名，请先清理 charts 目录", L"");
         const std::wstring abs = base_dir_ + L"\\" + rel;
         if (!xg::file_write_all(abs, text)) {
             return fail(L"无法保存导入的谱面",
-                        L"写文件失败：" + rel + L"（检查 charts 目录权限）", L"");
+                        L"写文件失败：" + rel + L"（无法创建或写入 charts 目录，检查目录权限）", L"");
         }
         if (!add_chart_from_text(rel, text)) {
             xg::file_remove(abs);   // 入库失败：清掉刚写出的孤儿文件
@@ -2355,18 +2511,51 @@ ImportOutcome StudioModel::import_chart_file(const std::wstring& abs_path) {
             if (lower_w(charts_[i].chart_file) == lower_w(rel)) { idx = i; break; }
         if (idx < 0) {
             xg::file_remove(abs);
-            return fail(L"无法导入 MIDI", L"入库失败：" + rel, L"");
+            return fail(lib_fail_title, L"入库失败：" + rel, L"");
         }
         filter_ = Filter::All;
         search_.clear();
         rebuild_visible();
         selected_ = idx;
-        out.ok = true;
-        out.title = charts_[idx].title;
-        out.rel_path = rel;
-        out.note_count = charts_[idx].note_count;
-        out.bpm = charts_[idx].bpm;
-        out.duration_sec = charts_[idx].duration_sec;
+        r.ok = true;
+        r.title = charts_[idx].title;
+        r.rel_path = rel;
+        r.note_count = charts_[idx].note_count;
+        r.bpm = charts_[idx].bpm;
+        r.duration_sec = charts_[idx].duration_sec;
+        return r;
+    };
+    if (fname.empty()) return fail(L"无法导入谱面", L"路径为空", L"");
+    ensure_charts_dir(base_dir_);   // 缺少 charts 目录时自动创建，避免直接报写文件失败
+    std::string bytes;
+    if (!xg::file_read_all(abs_path, bytes))
+        return fail(L"无法导入谱面", L"读不到文件：" + fname, L"");
+    const std::wstring ext = ext_lower_w(abs_path);
+
+    // ---- MIDI（.mid / .midi）----
+    if (ext == L"mid" || ext == L"midi") {
+        const xg::MidiImport mi = xg::midi_import_bytes(bytes);
+        if (!mi.ok) {
+            ImportOutcome r;
+            r.midi = true;
+            r.report.visible = true;
+            r.report.title = L"无法导入 MIDI";
+            r.report.code = xg::from_u8(mi.code);
+            r.report.head = xg::from_u8(mi.msg);
+            r.report.source = fname;
+            r.report.total = (int)mi.issues.size();
+            for (size_t i = 0; i < mi.issues.size() && i < 10; ++i)
+                r.report.rows.push_back(xg::from_u8(xg::midi_issue_line(mi.issues[i])));
+            r.report.report_all = xg::from_u8(xg::midi_error_report(mi, xg::to_u8(fname)));
+            return r;
+        }
+        const std::wstring raw_stem = stem_w(fname);
+        const std::wstring title_w = raw_stem.empty() ? std::wstring(L"未命名") : raw_stem;
+        const xg::Chart c = xg::midi_import_chart(mi, xg::to_u8(title_w), xg::to_u8(fname),
+                                                  local_iso_minute());
+        out = save_generated(c, title_w, L"无法导入 MIDI");
+        out.midi = true;
+        if (!out.ok) return out;
         out.multi_tempo = mi.variable_tempo;
         if (mi.variable_tempo) {
             // 多段变速成功导入：给明确警告（不是失败）。谱面按事件绝对时刻保存，
@@ -2388,9 +2577,25 @@ ImportOutcome StudioModel::import_chart_file(const std::wstring& abs_path) {
         return out;
     }
 
+    // ---- 外部 JSON 谱面（.json）----
+    if (ext == L"json") {
+        const std::wstring raw_stem = stem_w(fname);
+        const std::wstring fallback = raw_stem.empty() ? std::wstring(L"未命名") : raw_stem;
+        const xg::JsonChartImport ji = xg::json_chart_import_bytes(
+            bytes, xg::to_u8(fallback), xg::to_u8(fname), local_iso_minute());
+        if (!ji.ok) {
+            out = fail(L"无法导入 JSON 谱面", xg::from_u8(ji.msg), xg::from_u8(ji.code));
+            out.json_chart = true;
+            return out;
+        }
+        out = save_generated(ji.chart, xg::from_u8(ji.chart.title), L"无法导入 JSON 谱面");
+        out.json_chart = true;
+        return out;
+    }
+
     // ---- 文本谱面（.xbgd）----
     if (ext != L"xbgd")
-        return fail(L"无法导入谱面", L"只支持 .xbgd 与 .mid / .midi 文件：" + fname, L"");
+        return fail(L"无法导入谱面", L"只支持 .xbgd / .mid / .midi / .json 文件：" + fname, L"");
 
     xg::Chart c;
     const xg::ParseResult pr = xg::chart_parse(bytes, c);
@@ -2408,14 +2613,12 @@ ImportOutcome StudioModel::import_chart_file(const std::wstring& abs_path) {
         low_abs.find(L'\\', charts_prefix.size()) == std::wstring::npos &&
         low_abs.find(L'/', charts_prefix.size()) == std::wstring::npos;
     std::wstring rel;
-    bool existed = false;
     bool copied_new = false;   // 本次新拷贝进 charts 的文件（入库失败时需清理）
     if (in_charts) {
         rel = L"charts\\" + fname;
-        existed = true;
     } else {
         const std::wstring stem = stem_w(fname);
-        for (int n = 1;; ++n) {
+        for (int n = 1; n <= 9999; ++n) {
             const std::wstring name =
                 (n == 1 ? fname : stem + L"-" + std::to_wstring(n) + L".xbgd");
             const std::wstring cand = L"charts\\" + name;
@@ -2424,7 +2627,7 @@ ImportOutcome StudioModel::import_chart_file(const std::wstring& abs_path) {
             if (!xg::file_read_all(abs, existing)) {     // 不存在：拷贝入库
                 if (!xg::file_write_all(abs, bytes)) {
                     return fail(L"无法导入谱面",
-                                L"写文件失败：" + cand + L"（检查 charts 目录权限）", L"");
+                                L"写文件失败：" + cand + L"（无法创建或写入 charts 目录，检查目录权限）", L"");
                 }
                 rel = cand;
                 copied_new = true;
@@ -2432,16 +2635,31 @@ ImportOutcome StudioModel::import_chart_file(const std::wstring& abs_path) {
             }
             if (existing == bytes) {                     // 已有同内容文件：不重复拷贝
                 rel = cand;
-                existed = true;
                 break;
             }
         }
+        if (rel.empty())
+            return fail(L"无法导入谱面",
+                        L"同名文件过多：" + fname + L" 已占用 9999 个文件名，请先清理 charts 目录", L"");
     }
 
     int idx = -1;
     for (int i = 0; i < (int)charts_.size(); ++i)
         if (lower_w(charts_[i].chart_file) == lower_w(rel)) { idx = i; break; }
-    if (idx < 0) {
+    const bool existed = idx >= 0;   // 是否原本就在曲库列表中（新文件不算“已在曲库”）
+    if (idx >= 0) {
+        // 命中已有条目：磁盘文件可能被外部改过，重读一次刷新摘要（保留 id / 收藏 / 评分）
+        std::string text;
+        xg::Chart rc;
+        if (xg::file_read_all(base_dir_ + L"\\" + rel, text) && xg::chart_parse(text, rc).ok) {
+            ChartSummary fresh = summary_from_chart(rel, rc);
+            fresh.id = charts_[(size_t)idx].id;
+            fresh.favorite = charts_[(size_t)idx].favorite;
+            fresh.rating = charts_[(size_t)idx].rating;
+            charts_[(size_t)idx] = fresh;
+            rebuild_visible();
+        }
+    } else {
         std::string text;
         if (!xg::file_read_all(base_dir_ + L"\\" + rel, text) || !add_chart_from_text(rel, text)) {
             if (copied_new) xg::file_remove(base_dir_ + L"\\" + rel);
@@ -2484,7 +2702,7 @@ void StudioModel::reset_settings() {
 bool StudioModel::bind_key(int idx, int vk, std::wstring* err) {
     if (idx < 0 || idx >= keys::Count) return false;
     if (!key_supported(vk)) {
-        if (err) *err = L"该键不支持改绑（支持 A–Z、0–9、空格、方向键、F1–F12）";
+        if (err) *err = L"该键不支持改绑（支持 A–Z、0–9、空格、方向键、F1–F12 与符号键 ; = , - . / ` [ \\ ] '）";
         return false;
     }
     if (keys.get(idx) == vk) return true;
@@ -2494,7 +2712,76 @@ bool StudioModel::bind_key(int idx, int vk, std::wstring* err) {
             return false;
         }
     }
+    // 动作键（播放/暂停、重新对齐、手动对齐、退出）不能占用键组（2K F/J 轨与 1K）里的键；
+    // 7 个轨道键与键组重叠是允许的（折叠谱只按显示轨判定）。
+    if (idx >= keys::LaneCount) {
+        const int hg = group_find_key(keys, vk);
+        if (hg >= 0) {
+            if (err) *err = L"「" + key_label(vk) + L"」已用于「" + group_binding_name(hg) + L"」";
+            return false;
+        }
+    }
     keys.set(idx, vk);
+    return true;
+}
+
+bool StudioModel::group_bind_key(int group, int slot, int vk, std::wstring* err) {
+    if (group < 0 || group >= keys::GroupCount) return false;
+    const int maxK = keys.group_max_keys(group);
+    const int n = keys.group_count(group);
+    if (maxK <= 0 || slot < 0 || slot > n || n <= 0) return false;
+    const bool appending = (slot == n);
+    if (appending && n >= maxK) {
+        if (err) *err = L"「" + group_binding_name(group) + L"」最多绑定 " +
+                        std::to_wstring(maxK) + L" 个按键";
+        return false;
+    }
+    if (!key_supported(vk)) {
+        if (err) *err = L"该键不支持改绑（支持 A–Z、0–9、空格、方向键、F1–F12 与符号键 ; = , - . / ` [ \\ ] '）";
+        return false;
+    }
+    if (!appending && keys.group_key(group, slot) == vk) return true;   // 保持原键
+    // 同组内重复优先拒绝（group_find_key 只返回首个命中的组，2K 与 1K 共用键时
+    // 可能先命中 2K 组，必须先单独查本组）
+    for (int s = 0; s < n; ++s) {
+        if (!appending && s == slot) continue;
+        if (keys.group_key(group, s) == vk) {
+            if (err) *err = L"「" + key_label(vk) + L"」已绑定给「" +
+                            group_binding_name(group) + L"」";
+            return false;
+        }
+    }
+    const int dupGroup = group_find_key(keys, vk);
+    if (dupGroup >= 0) {
+        // 跨组时只有 1K 与 2K 两组之间允许重叠（1K / 2K 谱面各自只用自己那组）；
+        // 两组 2K（F 轨 / J 轨）之间同时生效，不可重复。
+        const bool crossMode = (group == keys::Group1K) != (dupGroup == keys::Group1K);
+        if (!crossMode) {
+            if (err) *err = L"「" + key_label(vk) + L"」已绑定给「" +
+                            group_binding_name(dupGroup) + L"」";
+            return false;
+        }
+    }
+    for (int i = keys::LaneCount; i < keys::Count; ++i) {
+        if (keys.get(i) == vk) {
+            if (err) *err = L"「" + key_label(vk) + L"」已绑定给「" + binding_name(i) + L"」";
+            return false;
+        }
+    }
+    keys.group_set(group, appending ? n : slot, vk);
+    return true;
+}
+
+bool StudioModel::group_remove_key(int group, int slot, std::wstring* err) {
+    if (group < 0 || group >= keys::GroupCount) return false;
+    const int n = keys.group_count(group);
+    if (slot < 0 || slot >= n) return false;
+    if (n <= 1) {
+        if (err) *err = L"「" + group_binding_name(group) + L"」至少保留 1 个按键";
+        return false;
+    }
+    for (int i = slot; i + 1 < n; ++i) keys.group_set(group, i, keys.group_key(group, i + 1));
+    keys.group_set(group, n - 1, 0);
     return true;
 }
 
@@ -2524,11 +2811,44 @@ void KeyBindings::set(int idx, int vk) {
     else if (idx == keys::Exit) exit = vk;
 }
 
+namespace {
+
+// 符号键表：VK、界面显示符号、ini/命令行 token（全小写存表；输出时转大写）、别名（可空）。
+// 物理键位按 US 101 布局；, 等符号不能直接写进逗号分隔的 ini 列表，所以 token 一律用英文名。
+struct PunctKeyDef {
+    int vk;
+    wchar_t label;
+    const wchar_t* token;   // 小写
+    const wchar_t* alias;   // 小写，可 nullptr
+};
+const PunctKeyDef kPunctKeys[] = {
+    {keys::kSemicolon, L';',  L"semicolon", L"semi"},
+    {keys::kEquals,    L'=',  L"equals",    L"eq"},
+    {keys::kComma,     L',',  L"comma",     nullptr},
+    {keys::kMinus,     L'-',  L"minus",     nullptr},
+    {keys::kPeriod,    L'.',  L"period",    nullptr},
+    {keys::kSlash,     L'/',  L"slash",     nullptr},
+    {keys::kBacktick,  L'`',  L"backtick",  L"grave"},
+    {keys::kLBracket,  L'[',  L"lbracket",  nullptr},
+    {keys::kBackslash, L'\\', L"backslash", nullptr},
+    {keys::kRBracket,  L']',  L"rbracket",  nullptr},
+    {keys::kQuote,     L'\'', L"quote",     L"apostrophe"},
+};
+
+const PunctKeyDef* find_punct_vk(int vk) {
+    for (const PunctKeyDef& p : kPunctKeys)
+        if (p.vk == vk) return &p;
+    return nullptr;
+}
+
+} // namespace
+
 bool key_supported(int vk) {
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return true;
     if (vk == keys::kSpace) return true;
     if (vk >= keys::kLeft && vk <= keys::kDown) return true;
     if (vk >= keys::kF1 && vk <= keys::kF12) return true;
+    if (find_punct_vk(vk)) return true;
     return false;
 }
 
@@ -2536,6 +2856,11 @@ std::wstring key_token(int vk) {
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
         return std::wstring(1, (wchar_t)vk);
     if (vk == keys::kSpace) return L"SPACE";
+    if (const PunctKeyDef* p = find_punct_vk(vk)) {
+        std::wstring t(p->token);
+        for (wchar_t& ch : t) ch = (wchar_t)std::towupper(ch);
+        return t;
+    }
     if (vk == keys::kLeft)  return L"LEFT";
     if (vk == keys::kUp)    return L"UP";
     if (vk == keys::kRight) return L"RIGHT";
@@ -2550,9 +2875,13 @@ int key_from_token(const std::wstring& token) {
     if (t.size() == 1) {
         const wchar_t ch = (wchar_t)towupper(t[0]);
         if ((ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9')) return (int)ch;
+        for (const PunctKeyDef& p : kPunctKeys)
+            if (p.label == t[0]) return p.vk;
         return 0;
     }
     if (t == L"space") return keys::kSpace;
+    for (const PunctKeyDef& p : kPunctKeys)
+        if (t == p.token || (p.alias && t == p.alias)) return p.vk;
     if (t == L"left")  return keys::kLeft;
     if (t == L"up")    return keys::kUp;
     if (t == L"right") return keys::kRight;
@@ -2568,12 +2897,89 @@ int key_from_token(const std::wstring& token) {
 
 std::wstring key_label(int vk) {
     if (vk == keys::kSpace) return L"空格";
+    if (const PunctKeyDef* p = find_punct_vk(vk)) return std::wstring(1, p->label);
     if (vk == keys::kLeft)  return L"←";
     if (vk == keys::kUp)    return L"↑";
     if (vk == keys::kRight) return L"→";
     if (vk == keys::kDown)  return L"↓";
     const std::wstring t = key_token(vk);
     return t.empty() ? L"?" : t;
+}
+
+int editor_key_lane(int vk) {
+    if (vk >= '1' && vk <= '7') return vk - '1';
+    if (vk >= keys::kNumpad1 && vk <= keys::kNumpad7) return vk - keys::kNumpad1;
+    switch (vk) {
+    case 'A': return 0;
+    case 'S': return 1;
+    case 'D': return 2;
+    case 'F': return 3;
+    case 'J': return 4;
+    case 'K': return 5;
+    case 'L': return 6;
+    default: return -1;
+    }
+}
+
+std::wstring group_binding_name(int group) {
+    if (group == keys::Group2KF) return L"2K 按键绑定 F";
+    if (group == keys::Group2KJ) return L"2K 按键绑定 J";
+    return L"1K 按键绑定";
+}
+
+int KeyBindings::horiz_count(int group) const {
+    if (group < 0 || group >= keys::HorizLaneCount) return 0;
+    int n = 0;
+    while (n < keys::HorizMaxKeys && horiz[group][n]) ++n;
+    return n;
+}
+
+int KeyBindings::group_max_keys(int group) const {
+    if (group >= 0 && group < keys::HorizLaneCount) return keys::HorizMaxKeys;
+    if (group == keys::Group1K) return keys::OneMaxKeys;
+    return 0;
+}
+
+int KeyBindings::group_count(int group) const {
+    if (group >= 0 && group < keys::HorizLaneCount) return horiz_count(group);
+    if (group == keys::Group1K) {
+        int n = 0;
+        while (n < keys::OneMaxKeys && one[n]) ++n;
+        return n;
+    }
+    return 0;
+}
+
+int KeyBindings::group_key(int group, int slot) const {
+    if (slot < 0) return 0;
+    if (group >= 0 && group < keys::HorizLaneCount)
+        return slot < keys::HorizMaxKeys ? horiz[group][slot] : 0;
+    if (group == keys::Group1K)
+        return slot < keys::OneMaxKeys ? one[slot] : 0;
+    return 0;
+}
+
+void KeyBindings::group_set(int group, int slot, int vk) {
+    if (slot < 0) return;
+    if (group >= 0 && group < keys::HorizLaneCount) {
+        if (slot < keys::HorizMaxKeys) horiz[group][slot] = vk;
+    } else if (group == keys::Group1K) {
+        if (slot < keys::OneMaxKeys) one[slot] = vk;
+    }
+}
+
+int group_find_key(const KeyBindings& kb, int vk, int* slot) {
+    if (vk == 0) return -1;
+    for (int g = 0; g < keys::GroupCount; ++g) {
+        const int n = kb.group_count(g);
+        for (int s = 0; s < n; ++s) {
+            if (kb.group_key(g, s) == vk) {
+                if (slot) *slot = s;
+                return g;
+            }
+        }
+    }
+    return -1;
 }
 
 std::wstring binding_name(int idx) {
@@ -2595,7 +3001,47 @@ bool key_bindings_valid(const KeyBindings& kb) {
         for (int j = 0; j < i; ++j)
             if (kb.get(j) == v) return false;
     }
+    // 键组：每组 1..max 键、键都受支持；组内不重复；2K 两组之间不重复；
+    // 1K 组与 2K 两组允许重叠（1K / 2K 谱面各用自己那组）；任何键组不得与动作键冲突
+    // （与 7 轨键重叠允许）。
+    for (int g = 0; g < keys::GroupCount; ++g) {
+        const int maxK = kb.group_max_keys(g);
+        const int n = kb.group_count(g);
+        if (maxK <= 0 || n < 1 || n > maxK) return false;
+        for (int s = 0; s < n; ++s) {
+            const int v = kb.group_key(g, s);
+            if (!key_supported(v)) return false;
+            for (int a = keys::LaneCount; a < keys::Count; ++a)
+                if (kb.get(a) == v) return false;
+            for (int s2 = s + 1; s2 < n; ++s2)
+                if (kb.group_key(g, s2) == v) return false;
+            // 只有 2K 两组之间互斥；1K 组不参与跨组互斥
+            if (g < keys::HorizLaneCount) {
+                const int other = (g == 0) ? 1 : 0;
+                for (int s2 = 0; s2 < kb.group_count(other); ++s2)
+                    if (kb.group_key(other, s2) == v) return false;
+            }
+        }
+    }
     return true;
+}
+
+int remap_lane_for_key(const KeyBindings& kb, int vk, int* fixed_vk) {
+    if (vk <= 0) return -1;
+    for (int i = 0; i < keys::LaneCount; ++i) {
+        if (kb.lane[i] != vk) continue;
+        // 默认键位（物理键就是游戏固定键）：不需要拦截，直接透传给游戏
+        if (kb.lane[i] == keys::kGameLaneKeys[i]) return -1;
+        if (fixed_vk) *fixed_vk = keys::kGameLaneKeys[i];
+        return i;
+    }
+    return -1;
+}
+
+bool lane_remap_custom(const KeyBindings& kb) {
+    for (int i = 0; i < keys::LaneCount; ++i)
+        if (kb.lane[i] != keys::kGameLaneKeys[i]) return true;
+    return false;
 }
 
 bool manual_align_valid(const ManualAlign& ma) {

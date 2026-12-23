@@ -146,17 +146,6 @@ std::vector<std::wstring> wrap_text_cached(Graphics& g, FontFamily& fam, const s
     return ins.first->second;
 }
 
-void wrapped_text(Ctx& c, const std::wstring& s, float x, float y, float w,
-                  float px, int weight, const Color& col, int max_lines, float line_h) {
-    if (s.empty() || w <= 0) return;
-    const std::vector<std::wstring> lines =
-        wrap_text_cached(c.g, c.family, s, px, weight, w, max_lines);
-    for (size_t line = 0; line < lines.size(); ++line) {
-        draw_text(c.g, c.family, lines[line], RectF(x, y + (float)line * line_h, w, line_h + 2.0f),
-                  px, weight, col, 0, false);
-    }
-}
-
 void segmented2(Ctx& c, const std::wstring& id0, const std::wstring& id1,
                 const RectF& box, const std::wstring& l0, const std::wstring& l1,
                 int selected, float px = 12.5f) {
@@ -195,8 +184,8 @@ void draw_sidebar(Ctx& c) {
     gray_mix(g, RectF(24.0f, 26.0f, 36.0f, 36.0f), 10.0f,
              rgb(90, 140, 250), rgb(52, 98, 224));
     draw_icon(g, Icon::Music, RectF(32.0f, 34.0f, 20.0f, 20.0f), pal::white, 1.9f);
-    draw_text(g, c.family, L"7 键音阶", RectF(70.0f, 22.0f, 140.0f, 22.0f), 15.5f, 600, pal::white, 0);
-    draw_text(g, c.family, L"S T U D I O", RectF(71.0f, 45.0f, 140.0f, 14.0f), 9.0f, 600,
+    draw_text(g, c.family, L"布谷音盒", RectF(70.0f, 22.0f, 140.0f, 22.0f), 15.5f, 600, pal::white, 0);
+    draw_text(g, c.family, L"B U G U B O X", RectF(71.0f, 45.0f, 140.0f, 14.0f), 9.0f, 600,
               pal::sidebarDim, 0);
 
     // 导航
@@ -206,17 +195,26 @@ void draw_sidebar(Ctx& c) {
     nav_item(c, ids::kNavEditor, L"谱面编辑", Icon::Editor, 188.0f, c.m.page == Page::Editor);
     nav_item(c, ids::kNavSettings, L"设置", Icon::Settings, 242.0f, c.m.page == Page::Settings);
 
-    // 底部状态卡
+    // 底部状态卡：整卡是链接（无论是否最新都跳转 GitHub Releases 下载页）
     const float cy = (float)c.H - 128.0f;
-    round_fill(g, RectF(16.0f, cy, 196.0f, 96.0f), 12.0f, pal::sidebarItem);
+    const RectF card(16.0f, cy, 196.0f, 96.0f);
+    const bool cardHov = hovered(c, ids::kSideUpdate);
+    round_fill(g, card, 12.0f, cardHov ? pal::sidebarAct : pal::sidebarItem);
     fill_circle(g, 34.0f, cy + 24.0f, 4.0f, pal::success);
     draw_text(g, c.family, L"跟弹 · 编谱", RectF(46.0f, cy + 10.0f, 150.0f, 28.0f),
               12.0f, 600, rgb(233, 238, 247), 0);
-    draw_text(g, c.family, L"曲库来自 charts 目录", RectF(28.0f, cy + 42.0f, 170.0f, 18.0f),
-              10.5f, 400, pal::sidebarDim, 0);
+    const bool has_update = c.m.update_available();
+    const std::wstring status =
+        has_update ? L"有新版本更新（点此跳转）" : L"当前已是最新版";
+    const Color status_col = has_update
+                                 ? (cardHov ? rgb(198, 214, 255) : pal::sidebarIconAct)
+                                 : (cardHov ? rgb(190, 201, 220) : pal::sidebarDim);
+    draw_text(g, c.family, status, RectF(28.0f, cy + 42.0f, 170.0f, 18.0f),
+              10.5f, has_update ? 600 : 400, status_col, 0);
     divider(c, 28.0f, 200.0f, cy + 66.0f);
     draw_text(g, c.family, L"v" + studio::kAppVersion + L" · 简体中文", RectF(28.0f, cy + 70.0f, 170.0f, 16.0f),
               10.0f, 400, rgb(96, 110, 134), 0);
+    c.hits.push_back({ids::kSideUpdate, card});
 }
 
 void draw_toast(Ctx& c) {
@@ -322,15 +320,23 @@ void draw_library_detail(Ctx& c, const RectF& card) {
     }
     const ChartSummary& ch = *sel;
 
-    // 标题区：右侧留给「删除」操作，其下为「收藏」切换；内置谱面同样可删，标签在来源行照常显示。
+    // 标题区：右侧两列操作（2×2）——右列「删除」「收藏」，左列「转为 MIDI」「转为 JSON」快捷导出；
+    // 内置谱面同样可删，标签在来源行照常显示。
     const float actW = 58.0f;
+    const float convGap = 8.0f;
+    const float convW = 96.0f;
     const RectF actR(card.GetRight() - 22.0f - actW, card.Y + 22.0f, actW, 28.0f);
     button(c, ids::kLibDelete, actR, L"删除", style_danger(), 11.5f, 8.0f);
     // 收藏按钮：放在删除正下方，与删除同宽；普通谱与折叠谱都可收藏。
     const RectF favR(actR.X, actR.GetBottom() + 8.0f, actW, 26.0f);
     button(c, ids::kLibFavorite, favR, ch.favorite ? L"已收藏" : L"收藏",
            ch.favorite ? style_soft() : style_secondary(), 11.5f, 8.0f);
-    const float reserveW = actW + 10.0f;
+    // 快捷导出：直接使用当前选中谱面，省去设置页里再选 .xbgd 的步骤。
+    const RectF midiR(actR.X - convGap - convW, actR.Y, convW, actR.Height);
+    button(c, ids::kLibConvertMidi, midiR, L"转为 MIDI", style_secondary(), 11.5f, 8.0f);
+    const RectF jsonR(midiR.X, favR.Y, convW, favR.Height);
+    button(c, ids::kLibConvertJson, jsonR, L"转为 JSON", style_secondary(), 11.5f, 8.0f);
+    const float reserveW = actW + convGap + convW + 10.0f;
 
     const RectF th(dx, card.Y + 22.0f, 54.0f, 54.0f);
     const Color lc = ch.draft ? pal::inkDim : pal::lane[ch.accent % 7];
@@ -343,11 +349,66 @@ void draw_library_detail(Ctx& c, const RectF& card) {
     draw_text(c.g, c.family, ch.source, RectF(dx + 68.0f, card.Y + 50.0f, textW, 18.0f),
               11.5f, 400, pal::inkDim, 0, true);
 
-    // 描述（最多两行）
-    wrapped_text(c, ch.description, dx, card.Y + 90.0f, dw, 12.0f, 400, pal::inkSecond, 2, 19.0f);
+    // 内容区按可用高度自上而下排布（底部提示 / 按钮固定贴底）。
+    // 带外部标注的谱面（JSON 导入）依次显示：乐器 / 难度 / 谱面作者、歌曲出处、说明、统计、标签；
+    // MIDI 导入与普通 .xbgd 没有这些标注，只显示固定简介，版面与原先一致。
+    const bool has_meta = !ch.subtitle.empty() || !ch.author.empty() ||
+                          !ch.instrument.empty() || ch.difficulty > 0;
+    float y = card.Y + 84.0f;
+    if (has_meta) {
+        std::wstring line;
+        auto add_part = [&](const std::wstring& part) {
+            if (part.empty()) return;
+            if (!line.empty()) line += L"  ·  ";
+            line += part;
+        };
+        if (!ch.instrument.empty()) add_part(L"乐器：" + instrument_label(ch.instrument));
+        if (ch.difficulty > 0) {
+            std::wstring d = L"难度：" + std::to_wstring(ch.difficulty);
+            const std::wstring dl = difficulty_label(ch.difficulty);
+            if (!dl.empty()) d += L"（" + dl + L"）";
+            add_part(d);
+        }
+        if (!ch.author.empty()) add_part(L"谱面作者：" + ch.author);
+        if (!line.empty()) {
+            draw_text(c.g, c.family, line, RectF(dx, y, dw, 18.0f), 11.5f, 500, pal::inkSecond, 0,
+                      true);
+            y += 19.0f;
+        }
+        if (!ch.subtitle.empty()) {
+            const std::vector<std::wstring> sub =
+                wrap_text_cached(c.g, c.family, L"歌曲出处：" + ch.subtitle, 11.5f, 400, dw, 2);
+            for (size_t i = 0; i < sub.size(); ++i)
+                draw_text(c.g, c.family, sub[i], RectF(dx, y + (float)i * 17.0f, dw, 17.0f), 11.5f,
+                          400, pal::inkSecond, 0, false);
+            y += (float)sub.size() * 17.0f;
+        }
+        y += 6.0f;
+    }
+
+    // 说明 / 简介：普通谱固定最多两行；JSON 导入的说明按剩余高度折行（最多 6 行，超出以 … 截断）
+    const float hintTop = card.GetBottom() - 148.0f;   // 底部跟弹提示行顶部
+    const float statsH = 78.0f, tagH = 24.0f, gapS = 10.0f, gapT = 12.0f;
+    {
+        const bool labeled = !ch.notes_text.empty();
+        const std::wstring& desc = labeled ? ch.notes_text : ch.description;
+        int max_lines = 2;
+        if (labeled) {
+            const float avail = hintTop - 8.0f - y - (statsH + gapS + tagH + 14.0f);
+            max_lines = std::max(2, std::min(6, (int)std::floor(avail / 19.0f)));
+        }
+        const std::wstring text = labeled ? L"说明：" + desc : desc;
+        const std::vector<std::wstring> lines =
+            wrap_text_cached(c.g, c.family, text, 12.0f, 400, dw, max_lines);
+        for (size_t i = 0; i < lines.size(); ++i)
+            draw_text(c.g, c.family, lines[i], RectF(dx, y + (float)i * 19.0f, dw, 21.0f), 12.0f,
+                      400, pal::inkSecond, 0, false);
+        y += (float)lines.size() * 19.0f;
+    }
+    y += gapT;
 
     // 统计块
-    const RectF st(dx, card.Y + 150.0f, dw, 78.0f);
+    const RectF st(dx, y, dw, statsH);
     round_fill(c.g, st, 12.0f, pal::softBg);
     const float colW = dw / 3.0f;
     const std::wstring vals[3] = {
@@ -367,13 +428,14 @@ void draw_library_detail(Ctx& c, const RectF& card) {
         draw_text(c.g, c.family, vals[i], RectF(cx, st.Y + 30.0f, colW - 20.0f, 30.0f),
                   17.0f, 600, pal::ink, 0);
     }
+    y += statsH + gapS;
 
-    // 标签
+    // 标签（最多排满一行；JSON 导入为「导入」+ 自带标签）
     float tagX = dx;
-    for (size_t i = 0; i < ch.tags.size() && i < 3; ++i) {
+    for (size_t i = 0; i < ch.tags.size(); ++i) {
         const float pw = pill_w(c.g, c.family, ch.tags[i], 11.0f, 500);
         if (tagX + pw > dx + dw) break;
-        draw_pill(c.g, c.family, RectF(tagX, card.Y + 244.0f, pw, 24.0f), ch.tags[i],
+        draw_pill(c.g, c.family, RectF(tagX, y, pw, tagH), ch.tags[i],
                   pal::softBg, pal::inkSecond, 11.0f, 500);
         tagX += pw + 8.0f;
     }
@@ -566,7 +628,7 @@ void draw_library(Ctx& c, const RectF& a) {
                        sbHov ? pal::accent : pal::borderStrong);
             c.hits.push_back({ids::kLibScroll, RectF(trackX - 7.0f, trackTop, 18.0f, trackH)});
         }
-        draw_text(c.g, c.family, L"滚轮滑动列表 · 双击谱面或按 Enter 进入编辑",
+        draw_text(c.g, c.family, L"滚轮滑动列表 · 双击谱面或按 Enter 进入编辑 · Delete 删除选中谱面",
                   RectF(rowX + 8.0f, listR.GetBottom() - 28.0f, rowW - 16.0f, 18.0f),
                   10.5f, 400, pal::inkDim, 0);
     }
@@ -671,7 +733,7 @@ void draw_editor_table(Ctx& c, const RectF& card) {
                   pal::inkSecond, 1);
         draw_text(g, c.family,
                   folded ? L"折叠谱不增删音符；先「还原普通谱」或在 7 键谱面录入后再折叠"
-                         : L"按 1–7 在选中位置之后插入音符（1 = A do … 7 = L ti）",
+                         : L"按 1–7 或 A S D F J K L 在选中位置之后插入音符（1 / A = do … 7 / L = ti）",
                   RectF(card.X + 20.0f, card.Y + card.Height * 0.42f + 28.0f, card.Width - 40.0f,
                         20.0f), 11.5f, 400, pal::inkDim, 1, true);
         return;
@@ -866,7 +928,9 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
 
     // 头部副标题：缩放时显示判定线上方的可见时间窗，否则显示说明
     {
-        std::wstring sub = L"7 键 · 垂直时间轴";
+        std::wstring sub = !c.m.editor_is_folded() ? std::wstring(L"7 键 · 垂直时间轴")
+                           : (c.m.editor_fold_horizontal() ? std::wstring(L"折叠谱 · 横向2K · 编辑时间轴")
+                                                           : std::wstring(L"折叠谱 · 垂直时间轴"));
         if (zoom > 1.001 && total_us > 1.0) {
             const int64_t t0 = (int64_t)std::llround(std::min(total_us, now_us));
             const int64_t t1 = (int64_t)std::llround(std::min(total_us, now_us + win * total_us));
@@ -907,7 +971,7 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
                   RectF(cv.X, cv.Y + cv.Height * 0.42f, cv.Width, 22.0f), 13.0f, 600,
                   pal::inkSecond, 1);
         draw_text(g, c.family, foldedView ? L"方块位置=操作轨，颜色=对应按键色；点「折叠」面板可改轨 / 合并"
-                                          : L"按 1–7 录入后这里会显示轨道分布",
+                                          : L"按 1–7 或 A S D F J K L 录入后这里会显示轨道分布",
                   RectF(cv.X + 10.0f, cv.Y + cv.Height * 0.42f + 24.0f, cv.Width - 20.0f, 18.0f),
                   10.5f, 400, pal::inkDim, 1);
         return;
@@ -1098,7 +1162,7 @@ void draw_editor_info(Ctx& c, const RectF& card) {
         } else {
             foot = c.m.editor_dirty()
                        ? L"新谱面尚未保存 · Ctrl+S 写入 charts 目录"
-                       : L"新谱面 · 按 1–7 录入音符，Ctrl+S 保存到 charts 目录";
+                       : L"新谱面 · 按 1–7 或 A S D F J K L 录入音符，Ctrl+S 保存到 charts 目录";
         }
     } else {
         foot = L"从谱面库打开一首谱面，或在谱面选择页点「新建谱面」";
@@ -1264,7 +1328,7 @@ void draw_editor(Ctx& c, const RectF& a) {
             : (foldedEdit
                    ? L"折叠谱只调整显示轨与合并组（节奏 / 原始音级不变） · 点胶囊改显示轨 · 点间隔列及右侧多选 · "
                      L"点行移动选择框并清空多选 · 工具栏合并/拆分 · Ctrl+Z/Y 撤销重做 · Ctrl+S 保存 · 空格 播放/暂停"
-                   : L"1–7 插入 · ↑↓ 选行 · ←→ 换列 · 点数值格输入（Enter 确认 / Esc 取消） · "
+                   : L"1–7 / ASDFJKL 插入 · ↑↓ 选行 · ←→ 换列 · 点数值格输入（Enter 确认 / Esc 取消） · "
                      L"+/− 调整（Shift 1ms / Ctrl 100ms） · Del 删除 · Ctrl+Z/Y 撤销重做 · "
                      L"Ctrl+S 保存 · 空格 播放/暂停 · 拖动进度条定位 · "
                      L"点 BPM / 步进可直接修改 · Q 量化 · R 还原 · F2 按键记录");
@@ -1272,7 +1336,7 @@ void draw_editor(Ctx& c, const RectF& a) {
               10.5f, 400, pal::inkDim, 0, true);
     const std::wstring midiTip =
         L"相较于软件自带的谱面编辑，我们更推荐您使用其他软件制作 MIDI 文件然后进行一键导入，"
-        L"MIDI 文件内需只有 C4 区域的白键才可进行导入。";
+        L"MIDI 文件内需只有 C4 或 C5 其中一个区域的白键才可进行导入。";
     draw_text(g, c.family, midiTip, RectF(a.X + 2.0f, hintY + 20.0f, a.Width - 4.0f, 16.0f),
               10.0f, 400, pal::inkDim, 0, true);
 }
@@ -1295,18 +1359,26 @@ void setting_row(Ctx& c, float ix, float iw, float y, float h,
     divider(c, ix, ix + iw, y + h - 1.0f);
 }
 
+// 设置-高级「版本与状态」卡：整卡可点击（登记 kSetUpdateCard）。
+// 有新版时整卡跳转下载页；其余状态点击由外壳触发一次后台检查。
 void draw_about_box(Ctx& c, float ix, float y, float iw, const std::wstring& heading,
+                    const std::wstring& status, const Color& status_col, int status_weight,
                     const std::wstring& line1, const std::wstring& line2, const std::wstring& line3) {
-    const RectF r(ix, y, iw, 104.0f);
-    round_fill(c.g, r, 12.0f, pal::softBg);
+    const RectF r(ix, y, iw, 122.0f);
+    const bool hov = hovered(c, ids::kSetUpdateCard);
+    round_fill(c.g, r, 12.0f, hov ? pal::accentSoft : pal::softBg);
+    round_stroke(c.g, r, 12.0f, hov ? pal::accent : pal::border, 1.0f);
     draw_text(c.g, c.family, heading, RectF(ix + 16.0f, y + 10.0f, iw - 32.0f, 20.0f),
               12.0f, 600, pal::ink, 0);
-    draw_text(c.g, c.family, line1, RectF(ix + 16.0f, y + 32.0f, iw - 32.0f, 18.0f),
+    draw_text(c.g, c.family, status, RectF(ix + 16.0f, y + 32.0f, iw - 32.0f, 20.0f),
+              11.5f, status_weight, status_col, 0, true);
+    draw_text(c.g, c.family, line1, RectF(ix + 16.0f, y + 56.0f, iw - 32.0f, 18.0f),
               11.5f, 400, pal::inkSecond, 0, true);
-    draw_text(c.g, c.family, line2, RectF(ix + 16.0f, y + 52.0f, iw - 32.0f, 18.0f),
+    draw_text(c.g, c.family, line2, RectF(ix + 16.0f, y + 76.0f, iw - 32.0f, 18.0f),
               11.5f, 400, pal::inkSecond, 0, true);
-    draw_text(c.g, c.family, line3, RectF(ix + 16.0f, y + 72.0f, iw - 32.0f, 18.0f),
+    draw_text(c.g, c.family, line3, RectF(ix + 16.0f, y + 96.0f, iw - 32.0f, 18.0f),
               11.5f, 400, pal::inkDim, 0, true);
+    c.hits.push_back({ids::kSetUpdateCard, r});
 }
 
 void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
@@ -1405,11 +1477,11 @@ void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
     std::wstring authSub;
     if (ackValid) {
         authSub = L"已授权（" + s.consent.date + L" · v" + s.consent.version +
-                  L"）；折叠谱按键映射与自动弹奏均已解锁。";
+                  L"）；折叠谱、自定义键位与自动弹奏均已解锁。";
     } else if (s.consent.granted) {
         authSub = L"授权已失效（版本或告知文案已更新），需重新阅读告知并授权。";
     } else {
-        authSub = L"使用自动弹奏或折叠谱跟弹前必须授权；未授权时折叠键无法转换为原谱按键。";
+        authSub = L"自动弹奏、折叠谱或改键位前必须授权；未授权时折叠键与自定义键不拦截转发。";
     }
     setting_row(c, ix, iw, y, 56.0f, L"风险告知授权", authSub, 150.0f);
     if (ackValid) {
@@ -1585,6 +1657,15 @@ void draw_settings_advanced(Ctx& c, float ix, float iw, float y) {
            L"打开目录", style_secondary(), 12.0f);
     y += 62.0f;
 
+    setting_row(c, ix, iw, y, 74.0f, L"格式转换",
+                L"把 .xbgd 逆向导出为 MIDI（C4 白键 · 单轨 SMF）或 JSON（bugu-tunes 兼容 sheet）；只读谱面，不改动原谱。",
+                150.0f);
+    button(c, ids::kSetConvertMidi, RectF(ix + iw - 116.0f, y + 7.0f, 116.0f, 28.0f),
+           L"转为 MIDI", style_secondary(), 11.5f);
+    button(c, ids::kSetConvertJson, RectF(ix + iw - 116.0f, y + 39.0f, 116.0f, 28.0f),
+           L"转为 JSON", style_secondary(), 11.5f);
+    y += 74.0f;
+
     setting_row(c, ix, iw, y, 62.0f, L"运行日志",
                 L"校准与跟弹运行记录：" + logPath + L"；尚未生成时会提示。", 122.0f);
     button(c, ids::kSetOpenLog, RectF(ix + iw - 96.0f, y + 14.0f, 96.0f, 34.0f),
@@ -1601,13 +1682,38 @@ void draw_settings_advanced(Ctx& c, float ix, float iw, float y) {
     const bool ackValid = studio::consent_valid(s.consent);
     const std::wstring ack = !s.consent.granted ? L"未授权"
                              : (ackValid ? L"有效（" + s.consent.date + L"）" : L"已失效（需重读告知）");
-    draw_about_box(c, ix, y, iw, L"版本与状态",
-                   L"xbgd-studio v" + studio::kAppVersion + L" · 告知文案 " + studio::kRiskDocHash,
+    std::wstring status;
+    Color status_col = pal::inkDim;
+    int status_weight = 500;
+    switch (c.m.update_state) {
+    case UpdateState::Checking:
+        status = L"正在检查版本状态…";
+        status_col = pal::inkSecond;
+        break;
+    case UpdateState::Available:
+        status = L"有新版本更新（点此跳转）";
+        status_col = pal::accentText;
+        status_weight = 600;
+        break;
+    case UpdateState::Latest:
+        status = L"当前已是最新版（点此重新检查）";
+        status_col = pal::success;
+        break;
+    case UpdateState::Failed:
+        status = L"检查更新失败（点此重试）";
+        status_col = pal::warning;
+        break;
+    default:
+        status = L"点击检查版本状态";
+        break;
+    }
+    draw_about_box(c, ix, y, iw, L"版本与状态", status, status_col, status_weight,
+                   L"布谷音盒（BuguBox）v" + studio::kAppVersion + L" · 告知文案 " + studio::kRiskDocHash,
                    L"自动弹奏授权：" + ack + L" · 跟弹层从 settings.ini 读取同一套设置与键位。",
                    L"配置：" + iniPath);
 }
 
-// ---------------------------------------------------------------- 设置：赞助
+// ---------------------------------------------------------------- 设置：赞助与鸣谢
 void draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
     Graphics& g = c.g;
 
@@ -1640,32 +1746,168 @@ void draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
            L"B站主页", style_secondary(), 12.5f, 8.0f);
     button(c, ids::kSetSponsorGithub, RectF(ix + 132.0f, y + 72.0f, 118.0f, 34.0f),
            L"GitHub主页", style_secondary(), 12.5f, 8.0f);
+    y += 120.0f + 18.0f;
+
+    // 鸣谢
+    draw_text(g, c.family,
+              L"在此感谢《布谷小调》的开发者@B站翊小久，以及所有的谱面创作者们",
+              RectF(ix + 4.0f, y, iw - 8.0f, 24.0f), 12.5f, 600, pal::ink, 0, true);
+}
+
+// 改键捕获目标显示名：普通绑定项用 binding_name，键组槽位（编码 >= kKeyCaptureHorizBase）用组名
+std::wstring key_capture_name(int cap) {
+    if (cap >= kKeyCaptureHorizBase) {
+        const int flat = cap - kKeyCaptureHorizBase;
+        return group_binding_name(flat / keys::MaxGroupKeys);
+    }
+    return binding_name(cap);
 }
 
 // ---------------------------------------------------------------- 设置：按键绑定
-// 所有跟弹层会监听的按键都在这里改：7 个轨道键 + 播放/暂停 / 重新对齐 / 手动对齐 / 退出。
-// 点击右侧按键块进入捕获态（外壳把下一次 WM_KEYDOWN 交给 bind_key 校验）。
+// 所有跟弹层会监听的按键都在这里改：7 个轨道键合并为一张「游戏键位设置」入口卡，
+// 点开进入详情（7 条轨道键逐个改绑）；其余动作键（播放/暂停 / 重新对齐 / 手动对齐 / 退出）
+// 留在列表里。下方「2K / 1K 按键绑定」为折叠谱的显示轨配键组：2K（横向与竖向通用）F 轨 / J 轨
+// 各 1–4 键（默认 F D S A / J K L ;），1K 单轨 1–8 键（默认 F D S A J K L ;）；
+// 折叠谱面下按组内任意键都判定为该轨。点击键块进入捕获态（外壳把下一次
+// WM_KEYDOWN 交给 bind_key / group_bind_key 校验），键块右侧 × 移除，满员后不可再添加。
 void draw_settings_keys(Ctx& c, float ix, float iw, float y) {
-    for (int i = 0; i < keys::Count; ++i) {
+    auto draw_row = [&](int i, float ry) {
         const float rh = 44.0f;
         const bool cap = (c.capturing == i);
         if (cap)
-            round_fill(c.g, RectF(ix - 10.0f, y + 2.0f, iw + 20.0f, rh - 4.0f), 9.0f,
+            round_fill(c.g, RectF(ix - 10.0f, ry + 2.0f, iw + 20.0f, rh - 4.0f), 9.0f,
                        pal::accentSoft);
-        draw_text(c.g, c.family, binding_name(i), RectF(ix + (cap ? 6.0f : 0.0f), y, iw - 150.0f, rh),
+        draw_text(c.g, c.family, binding_name(i), RectF(ix + (cap ? 6.0f : 0.0f), ry, iw - 150.0f, rh),
                   13.0f, cap ? 600 : 500, cap ? pal::accentText : pal::ink, 0, true);
         const std::wstring id = ids::kKeyBindPrefix + std::to_wstring(i);
-        const RectF br(ix + iw - 112.0f, y + 6.0f, 112.0f, 32.0f);
+        const RectF br(ix + iw - 112.0f, ry + 6.0f, 112.0f, 32.0f);
         button(c, id, br, cap ? L"按下新按键…" : key_label(c.m.keys.get(i)),
                cap ? style_soft() : style_secondary(), 12.5f, 8.0f);
-        divider(c, ix, ix + iw, y + rh - 1.0f);
-        y += rh;
+        divider(c, ix, ix + iw, ry + rh - 1.0f);
+    };
+
+    auto draw_group_row = [&](int g, float ry) {
+        const float rh = 46.0f;
+        const int n = c.m.keys.group_count(g);
+        const int maxK = c.m.keys.group_max_keys(g);
+        const float chipH = 30.0f, chipGap = 6.0f, delW = 20.0f, addW = 78.0f;
+        float widths[keys::MaxGroupKeys] = {};
+        float total = 0.0f;
+        for (int s = 0; s < n; ++s) {
+            const std::wstring lbl = key_label(c.m.keys.group_key(g, s));
+            widths[s] = std::max(44.0f, text_w(c.g, c.family, lbl, 12.5f, 600) + 20.0f +
+                                           (n > 1 ? delW : 0.0f));
+            total += widths[s] + (s ? chipGap : 0.0f);
+        }
+        const bool canAdd = n < maxK;
+        total += chipGap + addW;   // 未满显示「＋ 添加」，已满用同宽占位提示，列对齐不跳
+        float x = ix + iw - total;
+        const float cy = ry + rh * 0.5f;
+        draw_text(c.g, c.family, group_binding_name(g),
+                  RectF(ix, ry, std::max(40.0f, x - ix - 10.0f), rh), 12.5f, 500, pal::ink, 0, true);
+        for (int s = 0; s < n; ++s) {
+            const int flat = g * keys::MaxGroupKeys + s;
+            const bool capNow = (c.capturing == kKeyCaptureHorizBase + flat);
+            const std::wstring kid = ids::kHorizKeyPrefix + std::to_wstring(flat);
+            const RectF r(x, cy - chipH * 0.5f, widths[s], chipH);
+            const bool hov = hovered(c, kid);
+            round_fill(c.g, r, 8.0f, capNow ? pal::accentSoft : (hov ? pal::softHover : pal::white));
+            round_stroke(c.g, r, 8.0f, capNow ? pal::accent : pal::border, 1.0f);
+            draw_text(c.g, c.family, capNow ? L"…" : key_label(c.m.keys.group_key(g, s)),
+                      RectF(x, r.Y, widths[s] - (n > 1 ? delW : 0.0f), chipH), 12.5f, 600,
+                      capNow ? pal::accentText : pal::ink, 1, false);
+            c.hits.push_back({kid, r});
+            if (n > 1) {
+                // 右侧 × 移除区（比键块后登记，命中时优先于改键）
+                const std::wstring did = ids::kHorizDelPrefix + std::to_wstring(flat);
+                const RectF dr(x + widths[s] - delW, r.Y, delW, chipH);
+                const bool dhov = hovered(c, did);
+                draw_icon(c.g, Icon::Close,
+                          RectF(dr.X + 4.0f, dr.Y + (chipH - 12.0f) * 0.5f, 12.0f, 12.0f),
+                          dhov ? pal::danger : pal::inkDim, 1.5f);
+                c.hits.push_back({did, dr});
+            }
+            x += widths[s] + chipGap;
+        }
+        if (canAdd) {
+            const bool capNow = (c.capturing == kKeyCaptureHorizBase + g * keys::MaxGroupKeys + n);
+            const std::wstring aid = ids::kHorizAddPrefix + std::to_wstring(g);
+            const RectF ar(x, cy - chipH * 0.5f, addW, chipH);
+            const bool hov = hovered(c, aid);
+            round_fill(c.g, ar, 8.0f, capNow ? pal::accentSoft : (hov ? pal::softHover : pal::softBg));
+            round_stroke(c.g, ar, 8.0f, capNow ? pal::accent : pal::border, 1.0f);
+            draw_text(c.g, c.family, capNow ? L"请按键…" : L"＋ 添加",
+                      RectF(ar.X, ar.Y, ar.Width, ar.Height), 11.5f, 600,
+                      capNow ? pal::accentText : pal::inkSecond, 1, true);
+            c.hits.push_back({aid, ar});
+        } else {
+            draw_text(c.g, c.family, L"已满 " + std::to_wstring(maxK) + L" 键",
+                      RectF(x, cy - 12.0f, addW, 24.0f), 10.5f, 500, pal::inkDim, 1, false);
+        }
+        divider(c, ix, ix + iw, ry + rh - 1.0f);
+    };
+
+    if (c.m.settings_keys_detail) {
+        // 详情页：返回按钮 + 7 条轨道键
+        button(c, ids::kSetKeysBack, RectF(ix, y, 96.0f, 32.0f), L"← 返回",
+               style_secondary(), 12.0f, 8.0f);
+        draw_text(c.g, c.family, L"游戏键位设置",
+                  RectF(ix + 112.0f, y + 2.0f, iw - 112.0f, 28.0f), 13.5f, 600, pal::ink, 0, true);
+        y += 42.0f;
+        for (int i = 0; i < keys::LaneCount; ++i) {
+            draw_row(i, y);
+            y += 44.0f;
+        }
+    } else {
+        // 入口卡：整卡可点，显示当前 7 个轨道键
+        const float rh = 60.0f;
+        const RectF r(ix, y, iw, rh);
+        const bool hov = hovered(c, ids::kSetKeysCard);
+        round_fill(c.g, r, 12.0f, hov ? pal::accentSoft : pal::softBg);
+        round_stroke(c.g, r, 12.0f, hov ? pal::accent : pal::border, 1.0f);
+        draw_text(c.g, c.family, L"游戏键位设置",
+                  RectF(ix + 16.0f, y + 9.0f, iw - 80.0f, 22.0f), 13.5f, 600, pal::ink, 0, true);
+        std::wstring cur = L"轨道 1–7 · 当前：";
+        for (int i = 0; i < keys::LaneCount; ++i) {
+            if (i) cur += L" / ";
+            cur += key_label(c.m.keys.get(i));
+        }
+        if (!studio::consent_valid(c.m.settings.consent)) cur += L" · 更改需先完成风险告知授权";
+        draw_text(c.g, c.family, cur, RectF(ix + 16.0f, y + 33.0f, iw - 80.0f, 18.0f),
+                  11.5f, 400, pal::inkDim, 0, true);
+        draw_icon(c.g, Icon::ChevronRight, RectF(ix + iw - 34.0f, y + rh * 0.5f - 9.0f, 18.0f, 18.0f),
+                  pal::inkDim, 1.8f);
+        c.hits.push_back({ids::kSetKeysCard, r});
+        y += rh + 10.0f;
+        for (int i = keys::LaneCount; i < keys::Count; ++i) {
+            draw_row(i, y);
+            y += 44.0f;
+        }
+        // 键组：2K（横向 / 竖向通用）F 轨 / J 轨各最多 4 键，1K 单轨最多 8 键
+        y += 6.0f;
+        const wchar_t* grpHead = L"2K / 1K 按键绑定";
+        draw_text(c.g, c.family, grpHead,
+                  RectF(ix, y, 140.0f, 24.0f), 12.5f, 600, pal::ink, 0, true);
+        const float tw = text_w(c.g, c.family, grpHead, 12.5f, 600);
+        draw_text(c.g, c.family,
+                  L"2K（横向 / 竖向）与 1K 谱面下组内任意键都判定为该轨 · 2K 每组最多 4 键，1K 最多 8 键",
+                  RectF(ix + tw + 12.0f, y, std::max(0.0f, iw - tw - 12.0f), 24.0f),
+                  10.5f, 400, pal::inkDim, 0, true);
+        y += 26.0f;
+        for (int g = 0; g < keys::GroupCount; ++g) {
+            draw_group_row(g, y);
+            y += 46.0f;
+        }
     }
     y += 8.0f;
     if (c.capturing >= 0) {
         draw_text(c.g, c.family,
-                  L"正在为「" + binding_name(c.capturing) + L"」改键：按下新按键，Esc 取消",
+                  L"正在为「" + key_capture_name(c.capturing) + L"」改键：按下新按键，Esc 取消",
                   RectF(ix, y + 2.0f, iw - 130.0f, 28.0f), 11.5f, 600, pal::accentText, 0, true);
+    } else if (c.m.settings_keys_detail) {
+        draw_text(c.g, c.family,
+                  L"点击按键块改绑：游戏固定 A S D F J K L，改绑后按新键即向游戏发送该轨固定键（轨道 1 改 Z → 按 Z 发 A）；改动即时保存，Esc 取消",
+                  RectF(ix, y + 2.0f, iw - 130.0f, 28.0f), 11.0f, 400, pal::inkDim, 0, true);
     } else {
         draw_text(c.g, c.family,
                   L"改动即时保存到 settings.ini；启动先对齐，按「播放 / 暂停」键开始滚动；Esc 取消改键。",
@@ -1683,7 +1925,7 @@ void draw_settings(Ctx& c, const RectF& a) {
     round_fill(g, navR, 14.0f, pal::card);
     round_stroke(g, navR, 14.0f, pal::border, 1.0f);
 
-    const wchar_t* tabs[kSettingsTabCount] = {L"玩法与判定", L"按键绑定", L"赞助",
+    const wchar_t* tabs[kSettingsTabCount] = {L"玩法与判定", L"按键绑定", L"赞助与鸣谢",
                                               L"目标窗口与对齐", L"高级"};
     for (int i = 0; i < kSettingsTabCount; ++i) {
         const std::wstring id = ids::kSetTabPrefix + std::to_wstring(i);
@@ -1709,10 +1951,10 @@ void draw_settings(Ctx& c, const RectF& a) {
 
     const wchar_t* descs[kSettingsTabCount] = {
         L"演奏悬浮层的判定档位、偏移与显示开关；改动即时保存，下次开始跟弹生效。",
-        L"轨道键与播放/暂停、重新对齐、手动对齐、退出都可改绑；同一个按键不能绑定两个动作，冲突会被拒绝。",
-        L"赞助完全自愿，不影响任何功能；外链用系统默认浏览器打开。",
+        L"轨道键改绑=按新键发游戏固定键 A–L（属截获输入，须先完成风险告知授权）；另有 4 个动作键与 2K / 1K 键组。",
+        L"赞助完全自愿，不影响任何功能；外链用系统默认浏览器打开。也在此鸣谢《布谷小调》与所有谱面创作者。",
         L"目标窗口不写死；自动对齐失败时回退设计尺寸，或在跟弹层按「手动对齐」微调按键大小 / 位置 / 间距并保存。",
-        L"编辑页轨道预览、配置与日志入口、恢复默认；生效项以 settings.ini 原子替换写入程序目录。",
+        L"编辑页轨道预览、配置与日志入口、格式转换、恢复默认；生效项以 settings.ini 原子替换写入程序目录。",
     };
     const int tab = std::max(0, std::min(kSettingsTabCount - 1, (int)c.m.settings_tab));
     draw_text(g, c.family, tabs[tab], RectF(ix, card.Y + 20.0f, iw, 24.0f), 16.0f, 600,
@@ -1733,7 +1975,7 @@ void draw_settings(Ctx& c, const RectF& a) {
 
 // ---------------------------------------------------------------- 导入失败清单
 
-// 按字符折行（只折行不绘制），返回各行文本（与 wrapped_text 共用同一份缓存实现）
+// 按字符折行（只折行不绘制），返回各行文本（与详情卡说明共用 wrap_text_cached）
 std::vector<std::wstring> wrap_lines(Graphics& g, FontFamily& fam, const std::wstring& s, float px,
                                      int weight, float w, int max_lines) {
     return wrap_text_cached(g, fam, s, px, weight, w, max_lines);
@@ -1907,7 +2149,7 @@ void draw_fold_panel(Ctx& c) {
     SolidBrush dim(Color(132, 15, 21, 35));
     g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
 
-    const float w = std::min(580.0f, (float)c.W - 64.0f);
+    const float w = std::min(620.0f, (float)c.W - 64.0f);
     const float cardH = 230.0f;
     const float x = ((float)c.W - w) * 0.5f;
     const float y = ((float)c.H - cardH) * 0.5f;
@@ -1924,23 +2166,30 @@ void draw_fold_panel(Ctx& c) {
               10.5f, 400, pal::inkDim, 2);
 
     const bool folded = c.m.editor_is_folded();
+    const bool horiz = c.m.editor_fold_horizontal();
     const std::wstring status = folded
-        ? (L"当前：折叠谱 · " + std::to_wstring(c.m.editor_fold_keys()) + L" 键")
+        ? (horiz ? std::wstring(L"当前：折叠谱 · 横向2K")
+                 : L"当前：折叠谱 · " + std::to_wstring(c.m.editor_fold_keys()) + L" 键")
         : L"当前：普通 7 键谱";
     draw_text(g, c.family, status, RectF(ix, y + 50.0f, iw, 20.0f), 12.0f, 600,
               folded ? pal::accentText : pal::inkSecond, 0, true);
     draw_text(g, c.family,
-              folded ? L"折叠谱只微调折叠布局：改显示轨 / 合并长按，节奏与原始音级不变；改节奏请到 7 键原谱。"
-                     : L"复制新谱（原名-Nk）并保存，原谱不动；按按键频率生成 交互 / 楼梯 / 纵连 / 散键。",
+              folded ? (horiz ? L"横向2K：左侧两键竖排、音符从右向左横向滚动；可改显示轨 / 合并长按，节奏与原始音级不变。"
+                              : L"折叠谱只微调折叠布局：改显示轨 / 合并长按，节奏与原始音级不变；改节奏请到 7 键原谱。")
+                     : L"复制新谱（原名-Nk）并保存，原谱不动；按按键频率生成 交互 / 楼梯 / 纵连 / 散键；横向2K 为横移 2 键谱。",
               RectF(ix, y + 72.0f, iw, 20.0f), 11.0f, 400, pal::inkSecond, 0, true);
 
-    draw_text(g, c.family, L"转换为折叠谱（选键数）", RectF(ix, y + 100.0f, iw, 20.0f), 12.0f, 600, pal::ink, 0);
-    const int keys[6] = {1, 2, 3, 4, 5, 6};
-    const float kw = (iw - 5.0f * 7.0f) / 6.0f;
-    for (int i = 0; i < 6; ++i) {
-        const RectF r(ix + i * (kw + 7.0f), y + 124.0f, kw, 36.0f);
-        const std::wstring id = ids::kFoldKeysPrefix + std::to_wstring(keys[i]);
-        const bool sel = c.m.fold_panel_keys == keys[i];
+    draw_text(g, c.family, L"转换为折叠谱（选键数 / 横向2K）", RectF(ix, y + 100.0f, iw, 20.0f),
+              12.0f, 600, pal::ink, 0);
+    const wchar_t* labels[7] = {L"1 键", L"2 键", L"3 键", L"4 键", L"5 键", L"6 键", L"横向2K"};
+    const float kw = (iw - 6.0f * 6.0f) / 7.0f;
+    for (int i = 0; i < 7; ++i) {
+        const RectF r(ix + i * (kw + 6.0f), y + 124.0f, kw, 36.0f);
+        const bool is_horiz = (i == 6);
+        const std::wstring id = is_horiz ? ids::kFoldHoriz2K
+                                         : ids::kFoldKeysPrefix + std::to_wstring(i + 1);
+        const bool sel = is_horiz ? c.m.fold_panel_horiz
+                                  : (!c.m.fold_panel_horiz && c.m.fold_panel_keys == i + 1);
         if (sel) {
             round_fill(g, r, 8.0f, pal::accentSoft);
             round_stroke(g, r, 8.0f, pal::accent, 1.4f);
@@ -1948,7 +2197,7 @@ void draw_fold_panel(Ctx& c) {
             round_fill(g, r, 8.0f, hovered(c, id) ? pal::softHover : pal::fieldBg);
             round_stroke(g, r, 8.0f, pal::border, 1.0f);
         }
-        draw_text(g, c.family, std::to_wstring(keys[i]) + L" 键", r, 12.0f, sel ? 600 : 500,
+        draw_text(g, c.family, labels[i], r, is_horiz ? 11.5f : 12.0f, sel ? 600 : 500,
                   sel ? pal::accentText : pal::inkSecond, 1);
         c.hits.push_back({id, r});
     }
@@ -2223,9 +2472,9 @@ void draw_welcome(Ctx& c) {
 
     round_fill(g, RectF(ix, y + 24.0f, 40.0f, 40.0f), 12.0f, pal::accentSoft);
     draw_icon(g, Icon::Music, RectF(ix + 10.0f, y + 34.0f, 20.0f, 20.0f), pal::accentText, 2.0f);
-    draw_text(g, c.family, L"xbgd-studio",
+    draw_text(g, c.family, L"布谷音盒",
               RectF(ix + 52.0f, y + 22.0f, iw - 52.0f, 28.0f), 19.0f, 700, pal::ink, 0, true);
-    draw_text(g, c.family, L"v" + studio::kAppVersion + L" · 本地谱面练习工具",
+    draw_text(g, c.family, L"BuguBox v" + studio::kAppVersion + L" · 非官方粉丝工具",
               RectF(ix + 52.0f, y + 50.0f, iw - 52.0f, 18.0f), 11.5f, 400, pal::inkDim, 0, true);
     divider(c, ix, ix + iw, y + 78.0f);
 
@@ -2239,7 +2488,7 @@ void draw_welcome(Ctx& c) {
 
     draw_text(g, c.family, L"三步上手", RectF(ix, y + 176.0f, iw, 22.0f), 13.0f, 700, pal::ink, 0);
     const wchar_t* steps[3] = {
-        L"1. 在谱面库导入 .xbgd / MIDI，或选择已有谱面。",
+        L"1. 在谱面库导入 .xbgd / MIDI / JSON，或选择已有谱面。",
         L"2. 进入编辑器改键位、整理音符；多键折叠会生成副本。",
         L"3. 点「开始跟弹」先对齐，再按播放键；自动弹奏需授权。",
     };
@@ -2291,7 +2540,7 @@ void draw_shell(Ctx& c) {
             if (c.m.editor_dirty()) st = L"  ·  未保存修改";
             else if (ed->draft) st = L"  ·  草稿";
             else if (!ed->chart_file.empty()) st = L"  ·  " + ed->chart_file;
-            sub = L"正在编辑：" + ed->title + st + L"；1–7 录入、Ctrl+S 保存";
+            sub = L"正在编辑：" + ed->title + st + L"；1–7 / ASDFJKL 录入、Ctrl+S 保存";
         } else {
             sub = L"尚未选择谱面";
         }

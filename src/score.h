@@ -10,11 +10,12 @@ namespace xg {
 
 constexpr int kLaneCount = 7;
 
-// 单音默认按下时长（微秒）。280ms 左右，足够让游戏识别一次按键，短到不会触发长按。
-constexpr int64_t kTapHoldUs = 280000;
+// 单音（点一下即判定）的按住时长（微秒）：200ms，网格写法里不带 ~ 的音固定用这个值。
+constexpr int64_t kTapHoldUs = 200000;
 
-// 超过此值视为"按住"，渲染成长条，判定上要求持续按住
-constexpr int64_t kLongHoldUs = 300000;
+// 判定分界：按住时长超过此值（> 200ms）视为长音，要求持续按住并渲染成带尾巴的胶囊；
+// 不超过 200ms 的音按下即结算，只画圆点、不画尾巴。
+constexpr int64_t kLongHoldUs = 200000;
 
 struct Note {
     int     lane = 0;   // 0..6，原始音级，对应 1..7 / A S D F J K L（注入用，折叠时不变）
@@ -41,6 +42,7 @@ struct Chart {
                                          // bpm 只记录首段，网格量化不适用于后半段（文件头 tempo: multi）
 
     int     fold_keys = 7;      // 多键折叠键数：7 = 普通谱（未折叠）；1..6 = 折叠谱，显示轨数
+    bool    fold_horizontal = false;  // 仅 fold_keys == 2 有意义：横向2K（键在左侧竖排，音符横向滚动）
     std::vector<std::string> preamble;   // 文件头注释块，原样保留
     std::vector<std::string> meta_extra; // 未识别的头部行，原样保留
     std::vector<Note> notes;             // 按 at 升序
@@ -74,8 +76,9 @@ std::string chart_serialize(const Chart& c);
 bool chart_uses_event_format(const Chart& c);
 
 // 谱面时值精度统一为整毫秒：把 at / hold 四舍五入到 1000us 整（最短 1ms），
-// 若取整把原本不重叠的音符变成了重叠，则顺延起始或裁短前音时长以保持不重叠。
-// 要求 notes 已按 at 升序；原本就重叠的音符保持原有重叠关系。创建 / 导入 / 量化后调用。
+// 若取整把原本不重叠的相邻音变成了重叠，优先裁短前音到后音起点（保住后音起点），
+// 前音不足 1ms 无法裁时才顺延后音起始。要求 notes 已按 at 升序；
+// 原本就重叠的音符保持原有重叠关系。创建 / 导入 / 量化后调用。
 void notes_round_ms(std::vector<Note>& notes);
 
 // 全部音符的 at / hold 是否都能落在网格上（能则可用网格格式保存）
@@ -102,6 +105,8 @@ std::wstring from_u8(const std::string& s);
 bool         file_read_all(const std::wstring& path, std::string& out);
 bool         file_write_all(const std::wstring& path, const std::string& text);
 bool         file_remove(const std::wstring& path);   // 删除单个文件；不存在 / 占用均返回 false
+bool         file_exists(const std::wstring& path);   // 文件或目录是否存在（GetFileAttributesW）
+bool         ensure_directory(const std::wstring& path);   // 目录不存在则创建（父目录需已存在）
 
 // 显示用
 const char* lane_key(int lane);        // "A".."L"

@@ -96,7 +96,7 @@ inline bool note_speed_input_shape_ok(const std::wstring& s) {
 struct PreviewNote {
     int lane   = 0;      // 0..6 → 1..7 / A S D F J K L
     int at_ms  = 0;      // 起始 ms
-    int hold_ms = 280;   // 按下 ms
+    int hold_ms = 200;   // 按下 ms
     int gap_ms = 240;    // 间隔 ms
 };
 
@@ -110,6 +110,7 @@ struct ChartSummary {
     int  duration_sec = 0;   // ceil((lead + 最后一个音结束) / 1s)
     int  note_count  = 0;
     int  fold_keys   = 7;     // 7 = 普通谱；1..6 = 多键折叠谱
+    bool fold_horizontal = false;  // 仅 fold_keys==2：横向2K（左侧两键竖排、音符横向滚动）
     bool builtin     = false;
     bool favorite    = false;   // 已收藏（持久化到程序目录 favorites.txt，普通谱与折叠谱均可）
     chart_rating::Grade rating = chart_rating::Grade::None;   // 最佳评分（ratings.txt，按文件主干记）
@@ -118,7 +119,22 @@ struct ChartSummary {
     int  accent      = 0;       // 缩略图/强调色索引（7 轨配色）
     std::vector<std::wstring> tags;
     std::vector<PreviewNote> preview_notes;
+    // 外部 JSON 谱面自带的标注（来自生成谱面的注释；MIDI / 普通 .xbgd 为空，界面不显示）
+    std::wstring subtitle;      // 歌曲出处（JSON subtitle）
+    std::wstring author;        // 谱面创作者昵称（JSON author）
+    std::wstring instrument;    // 乐器原始值 recorder / guitar（空 = 未标注）
+    std::wstring notes_text;    // 改编说明（JSON notes，已折成单行）
+    int  difficulty  = 0;       // 0 = 未标注；1 入门 / 2 进阶 / 3 挑战
 };
+
+// 元信息展示名：乐器（recorder→竖笛、guitar→吉他，其他原样）；难度（1 入门 / 2 进阶 / 3 挑战）
+std::wstring instrument_label(const std::wstring& raw);
+std::wstring difficulty_label(int difficulty);
+
+// 读取并解析单个 .xbgd（不写入曲库），同时给出库摘要（含 JSON 注释里的标注）；
+// 供设置-高级的格式转换读取谱面与元信息。失败返回 false 并填 err。
+bool load_chart_with_summary(const std::wstring& abs_path, xg::Chart& chart, ChartSummary& summary,
+                             std::wstring& err);
 
 // 编谱器的一次可撤销操作（差分，不存全量快照；Load/SetMeta 存操作前后的整谱）
 struct EditorEdit {
@@ -137,6 +153,8 @@ struct EditorEdit {
     // SetMeta 改 BPM 时 imported_raw_ 的前后快照（仅 bpm 变化时携带）
     std::vector<xg::Note> raw_before, raw_after;
     bool     has_raw_before = false, has_raw_after = false;
+    int      raw_step_before = 8, raw_step_after = 8;            // 快照对应的步进
+    bool     raw_event_before = false, raw_event_after = false;  // 快照对应的写法（网格 / 事件）
     bool     scale_meta = false;  // true = SetMeta 携带整谱/原始快照，走整谱还原
 };
 
@@ -200,6 +218,14 @@ constexpr int PlayPause   = 7;
 constexpr int Realign     = 8;
 constexpr int ManualAlign = 9;    // 识别失败时进入手动兜底（键帽大小/位置/间距）
 constexpr int Exit        = 10;
+constexpr int HorizLaneCount = 2; // 2K 两条显示轨（0 = F 轨，1 = J 轨），横向 / 竖向 2K 通用
+constexpr int HorizMaxKeys   = 4; // 2K 每条显示轨最多绑定 4 个按键（含主键）
+constexpr int OneMaxKeys     = 8; // 1K 单轨按键组最多绑定 8 个按键
+constexpr int GroupCount     = 3; // 键组总数：0 = 2K F 轨，1 = 2K J 轨，2 = 1K 单轨
+constexpr int Group2KF       = 0;
+constexpr int Group2KJ       = 1;
+constexpr int Group1K        = 2;
+constexpr int MaxGroupKeys   = 8; // 键组最大槽位数（= OneMaxKeys）
 constexpr int kEsc   = 0x1B;
 constexpr int kSpace = 0x20;
 constexpr int kLeft  = 0x25, kUp = 0x26, kRight = 0x27, kDown = 0x28;
@@ -208,6 +234,24 @@ constexpr int kF2    = kF1 + 1;   // 编辑页：按键记录开关
 constexpr int kF5    = kF1 + 4;
 constexpr int kF6    = kF1 + 5;
 constexpr int kF9    = kF1 + 8;
+constexpr int kNumpad1 = 0x61, kNumpad7 = 0x67;  // 小键盘 1..7（谱面编辑 / 按键记录同样可录入）
+// 游戏内固定轨道键（A S D F J K L → 原始音级 0..6）：游戏不能改键。
+// 设置页改绑的 lane[] 只是玩家要按的键；向游戏发送/注入时一律用对应的固定游戏键
+// （例：轨道 1 改为 Z → 玩家按 Z，游戏收到 A）。
+constexpr int kGameLaneKeys[LaneCount] = {'A', 'S', 'D', 'F', 'J', 'K', 'L'};
+// 常见符号键（US 101 键盘 OEM 键，VK 码随键盘布局定义但键位物理位置一致）。
+// 口令（ini / 命令行 token）用大写英文名，界面显示用符号本身；key_from_token 同时接受符号字符与英文名。
+constexpr int kSemicolon = 0xBA;  // ;:  —— 横向2K J 轨默认第 4 键
+constexpr int kEquals    = 0xBB;  // =+
+constexpr int kComma     = 0xBC;  // ,<
+constexpr int kMinus     = 0xBD;  // -_
+constexpr int kPeriod    = 0xBE;  // .>
+constexpr int kSlash     = 0xBF;  // /?
+constexpr int kBacktick  = 0xC0;  // `~
+constexpr int kLBracket  = 0xDB;  // [{
+constexpr int kBackslash = 0xDC;  // \|
+constexpr int kRBracket  = 0xDD;  // ]}
+constexpr int kQuote     = 0xDE;  // '"
 } // namespace keys
 
 struct KeyBindings {
@@ -216,17 +260,44 @@ struct KeyBindings {
     int realign      = keys::kF5;      // 重新对齐
     int manual_align = keys::kF6;      // 手动对齐（失败兜底：调按键大小 / 位置 / 间距并保存）
     int exit         = keys::kF9;      // 退出（Esc 仍只在对齐前退出，且不可改绑）
+    // 键组：2K 谱面（横向 / 竖向）用组 0/1（F 轨 / J 轨），1K 谱面用组 2（单轨）。
+    // 组内 1..max 个键顺序紧排，0 表示空槽；按组内任意键都判定为该显示轨的按下。
+    // 默认 2K：F/D/S/A 与 J/K/L/;；1K：F/D/S/A/J/K/L/;（8 键）。
+    // 1K 组与 2K 两组允许重叠（1K 谱面只用 1K 组，2K 谱面只用 2K 两组，互不同时生效）；
+    // 两组 2K 之间不可重复；与 7 键 lane[] 重叠是设计使然。
+    int horiz[keys::HorizLaneCount][keys::HorizMaxKeys] = {
+        {'F', 'D', 'S', 'A'},
+        {'J', 'K', 'L', keys::kSemicolon},
+    };
+    int one[keys::OneMaxKeys] = {'F', 'D', 'S', 'A', 'J', 'K', 'L', keys::kSemicolon};
 
     int  get(int idx) const;
     void set(int idx, int vk);
+    int  horiz_count(int group) const;    // 2K 组 0/1 已绑按键数（1..4；越界返回 0）
+    int  group_max_keys(int group) const; // 该组上限：2K 为 4，1K 为 8；越界返回 0
+    int  group_count(int group) const;    // 键组 g 已绑按键数（1..max；越界返回 0）
+    int  group_key(int group, int slot) const;  // 键组 g 槽位 slot 的 vk；越界返回 0
+    void group_set(int group, int slot, int vk); // 写槽位（slot < group_max_keys）
 };
 
-bool key_supported(int vk);                     // 允许改绑：A–Z / 0–9 / 空格 / 方向键 / F1–F12
-std::wstring key_token(int vk);                 // ini 与命令行 token：A / SPACE / UP / F5
-int key_from_token(const std::wstring& token);  // 反解；0 = 不认识
-std::wstring key_label(int vk);                 // 界面显示：A / 空格 / ↑ / F5
+bool key_supported(int vk);                     // 允许改绑：A–Z / 0–9 / 空格 / 方向键 / F1–F12 / 符号键 ; = , - . / ` [ \ ] '
+std::wstring key_token(int vk);                 // ini 与命令行 token：A / SPACE / SEMICOLON / COMMA / UP / F5
+int key_from_token(const std::wstring& token);  // 反解（符号字符或英文名均可）；0 = 不认识
+std::wstring key_label(int vk);                 // 界面显示：A / ; / , / 空格 / ↑ / F5
+// 谱面编辑 / 按键记录：物理键 → 轨道 0..6（数字 1–7、小键盘 1–7、字母 A S D F J K L）；其它返回 -1
+int editor_key_lane(int vk);
 std::wstring binding_name(int idx);             // 「轨道 1 · do」「播放 / 暂停」…
-bool key_bindings_valid(const KeyBindings& kb); // 全部受支持且无重复
+// 键组名：0「2K 按键绑定 F」/ 1「2K 按键绑定 J」/ 2「1K 按键绑定」
+std::wstring group_binding_name(int group);
+// 在三个键组里查 vk：返回组下标（0/1/2），*slot 写槽位；不在任何组里返回 -1
+int group_find_key(const KeyBindings& kb, int vk, int* slot = nullptr);
+bool key_bindings_valid(const KeyBindings& kb); // 全部受支持且无冲突（含三个键组）
+// 改键映射（游戏内固定 A S D F J K L）：玩家按 vk 命中某轨自定义轨道键时，
+// 返回该轨下标并在 *fixed_vk 写应向游戏发送的固定键；默认键（无需拦截）或未命中返回 -1。
+int remap_lane_for_key(const KeyBindings& kb, int vk, int* fixed_vk = nullptr);
+// 是否有任一轨道键偏离游戏固定键 A S D F J K L。true = 跟弹时会拦截自定义键并转发固定键
+// （属于截获按键输入，需先完成风险告知授权）；false = 全默认键位，直接透传使用键盘原生输入。
+bool lane_remap_custom(const KeyBindings& kb);
 
 // 手动对齐档案（保存到 settings.ini [align]）：键帽大小 / 位置 / 间距，客户区像素坐标。
 // client_w/client_h 是校准时游戏客户区尺寸；换分辨率/h 变化时按高度比例缩放并水平居中。
@@ -240,10 +311,11 @@ struct ManualAlign {
 };
 bool manual_align_valid(const ManualAlign& ma);
 
-// 导入谱面（.xbgd / .mid / .midi）的结果；失败时 report 带可定位到音符与时刻的错误清单。
+// 导入谱面（.xbgd / .mid / .midi / .json）的结果；失败时 report 带可定位到音符与时刻的错误清单。
 struct ImportOutcome {
     bool         ok = false;
     bool         midi = false;          // 源文件是 MIDI
+    bool         json_chart = false;    // 源文件是外部 JSON 谱面
     bool         existed = false;       // 曲库已有同一文件（.xbgd 同路径 / 内容相同）
     bool         multi_tempo = false;   // MIDI 含多段变速：成功时 report 带警告提示（非失败）
     std::wstring title;
@@ -256,13 +328,22 @@ struct ImportOutcome {
         bool         visible = false;
         std::wstring title;             // "无法导入 MIDI" / "无法导入谱面"
         std::wstring head;              // 首条原因（含音符序号 / 时间）
-        std::wstring code;              // E_BLACK / E_RANGE / E_HANG / E_EMPTY / E_NOHEAD / 空
+        std::wstring code;              // E_MIXED / E_BLACK / E_RANGE / E_HANG / E_CHORD / E_EMPTY / E_NOHEAD / 空
         std::wstring source;            // 源文件名
         std::vector<std::wstring> rows; // 界面列出的前 10 条（序号 · 时间 · 音名 · 原因）
         int          total = 0;         // 违规音符总数
         std::wstring report_all;        // 「复制清单」全文（全部违规音）
         bool         copied = false;    // 本次已点「复制清单」
     } report;
+};
+
+// 版本检查状态（后台线程请求 GitHub Releases，结果经 WM_APP + 2 写回模型）
+enum class UpdateState {
+    Unknown,    // 尚未完成首次检查
+    Checking,   // 后台检查进行中
+    Latest,     // 当前已是最新版
+    Available,  // 发现更高版本
+    Failed,     // 最近一次检查失败（网络 / 限流 / 响应异常）
 };
 
 class StudioModel {
@@ -341,6 +422,7 @@ public:
 
     bool   fold_panel_visible = false;      // 转折叠谱选项面板
     int    fold_panel_keys = 4;             // 待转换的键数 1..6
+    bool   fold_panel_horiz = false;        // true = 选中「横向2K」（仅搭配 2 键）
 
     bool   recording = false;     // 按键记录中（真实按键时刻由外壳采集）
     int    record_notes = 0;      // 已完成的按键记录数（显示用）
@@ -394,7 +476,10 @@ public:
     // ---- 多键折叠（编辑期）----
     bool editor_is_folded() const { return editor_chart_.fold_keys >= 1 && editor_chart_.fold_keys < 7; }
     int  editor_fold_keys() const { return editor_chart_.fold_keys; }
-    std::wstring editor_convert_fold(int n);   // 普通谱 → n 键折叠谱（写 view，不动 lane）
+    bool editor_fold_horizontal() const {
+        return editor_chart_.fold_keys == 2 && editor_chart_.fold_horizontal;
+    }
+    std::wstring editor_convert_fold(int n, bool horizontal = false);   // 普通谱 → n 键折叠谱（写 view，不动 lane）
     std::wstring editor_unfold();              // 折叠谱 → 普通谱（清除 view/group）
     std::wstring editor_set_view(int row, int view);          // 只改显示轨，不改原始音级
     std::wstring editor_cycle_view(int row);                   // 循环切换指定行的显示轨（点胶囊；合并行整组）
@@ -479,13 +564,14 @@ public:
     bool editor_save(std::wstring* msg, std::wstring* err);
     bool editor_reload();                 // 放弃未保存修改：真实谱面重读磁盘，草稿清空
 
-    // ---- 导入谱面（.xbgd / .mid / .midi；文件选择与错误面板由外壳负责） ----
+    // ---- 导入谱面（.xbgd / .mid / .midi / .json；文件选择与错误面板由外壳负责） ----
     // 成功：新文件写入 <程序目录>\charts 并选中；失败：返回带清单的 report，不写盘。
     ImportOutcome import_chart_file(const std::wstring& abs_path);
     ImportOutcome::Report import_report;  // 当前展示的导入失败清单（visible=false 时无）
 
     // ---- 设置 ----
     SettingsTab settings_tab = SettingsTab::Gameplay;
+    bool        settings_keys_detail = false;   // 按键绑定页：已点开「游戏键位设置」详情
     SettingsState settings;
     KeyBindings keys;
 
@@ -511,10 +597,19 @@ public:
     void open_welcome()  { welcome_visible = true; }
     void close_welcome() { welcome_visible = false; }
 
+    // 版本检查状态（外壳在 WM_APP + 2 写回；设置页可手动触发重新检查）
+    UpdateState update_state = UpdateState::Unknown;
+    bool update_available() const { return update_state == UpdateState::Available; }
+
     void reset_keys();                  // 只恢复默认键位
     void reset_settings();              // 恢复默认设置 + 默认键位
     // 改绑单项：不支持或与别的动作撞键时返回 false，原因写进 err（状态不变）
     bool bind_key(int idx, int vk, std::wstring* err = nullptr);
+    // 键组改绑 / 追加 / 移除（2K 每组 1..4 键，1K 1..8 键；组内、两组 2K 之间不可重复，
+    // 1K 与 2K 组允许重叠；不可与动作键冲突）。slot 0..count-1 为改绑，slot == count 为追加；
+    // 失败原因写进 err（状态不变）
+    bool group_bind_key(int group, int slot, int vk, std::wstring* err = nullptr);
+    bool group_remove_key(int group, int slot, std::wstring* err = nullptr);
 
     // ---- 一次性轻提示 ----
     std::wstring toast;
@@ -535,6 +630,7 @@ private:
     bool meta_erase_selection();        // 删除当前选区并把光标放到选区起点（无选区返回 false）
     bool speed_erase_selection();       // 同上，用于设置页音符流速输入
     void clear_editor_session();
+    void save_import_snapshot();        // 保存导入/首次量化前的原始时值、step 与 event_mode，供 R 还原
 
     std::vector<ChartSummary> charts_;
     std::vector<int> visible_;
@@ -555,7 +651,9 @@ private:
     bool editor_loaded_ = false;
     bool editor_dirty_ = false;
     std::vector<EditorEdit> undo_, redo_;
-    std::vector<xg::Note> imported_raw_;   // 量化前的原始时值，供 R 还原
+    std::vector<xg::Note> imported_raw_;   // 导入时（非导入谱为首次量化前）的原始时值，供 R 还原
+    int  imported_raw_step_ = 8;           // 原始导入快照的步进（quantize_ex 可能改动 step）
+    bool imported_raw_event_mode_ = false; // 原始导入快照的写法（网格 / 事件）
     bool has_raw_ = false;
 
     // editor_view_rows() 缓存（热路径避免一帧内多次重建显示行）

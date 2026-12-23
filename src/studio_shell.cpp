@@ -12,12 +12,15 @@
 #include "preview_audio.h"
 #include "key_fold.h"
 #include "target_finder.h"
+#include "chart_export.h"
+#include "update_check.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
 #include <memory>
 #include <vector>
 
@@ -117,6 +120,16 @@ DWORD WINAPI wait_child_thread(LPVOID param) {
     return 0;
 }
 
+// 后台检查 GitHub Releases 更新（不阻塞界面）；结果以 WM_APP + 2 通知主线程，
+// wParam：0 = 已是最新，1 = 发现更高版本，2 = 检查失败（网络 / 超时 / 限流 / 响应异常）。
+DWORD WINAPI update_check_thread(LPVOID param) {
+    const HWND hwnd = reinterpret_cast<HWND>(param);
+    const UpdateCheckResult r = check_latest_release(kAppVersion);
+    const WPARAM result = !r.ok ? 2u : (r.has_update ? 1u : 0u);
+    if (IsWindow(hwnd)) PostMessageW(hwnd, WM_APP + 2, result, 0);
+    return 0;
+}
+
 struct Shell;
 
 // 搜索框 / 标题改为系统原生单行 EDIT 子控件：点击定位光标、拖动框选、双击选词、
@@ -144,6 +157,7 @@ struct Shell {
     std::wstring hover;
     bool tracking_mouse = false;
     bool search_focus = false;    // 搜索框原生 EDIT 是否持有焦点（驱动高亮描边/图标颜色）
+    bool manual_update_check = false;   // 本次后台版本检查是否由用户手动触发（决定是否 toast 反馈）
 
     // ---- 原生输入框（搜索 / 标题）：系统 EDIT 子控件 ----
     HWND   edit_search = nullptr;
@@ -162,6 +176,7 @@ struct Shell {
     std::wstring ini_path;    // 程序目录 settings.ini
     ManualAlign manual_align; // [align] 手动对齐档案：主界面只负责原样带着，不在这里改
     int  capture_idx = -1;    // 按键绑定页正在等待新按键的项；-1 = 未在改键
+    bool pending_keys_detail = false;   // 因未授权被拦下「游戏键位设置」详情：授权完成后自动进入
     bool ctrl_down = false;   // 自行跟踪 Ctrl / Shift：测试投递的 WM_KEYDOWN 也能触发组合键
     bool shift_down = false;
 
@@ -209,6 +224,7 @@ struct Shell {
     // ---- 曲库与编辑页 ----
     void load_library() {
         base_dir = module_dir();
+        xg::ensure_directory(base_dir + L"\\charts");   // 仅拷贝 exe 到空目录时自动补建 charts
         model.set_base_dir(base_dir);
         model.clear_library();
         std::vector<std::wstring> names;
@@ -354,18 +370,7 @@ struct Shell {
 
     // ---- 按键记录（F2 / 工具栏按钮）：录下按键与真实时长、间隔 ----
     static int lane_for_rec_key(int vk) {
-        if (vk >= '1' && vk <= '7') return vk - '1';
-        if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD7) return vk - VK_NUMPAD1;
-        switch (vk) {
-        case 'A': return 0;
-        case 'S': return 1;
-        case 'D': return 2;
-        case 'F': return 3;
-        case 'J': return 4;
-        case 'K': return 5;
-        case 'L': return 6;
-        default: return -1;
-        }
+        return studio::editor_key_lane(vk);   // 1–7 / 小键盘 1–7 / A S D F J K L
     }
 
     int64_t rec_now_us() const {
@@ -579,7 +584,7 @@ struct Shell {
         return id.empty() ? IDC_ARROW : IDC_HAND;
     }
 
-    // ---- 导入谱面（.xbgd / .mid / .midi） ----
+    // ---- 导入谱面（.xbgd / .mid / .midi / .json） ----
     bool copy_text_to_clipboard(const std::wstring& text) {
         if (!OpenClipboard(hwnd)) return false;
         EmptyClipboard();
@@ -882,6 +887,21 @@ struct Shell {
         if (r.midi)
             msg = L"已导入 MIDI：" + r.rel_path + L"（" + std::to_wstring(r.note_count) +
                   L" 个音符 · " + std::to_wstring(r.bpm) + L" BPM）";
+        else if (r.json_chart) {
+            msg = L"已导入 JSON 谱面：" + r.rel_path + L"（" + std::to_wstring(r.note_count) +
+                  L" 个音符 · " + std::to_wstring(r.bpm) + L" BPM";
+            // JSON 自带标注：乐器 / 难度 / 谱面作者（MIDI 无这些信息，不进提示）
+            if (const ChartSummary* sm = model.selected_summary()) {
+                if (!sm->instrument.empty()) msg += L" · " + instrument_label(sm->instrument);
+                if (sm->difficulty > 0) {
+                    msg += L" · 难度 " + std::to_wstring(sm->difficulty);
+                    const std::wstring dl = difficulty_label(sm->difficulty);
+                    if (!dl.empty()) msg += L"（" + dl + L"）";
+                }
+                if (!sm->author.empty()) msg += L" · 谱面作者 " + sm->author;
+            }
+            msg += L"）";
+        }
         else if (r.existed)
             msg = L"已在曲库：" + r.title + L"（" + std::to_wstring(r.note_count) +
                   L" 个音符，已选中）";
@@ -900,9 +920,13 @@ struct Shell {
         ImportOutcome::Report first_warning;
         std::wstring last_rel;
         for (UINT i = 0; i < n; ++i) {
-            wchar_t buf[1024] = {};
-            if (!DragQueryFileW(hd, i, buf, 1024)) continue;
-            const ImportOutcome r = model.import_chart_file(buf);
+            // 先取实际长度再动态分配，避免长路径（>1023 字符）被截断
+            const UINT len = DragQueryFileW(hd, i, nullptr, 0);
+            if (len == 0) continue;
+            std::vector<wchar_t> buf((size_t)len + 1, L'\0');
+            if (!DragQueryFileW(hd, i, buf.data(), len + 1)) continue;
+            const std::wstring path(buf.data(), len);
+            const ImportOutcome r = model.import_chart_file(path);
             if (!r.ok) {
                 if (!failed) {
                     model.import_report = r.report;
@@ -934,16 +958,234 @@ struct Shell {
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd;
         ofn.lpstrFilter =
-            L"谱面文件 (*.xbgd;*.mid;*.midi)\0*.xbgd;*.mid;*.midi\0"
+            L"谱面文件 (*.xbgd;*.mid;*.midi;*.json)\0*.xbgd;*.mid;*.midi;*.json\0"
             L"xbgd 谱面 (*.xbgd)\0*.xbgd\0"
             L"MIDI 文件 (*.mid;*.midi)\0*.mid;*.midi\0"
+            L"JSON 谱面 (*.json)\0*.json\0"
             L"所有文件 (*.*)\0*.*\0";
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
-        ofn.lpstrTitle = L"导入谱面（.xbgd / .mid / .midi）";
+        ofn.lpstrTitle = L"导入谱面（.xbgd / .mid / .midi / .json）";
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
         if (!GetOpenFileNameW(&ofn)) return;      // 取消 / 关闭对话框
         do_import_file(file);
+    }
+
+    // ---- 格式转换（设置-高级）：.xbgd 逆向导出为 .mid / .json ----
+    // 界面用的来源 / 标签不属于谱面内容，导出 JSON 时过滤掉。
+    static bool is_ui_tag(const std::wstring& tag) {
+        if (tag == L"导入" || tag == L"本地" || tag == L"内置" || tag == L"折叠" || tag == L"草稿")
+            return true;
+        if (tag.size() >= 2 && tag.back() == L'键') {   // "4键" 这类折叠键数标签
+            bool digits = true;
+            for (size_t i = 0; i + 1 < tag.size(); ++i)
+                if (tag[i] < L'0' || tag[i] > L'9') { digits = false; break; }
+            if (digits) return true;
+        }
+        return false;
+    }
+    static std::wstring path_file_name(const std::wstring& p) {
+        const size_t s = p.find_last_of(L"\\/");
+        return s == std::wstring::npos ? p : p.substr(s + 1);
+    }
+    static std::wstring path_stem(const std::wstring& p) {
+        std::wstring n = path_file_name(p);
+        const size_t d = n.find_last_of(L'.');
+        if (d != std::wstring::npos && d > 0) n.resize(d);
+        return n;
+    }
+    static std::wstring path_parent(const std::wstring& p) {
+        const size_t s = p.find_last_of(L"\\/");
+        return s == std::wstring::npos ? std::wstring() : p.substr(0, s);
+    }
+
+    // 谱面 + 标注打包为导出字节；失败时弹框说明原因。
+    bool build_export_content(bool to_json, const xg::Chart& chart, const ChartSummary& sm,
+                              std::string& bytes, xg::ChartExportResult& r) {
+        xg::ExportMeta meta;
+        meta.title = chart.title;
+        meta.subtitle = xg::to_u8(sm.subtitle);
+        meta.author = xg::to_u8(sm.author);
+        meta.instrument = xg::to_u8(sm.instrument);
+        meta.notes = xg::to_u8(sm.notes_text);
+        meta.difficulty = sm.difficulty;
+        for (const std::wstring& t : sm.tags)
+            if (!is_ui_tag(t)) meta.tags.push_back(xg::to_u8(t));
+        r = to_json ? xg::chart_export_json_bytes(chart, meta, bytes)
+                    : xg::chart_export_midi_bytes(chart, meta, bytes);
+        if (!r.ok) {
+            MessageBoxW(hwnd, xg::from_u8(r.msg).c_str(), L"格式转换失败", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        return true;
+    }
+
+    // 保存框 + 写入 + 完成提示；def_dir / def_stem 决定默认保存位置（同目录同名）。
+    void save_export_content(bool to_json, const std::string& bytes,
+                             const xg::ChartExportResult& r, const std::wstring& def_dir,
+                             const std::wstring& def_stem) {
+        const std::wstring charts_dir = base_dir + L"\\charts";
+        const std::wstring ext = to_json ? L".json" : L".mid";
+        wchar_t dst[MAX_PATH] = {};
+        const std::wstring def_path =
+            def_dir.empty() ? (def_stem + ext) : (def_dir + L"\\" + def_stem + ext);
+        wcsncpy(dst, def_path.c_str(), MAX_PATH - 1);
+        dst[MAX_PATH - 1] = 0;
+        OPENFILENAMEW sfn{};
+        sfn.lStructSize = sizeof(sfn);
+        sfn.hwndOwner = hwnd;
+        sfn.lpstrFilter = to_json ? L"JSON 谱面 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0"
+                                  : L"MIDI 文件 (*.mid)\0*.mid\0所有文件 (*.*)\0*.*\0";
+        sfn.lpstrFile = dst;
+        sfn.nMaxFile = MAX_PATH;
+        sfn.lpstrInitialDir = def_dir.empty() ? charts_dir.c_str() : def_dir.c_str();
+        sfn.lpstrTitle = to_json ? L"导出为 JSON 谱面（bugu-tunes 兼容）"
+                                 : L"导出为 MIDI 文件（C4 白键）";
+        sfn.lpstrDefExt = to_json ? L"json" : L"mid";
+        sfn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+        if (!GetSaveFileNameW(&sfn)) return;
+        std::wstring dst_path = dst;
+        // 去掉尾部多余的点（如 "foo."），再按默认扩展名补全
+        while (dst_path.size() > path_file_name(dst_path).size() + 1 && dst_path.back() == L'.')
+            dst_path.pop_back();
+        if (dst_path.size() == 1 && dst_path[0] == L'.') dst_path.clear();   // 极端：整个文件名只有点
+        const std::wstring fname = path_file_name(dst_path);
+        std::wstring ext_note;
+        const size_t dot = fname.find_last_of(L'.');
+        if (dot == std::wstring::npos || dot == 0) {
+            dst_path += ext;
+        } else {
+            std::wstring have = fname.substr(dot);
+            for (wchar_t& ch : have) ch = (ch >= L'A' && ch <= L'Z') ? (wchar_t)(ch - L'A' + L'a') : ch;
+            if (have != ext)
+                ext_note = L" · 注意：扩展名为 " + have + L"，文件内容为 " +
+                           (to_json ? std::wstring(L"JSON") : std::wstring(L"MIDI"));
+        }
+        if (dst_path.empty()) return;
+        if (!xg::file_write_all(dst_path, bytes)) {
+            const std::wstring msg = L"写入失败：" + dst_path + L"\n请检查目标目录权限或文件是否被占用。";
+            MessageBoxW(hwnd, msg.c_str(), L"格式转换失败", MB_OK | MB_ICONWARNING);
+            return;
+        }
+
+        std::wstring msg = to_json ? L"已转换 JSON：" : L"已转换 MIDI：";
+        msg += path_file_name(dst_path);
+        msg += L"（" + std::to_wstring(r.notes) + L" 个音符 · " + std::to_wstring(r.bpm) + L" BPM";
+        if (to_json) {
+            msg += L" · " + std::to_wstring(r.bars) + L" 小节";
+            if (r.max_shift_ms > 0.05) {
+                wchar_t b[32];
+                swprintf(b, 32, L"%.1f", r.max_shift_ms);
+                msg += L" · 最大吸附 " + std::wstring(b) + L" ms";
+            }
+            if (r.fallback_beats > 0)
+                msg += L" · 注意：" + std::to_wstring(r.fallback_beats) +
+                       L" 拍超出 12ms 容差，已按最接近格吸附";
+            if (r.truncated_holds > 0)
+                msg += L" · " + std::to_wstring(r.truncated_holds) + L" 个长音按单声部截到下一音前";
+        } else {
+            msg += L" · C4 白键 · 单轨 SMF";
+            if (r.multi_tempo_downgraded)
+                msg += L" · 注意：原谱为多段变速，已按首段 BPM 输出单速 MIDI（速度曲线未保留）";
+        }
+        msg += ext_note;
+        msg += L"）· 保存为 " + dst_path;
+        notify(msg);
+        invalidate();
+    }
+
+    // 导出指定 .xbgd 文件（设置页与曲库快捷导出共用）。
+    void convert_chart_file(const std::wstring& src_path, bool to_json) {
+        xg::Chart chart;
+        ChartSummary sm;
+        std::wstring err;
+        if (!load_chart_with_summary(src_path, chart, sm, err)) {
+            MessageBoxW(hwnd, err.c_str(), L"格式转换失败", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        std::string bytes;
+        xg::ChartExportResult r;
+        if (!build_export_content(to_json, chart, sm, bytes, r)) return;
+        save_export_content(to_json, bytes, r, path_parent(src_path), path_stem(src_path));
+    }
+
+    void open_convert_dialog(bool to_json) {
+        // 来源：默认填入曲库当前选中的谱面（未保存草稿 / 不存在则留空），可另选任意 .xbgd
+        wchar_t src[MAX_PATH] = {};
+        const int sel = model.selected_chart();
+        if (sel >= 0 && sel < (int)model.charts().size() && !model.charts()[sel].draft) {
+            const std::wstring rel = model.charts()[sel].chart_file;
+            if (!rel.empty()) {
+                const std::wstring p = base_dir + L"\\" + rel;
+                if (path_exists(p)) {
+                    wcsncpy(src, p.c_str(), MAX_PATH - 1);
+                    src[MAX_PATH - 1] = 0;
+                }
+            }
+        }
+        const std::wstring charts_dir = base_dir + L"\\charts";
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = L"xbgd 谱面 (*.xbgd)\0*.xbgd\0所有文件 (*.*)\0*.*\0";
+        ofn.lpstrFile = src;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrInitialDir = charts_dir.c_str();
+        ofn.lpstrTitle = to_json ? L"格式转换：选择要导出为 JSON 的 .xbgd 谱面"
+                                 : L"格式转换：选择要导出为 MIDI 的 .xbgd 谱面";
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+        if (!GetOpenFileNameW(&ofn)) return;
+        convert_chart_file(src, to_json);
+    }
+
+    // 曲库详情卡快捷导出：直接使用当前选中谱面，省去再选 .xbgd 的步骤。
+    void export_selected_chart(bool to_json) {
+        search_focus = false;
+        const int idx = model.selected_chart();
+        const ChartSummary* sm = model.selected_summary();
+        if (!sm || idx < 0) {
+            notify(L"没有选中的谱面");
+            return;
+        }
+        if (sm->chart_file.empty() || sm->draft) {
+            notify(L"草稿尚未保存，请先进入编辑器按 Ctrl+S 保存为 .xbgd 后再导出");
+            return;
+        }
+        const std::wstring p = base_dir + L"\\" + sm->chart_file;
+        if (!path_exists(p)) {
+            notify(L"找不到谱面文件：" + sm->chart_file + L"（可尝试重新导入或删除后重建）");
+            return;
+        }
+        convert_chart_file(p, to_json);
+    }
+
+    // 删除当前选中的谱面：先弹确认框，确认后再删（谱面选择页的「删除」按钮与 Delete 键共用）
+    void delete_selected_chart() {
+        search_focus = false;
+        const int idx = model.selected_chart();
+        const ChartSummary* sm = model.selected_summary();
+        if (!sm || idx < 0) {
+            notify(L"没有选中的谱面");
+            return;
+        }
+        std::wstring msg = L"确定删除" + std::wstring(sm->builtin ? L"内置" : L"") +
+                           L"谱面「" + sm->title + L"」吗？\n\n";
+        if (sm->chart_file.empty()) {
+            msg += L"这是未保存的草稿，删除后不可恢复。";
+        } else {
+            msg += L"将同时删除文件：" + sm->chart_file + L"\n此操作不可撤销。";
+        }
+        const int r = MessageBoxW(hwnd, msg.c_str(), L"删除谱面",
+                                  MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (r == IDYES) {
+            const std::wstring title = sm->title;
+            const bool had_file = !sm->chart_file.empty();
+            if (model.delete_chart(idx)) {
+                notify(L"已删除谱面「" + title + L"」" + (had_file ? L"及其文件" : L""));
+            } else {
+                notify(model.last_error().empty() ? L"删除谱面失败" : model.last_error());
+            }
+        }
     }
 
     // ---- settings.ini ----
@@ -1000,12 +1242,20 @@ struct Shell {
         model.settings.consent.date = today_wstring();
         model.settings.consent.version = studio::kAppVersion;
         model.settings.consent.doc_hash = studio::kRiskDocHash;
-        commit(L"风险告知授权已完成 · 折叠谱按键映射与自动弹奏已解锁（下次开始跟弹生效）");
+        commit(L"风险告知授权已完成 · 折叠谱按键映射、自定义键位与自动弹奏已解锁（下次开始跟弹生效）");
+        if (pending_keys_detail) {
+            // 从「游戏键位设置」详情被拦下 → 阅读授权后直接回到该详情页
+            pending_keys_detail = false;
+            model.settings_tab = SettingsTab::Keys;
+            model.settings_keys_detail = true;
+            capture_idx = -1;
+        }
     }
     void revoke_auto_play() {
+        pending_keys_detail = false;
         model.settings.auto_play = false;
         model.settings.consent = studio::AutoPlayConsent{};
-        commit(L"已撤销风险告知授权 · 留痕已清除，自动弹奏已关闭");
+        commit(L"已撤销风险告知授权 · 留痕已清除，自动弹奏已关闭；折叠谱与自定义键位不再拦截转发");
     }
 
     void add_target(const studio::TargetEntry& t) {
@@ -1250,6 +1500,24 @@ struct Shell {
 
     void invalidate() { InvalidateRect(hwnd, nullptr, FALSE); }
 
+    // 发起一次后台版本检查（manual=true 时结果以 toast 反馈；检查中不重复发起）
+    void start_update_check(bool manual) {
+        if (model.update_state == UpdateState::Checking) return;
+        model.update_state = UpdateState::Checking;
+        manual_update_check = manual;
+        HANDLE th = CreateThread(nullptr, 0, update_check_thread, hwnd, 0, nullptr);
+        if (th) {
+            CloseHandle(th);
+        } else {
+            model.update_state = UpdateState::Failed;
+            if (manual_update_check) {
+                manual_update_check = false;
+                notify(L"检查更新失败：无法启动检查");
+            }
+        }
+        invalidate();
+    }
+
     // ---- 启动跟弹层 ----
     // 把当前选中谱面的 .xbgd 与设置页判定档传给本程序的演奏模式
     // （带谱面路径参数即离开主界面，进入分层悬浮层）。
@@ -1276,12 +1544,34 @@ struct Shell {
         const SettingsState& s = model.settings;
         const bool folded_chart = cs->fold_keys >= 1 && cs->fold_keys < keys::LaneCount;
         if (folded_chart && !studio::consent_valid(s.consent)) {
+            const std::wstring kind = (cs->fold_keys == 2 && cs->fold_horizontal)
+                ? std::wstring(L"横向2K 折叠谱")
+                : (std::to_wstring(cs->fold_keys) + L" 键折叠谱");
             const std::wstring msg =
-                L"这条谱面是 " + std::to_wstring(cs->fold_keys) + L" 键折叠谱。\n\n"
+                L"这条谱面是 " + kind + L"。\n\n"
                 L"尚未完成风险告知授权：此时按下的折叠键无法转换为原谱按键发送给游戏，"
                 L"只能在本机判定，无法正常跟弹。\n\n"
                 L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
             const int r = MessageBoxW(hwnd, msg.c_str(), L"折叠谱面需要授权",
+                                      MB_YESNO | MB_ICONWARNING);
+            if (r == IDYES) {
+                search_focus = false;
+                model.settings_tab = SettingsTab::Gameplay;
+                model.go(Page::Settings);
+                invalidate();
+            }
+            return;
+        }
+
+        // 自定义轨道键（改绑）属于截获按键输入，与折叠谱共用同一风险告知闸门：
+        // 未授权时只透传键盘原生输入、不向游戏转发固定键，跟弹无法正常进行，先提示授权。
+        if (!studio::consent_valid(s.consent) && studio::lane_remap_custom(model.keys)) {
+            const std::wstring msg =
+                L"游戏键位已改为自定义（按自定义键时向游戏发送固定键 A S D F J K L）。\n\n"
+                L"尚未完成风险告知授权：此时不会拦截自定义按键，按键按键盘原生输入发送，"
+                L"游戏收不到固定键，只能在本机判定，无法正常跟弹。\n\n"
+                L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
+            const int r = MessageBoxW(hwnd, msg.c_str(), L"自定义键位需要授权",
                                       MB_YESNO | MB_ICONWARNING);
             if (r == IDYES) {
                 search_focus = false;
@@ -1385,8 +1675,8 @@ struct Shell {
 
     // ---- 动作分发 ----
     void on_click(const std::wstring& id) {
-        static constexpr wchar_t kUrlHome[] = L"https://github.com/ziyezyk/xbgd-studio";
-        static constexpr wchar_t kUrlReleases[] = L"https://github.com/ziyezyk/xbgd-studio/releases";
+        static constexpr wchar_t kUrlHome[] = L"https://github.com/ziyezyk/BuguBox";
+        static constexpr wchar_t kUrlReleases[] = L"https://github.com/ziyezyk/BuguBox/releases";
         static constexpr wchar_t kUrlBilibili[] = L"https://space.bilibili.com/1930658819";
         static constexpr wchar_t kUrlAfdian[] = L"https://afdian.com/a/ziyezyk";
         auto open_url = [this](const wchar_t* url) {
@@ -1413,6 +1703,7 @@ struct Shell {
         if (model.risk_dialog_visible) {
             if (id == ui::ids::kRiskCancel) {
                 model.risk_dialog_visible = false;
+                pending_keys_detail = false;   // 取消授权：放弃自动进入键位详情
             } else if (id == ui::ids::kRiskAck) {
                 const unsigned long long now = GetTickCount64();
                 const bool timeOk = now >= model.risk_open_ms + 3000ULL;
@@ -1420,8 +1711,7 @@ struct Shell {
                     grant_consent();
                     model.risk_dialog_visible = false;
                 }
-            } else if (id == ui::ids::kRiskScroll) {
-                // 点滚动条轨道：把滑块跳到点击位置附近
+            } else if (id == ui::ids::kRiskScroll) {                // 点滚动条轨道：把滑块跳到点击位置附近
                 // （具体位移在 WM_LBUTTONDOWN 里按 y 精确处理，这里留空避免误触）
             }
             invalidate();
@@ -1449,15 +1739,22 @@ struct Shell {
         }
         // 多键折叠面板是模态的：只响应面板内的选择 / 操作。
         if (model.fold_panel_visible) {
-            if (starts_with(id, ui::ids::kFoldKeysPrefix)) {
+            if (id == ui::ids::kFoldHoriz2K) {
+                model.fold_panel_keys = 2;
+                model.fold_panel_horiz = true;
+            } else if (starts_with(id, ui::ids::kFoldKeysPrefix)) {
                 const int n = id_number(id, ui::ids::kFoldKeysPrefix);
-                if (n >= 1 && n <= 6) model.fold_panel_keys = n;
+                if (n >= 1 && n <= 6) {
+                    model.fold_panel_keys = n;
+                    model.fold_panel_horiz = false;
+                }
             } else if (id == ui::ids::kFoldApply) {
                 if (!confirm_fold_convert()) {
                     invalidate();
                     return;
                 }
-                const std::wstring msg = model.editor_convert_fold(model.fold_panel_keys);
+                const std::wstring msg =
+                    model.editor_convert_fold(model.fold_panel_keys, model.fold_panel_horiz);
                 if (!msg.empty()) notify(msg);
                 model.fold_panel_visible = false;
             } else if (id == ui::ids::kFoldUnfold) {
@@ -1468,8 +1765,25 @@ struct Shell {
             }
             return;
         }
+        // 左下角版本状态卡：无论是否最新，整卡点击都跳转 Releases 下载页
+        if (id == ui::ids::kSideUpdate) {
+            open_url(kUrlReleases);
+            return;
+        }
+        // 设置-高级「版本与状态」卡：有新版本时跳转下载页；其余状态点击只触发一次手动检查
+        if (id == ui::ids::kSetUpdateCard) {
+            if (model.update_state == UpdateState::Available) {
+                open_url(kUrlReleases);
+            } else {
+                start_update_check(true);
+            }
+            return;
+        }
         // 正在改键时点了别处：取消改键，再照常处理这次点击
-        if (capture_idx >= 0 && !starts_with(id, ui::ids::kKeyBindPrefix)) capture_idx = -1;
+        // （点另一条改键项 / 横向2K 键块 / ＋ 添加 时由各自分支重新设定捕获目标）
+        if (capture_idx >= 0 && !starts_with(id, ui::ids::kKeyBindPrefix) &&
+            !starts_with(id, ui::ids::kHorizKeyPrefix) && !starts_with(id, ui::ids::kHorizAddPrefix))
+            capture_idx = -1;
         // 按键记录中：再点记录按钮=结束；点别处先落盘这次录制，再照常分发
         if (model.recording) {
             rec_finish();
@@ -1493,9 +1807,11 @@ struct Shell {
         }
         if (id == ui::ids::kNavLibrary) {
             search_focus = false;
+            pending_keys_detail = false;
             model.go(Page::Library);
         } else if (id == ui::ids::kNavEditor) {
             search_focus = false;
+            pending_keys_detail = false;
             model.go(Page::Editor);
         } else if (id == ui::ids::kNavSettings) {
             search_focus = false;
@@ -1529,38 +1845,18 @@ struct Shell {
         } else if (id == ui::ids::kLibNew) {
             search_focus = false;
             if (model.new_chart())
-                notify(L"新建谱面：按 1–7 录入音符，Ctrl+S 保存到 charts 目录");
+                notify(L"新建谱面：按 1–7 或 A S D F J K L 录入音符，Ctrl+S 保存到 charts 目录");
             else
                 notify(model.last_error().empty() ? L"新建谱面失败" : model.last_error());
         } else if (id == ui::ids::kLibImport) {
             open_import_dialog();
+        } else if (id == ui::ids::kLibConvertMidi) {
+            export_selected_chart(false);
+        } else if (id == ui::ids::kLibConvertJson) {
+            export_selected_chart(true);
         } else if (id == ui::ids::kLibDelete) {
-            search_focus = false;
-            const int idx = model.selected_chart();
-            const ChartSummary* sm = model.selected_summary();
-            if (!sm || idx < 0) {
-                notify(L"没有选中的谱面");
-            } else {
-                std::wstring msg = L"确定删除" + std::wstring(sm->builtin ? L"内置" : L"") +
-                                   L"谱面「" + sm->title + L"」吗？\n\n";
-                if (sm->chart_file.empty()) {
-                    msg += L"这是未保存的草稿，删除后不可恢复。";
-                } else {
-                    msg += L"将同时删除文件：" + sm->chart_file + L"\n此操作不可撤销。";
-                }
-                const int r = MessageBoxW(hwnd, msg.c_str(), L"删除谱面",
-                                          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-                if (r == IDYES) {
-                    const std::wstring title = sm->title;
-                    const bool had_file = !sm->chart_file.empty();
-                    if (model.delete_chart(idx)) {
-                        notify(L"已删除谱面「" + title + L"」" +
-                               (had_file ? L"及其文件" : L""));
-                    } else {
-                        notify(model.last_error().empty() ? L"删除谱面失败" : model.last_error());
-                    }
-                }
-            }
+            delete_selected_chart();
+            invalidate();
         } else if (id == ui::ids::kLibPlay) {
             search_focus = false;
             launch_overlay();
@@ -1582,7 +1878,10 @@ struct Shell {
             if (!model.editor_loaded() || model.editor_chart().notes.empty()) {
                 notify(L"请先打开有音符的谱面");
             } else {
-                if (model.editor_is_folded()) model.fold_panel_keys = model.editor_fold_keys();
+                if (model.editor_is_folded()) {
+                    model.fold_panel_keys = model.editor_fold_keys();
+                    model.fold_panel_horiz = model.editor_fold_horizontal();
+                }
                 model.fold_panel_visible = true;
             }
         } else if (id == ui::ids::kEditorFoldAction) {
@@ -1686,7 +1985,9 @@ struct Shell {
             const int t = id_number(id, ui::ids::kSetTabPrefix);
             model.settings_tab =
                 (SettingsTab)std::max(0, std::min(kSettingsTabCount - 1, t));
+            model.settings_keys_detail = false;
             capture_idx = -1;
+            pending_keys_detail = false;
         } else if (id == ui::ids::kSetPreviewToggle) {
             model.settings.show_track_preview = !model.settings.show_track_preview;
             commit(model.settings.show_track_preview ? L"显示轨道预览：开"
@@ -1785,16 +2086,88 @@ struct Shell {
             commit(model.settings.click_through
                        ? L"演奏时点击穿透：开 · 下次开始跟弹生效"
                        : L"演奏时点击穿透：关 · 悬浮层会接收鼠标（下次开始跟弹生效）");
+        } else if (id == ui::ids::kSetKeysCard) {
+            // 改绑轨道键 = 截获按键输入（默认键位直接透传不拦截），须先完成风险告知授权
+            if (!studio::consent_valid(model.settings.consent)) {
+                const std::wstring msg =
+                    L"「游戏键位设置」内改 7 个轨道键属于截获按键输入：\n"
+                    L"游戏内轨道键固定为 A S D F J K L，改绑后按自定义键时由本软件拦截，"
+                    L"并向游戏发送该轨固定键（如轨道 1 改 Z → 按 Z 游戏收到 A）。\n"
+                    L"默认键位不拦截，直接使用键盘原生输入。\n\n"
+                    L"尚未完成风险告知授权：需先阅读风险告知并授权，才能进入详情更改游戏键位。\n\n"
+                    L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
+                const int r = MessageBoxW(hwnd, msg.c_str(), L"更改游戏键位需要授权",
+                                          MB_YESNO | MB_ICONWARNING);
+                if (r == IDYES) {
+                    pending_keys_detail = true;
+                    model.settings_keys_detail = false;
+                    capture_idx = -1;
+                    search_focus = false;
+                    model.settings_tab = SettingsTab::Gameplay;
+                    model.go(Page::Settings);
+                    invalidate();
+                }
+            } else {
+                model.settings_keys_detail = true;
+                capture_idx = -1;
+                model.toast.clear();
+            }
+        } else if (id == ui::ids::kSetKeysBack) {
+            model.settings_keys_detail = false;
+            capture_idx = -1;
         } else if (starts_with(id, ui::ids::kKeyBindPrefix)) {
             const int idx = id_number(id, ui::ids::kKeyBindPrefix);
             if (idx >= 0 && idx < keys::Count) {
                 capture_idx = idx;
                 model.toast.clear();
             }
+        } else if (starts_with(id, ui::ids::kHorizKeyPrefix)) {
+            // 键组：点已有键块 → 该槽位改绑
+            const int flat = id_number(id, ui::ids::kHorizKeyPrefix);
+            const int g = flat / keys::MaxGroupKeys;
+            const int slot = flat % keys::MaxGroupKeys;
+            if (flat >= 0 && g >= 0 && g < keys::GroupCount && slot >= 0 &&
+                slot < model.keys.group_count(g)) {
+                capture_idx = ui::kKeyCaptureHorizBase + flat;
+                model.toast.clear();
+            }
+        } else if (starts_with(id, ui::ids::kHorizAddPrefix)) {
+            // 键组：「＋ 添加」→ 追加槽位（满员不可再加）
+            const int g = id_number(id, ui::ids::kHorizAddPrefix);
+            if (g >= 0 && g < keys::GroupCount) {
+                const int n = model.keys.group_count(g);
+                const int maxK = model.keys.group_max_keys(g);
+                if (n >= maxK) {
+                    notify(L"「" + group_binding_name(g) + L"」最多绑定 " +
+                           std::to_wstring(maxK) + L" 个按键");
+                } else {
+                    capture_idx = ui::kKeyCaptureHorizBase + g * keys::MaxGroupKeys + n;
+                    model.toast.clear();
+                }
+            }
+        } else if (starts_with(id, ui::ids::kHorizDelPrefix)) {
+            // 键组：键块右侧 × 移除该键（每组至少保留 1 个）
+            const int flat = id_number(id, ui::ids::kHorizDelPrefix);
+            const int g = flat / keys::MaxGroupKeys;
+            const int slot = flat % keys::MaxGroupKeys;
+            capture_idx = -1;
+            const int n = model.keys.group_count(g);
+            if (flat >= 0 && g >= 0 && g < keys::GroupCount && slot >= 0 && slot < n) {
+                const std::wstring oldKey = key_label(model.keys.group_key(g, slot));
+                std::wstring err;
+                if (!model.group_remove_key(g, slot, &err)) {
+                    notify(err);
+                } else {
+                    const std::wstring msg = L"「" + group_binding_name(g) + L"」已移除按键 " +
+                                             oldKey + L" · 已保存，下次开始跟弹生效";
+                    if (save_settings()) notify(msg);
+                    else notify(L"已移除按键，但保存 settings.ini 失败（仅本次运行有效）");
+                }
+            }
         } else if (id == ui::ids::kSetKeysReset) {
             model.reset_keys();
             capture_idx = -1;
-            commit(L"键位已恢复默认（A S D F J K L · 空格 · F5 · F6 · F9）");
+            commit(L"键位已恢复默认（含 2K 键组：F D S A / J K L ;；1K 键组：F D S A J K L ;）");
         } else if (id == ui::ids::kSetRealign) {
             do_measure();
         } else if (id == ui::ids::kSetMeasureSave) {
@@ -1822,6 +2195,10 @@ struct Shell {
             else if ((INT_PTR)ShellExecuteW(nullptr, L"open", L"notepad.exe", p.c_str(), nullptr,
                                             SW_SHOWNORMAL) <= 32)
                 notify(L"打开日志失败：" + p);
+        } else if (id == ui::ids::kSetConvertMidi) {
+            open_convert_dialog(false);
+        } else if (id == ui::ids::kSetConvertJson) {
+            open_convert_dialog(true);
         } else if (id == ui::ids::kSetReset) {
             model.reset_settings();
             manual_align = studio::ManualAlign{};        // [align] 手动对齐档案一并恢复
@@ -1832,12 +2209,43 @@ struct Shell {
         invalidate();
     }
 
-    // 改键捕获：把这次按下的键绑给 capture_idx 指向的动作
+    // 改键捕获：把这次按下的键绑给 capture_idx 指向的动作（或键组槽位）
     void on_capture_key(int vk) {
         const int idx = capture_idx;
         capture_idx = -1;
         if (vk == keys::kEsc) {
             notify(L"已取消改键");
+            invalidate();
+            return;
+        }
+        if (idx >= ui::kKeyCaptureHorizBase) {
+            // 键组：slot == count 为追加新键，否则改绑该槽位
+            const int flat = idx - ui::kKeyCaptureHorizBase;
+            const int g = flat / keys::MaxGroupKeys;
+            const int slot = flat % keys::MaxGroupKeys;
+            if (g < 0 || g >= keys::GroupCount) { invalidate(); return; }
+            const int n = model.keys.group_count(g);
+            const bool appending = (slot >= n);
+            const int before = appending ? 0 : model.keys.group_key(g, slot);
+            std::wstring err;
+            if (!model.group_bind_key(g, slot, vk, &err)) {
+                notify(err);
+                invalidate();
+                return;
+            }
+            const std::wstring nm = group_binding_name(g);
+            const std::wstring keyTxt = key_label(vk);
+            if (!appending && before == vk) {
+                notify(L"「" + nm + L"」保持 " + keyTxt);
+                invalidate();
+                return;
+            }
+            const std::wstring msg =
+                appending ? L"「" + nm + L"」已添加按键 " + keyTxt + L" · 已保存，下次开始跟弹生效"
+                          : L"「" + nm + L"」" + key_label(before) + L" → " + keyTxt +
+                                L" · 已保存，下次开始跟弹生效";
+            if (save_settings()) notify(msg);
+            else notify(L"已改键，但保存 settings.ini 失败（仅本次运行有效）");
             invalidate();
             return;
         }
@@ -2289,6 +2697,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (sh->model.risk_dialog_visible) {
             if (vk == VK_ESCAPE) {
                 sh->model.risk_dialog_visible = false;
+                sh->pending_keys_detail = false;
             } else if (vk == VK_END || vk == VK_DOWN || vk == VK_NEXT) {
                 sh->model.risk_scroll = sh->model.risk_scroll_max;  // End / ↓ / PgDn 到底
             } else if (vk == VK_HOME || vk == VK_PRIOR) {
@@ -2409,6 +2818,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 sh->library_ensure_selected_visible();
             } else if (vk == VK_RETURN && sh->model.selected_chart() >= 0) {
                 sh->model.open_editor(sh->model.selected_chart());
+            } else if (vk == VK_DELETE) {
+                // 选中谱面后按 Delete 等同点击「删除」：弹出同样的删除确认框
+                sh->delete_selected_chart();
             } else {
                 return 0;
             }
@@ -2423,8 +2835,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 改动谱面的按键先停预览与声音，避免声音继续按旧时间轴播放
             const bool mutating =
                 (ctrl && (vk == 'Z' || vk == 'Y')) ||
-                (!ctrl && ((vk >= '1' && vk <= '7') ||
-                           (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD7) ||
+                (!ctrl && (studio::editor_key_lane(vk) >= 0 ||
                            vk == VK_OEM_PLUS || vk == VK_ADD || vk == VK_OEM_MINUS ||
                            vk == VK_SUBTRACT || vk == VK_DELETE || vk == 'G' || vk == 'R' ||
                            (!ctrl && vk == 'Q')));
@@ -2439,10 +2850,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 edit_msg = sh->model.editor_redo(rows);
             } else if (ctrl && vk == 'S') {
                 sh->save_editor();
-            } else if (!ctrl && vk >= '1' && vk <= '7') {
-                edit_msg = sh->model.editor_insert_lane(vk - '1', rows);
-            } else if (!ctrl && vk >= VK_NUMPAD1 && vk <= VK_NUMPAD7) {
-                edit_msg = sh->model.editor_insert_lane(vk - VK_NUMPAD1, rows);
+            } else if (!ctrl && studio::editor_key_lane(vk) >= 0) {
+                // 数字 1–7、小键盘 1–7 与字母 A S D F J K L 都按对应轨道插入音符
+                edit_msg = sh->model.editor_insert_lane(studio::editor_key_lane(vk), rows);
             } else if (vk == VK_UP) {
                 sh->pause_preview_for_seek();
                 sh->model.editor_step_row(-1, rows);
@@ -2492,6 +2902,21 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         sh->invalidate();
         return 0;
+    case WM_APP + 2: {
+        // 后台版本检查结果：0 = 已是最新，1 = 发现新版本，2 = 检查失败
+        const bool manual = sh->manual_update_check;
+        sh->manual_update_check = false;
+        if (wp == 1) sh->model.update_state = UpdateState::Available;
+        else if (wp == 0) sh->model.update_state = UpdateState::Latest;
+        else sh->model.update_state = UpdateState::Failed;
+        if (manual) {
+            if (wp == 1) sh->notify(L"发现新版本，点击版本卡前往下载");
+            else if (wp == 0) sh->notify(L"当前已是最新版本");
+            else sh->notify(L"检查更新失败，请检查网络后重试");
+        }
+        sh->invalidate();
+        return 0;
+    }
     case WM_TIMER:
         if (wp == kTimerId) sh->on_tick();
         return 0;
@@ -2647,7 +3072,7 @@ int run_ui(HINSTANCE inst, const std::wstring& start_page, const std::wstring& s
     wc.hIcon = app_icon;
     wc.hIconSm = app_icon;
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = L"XbgdStudioMain";
+    wc.lpszClassName = L"BuguBoxMain";
     if (!RegisterClassExW(&wc)) {
         delete sh.family;
         return 10;
@@ -2662,7 +3087,7 @@ int run_ui(HINSTANCE inst, const std::wstring& start_page, const std::wstring& s
     const int wx = (int)wa.left + std::max(0, ((int)(wa.right - wa.left) - ww) / 2);
     const int wy = (int)wa.top + std::max(0, ((int)(wa.bottom - wa.top) - wh) / 2);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"xbgd-studio", style, wx, wy, ww, wh,
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"布谷音盒", style, wx, wy, ww, wh,
                                 nullptr, nullptr, inst, &sh);
     if (!hwnd) {
         delete sh.family;
@@ -2675,6 +3100,9 @@ int run_ui(HINSTANCE inst, const std::wstring& start_page, const std::wstring& s
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     SetForegroundWindow(hwnd);
+
+    // 启动后台版本检查（线程自结束，句柄立即关闭；结果经 WM_APP + 2 回到主线程）
+    sh.start_update_check(false);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

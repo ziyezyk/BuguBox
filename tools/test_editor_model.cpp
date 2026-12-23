@@ -48,12 +48,12 @@ int main() {
     check(m.editor_chart().notes.size() == 2, "two notes inserted");
     std::vector<int64_t> ats;
     for (const auto& n : m.editor_chart().notes) ats.push_back(n.at);
-    check(ats[0] == 0 && ats[1] == 374000,
-          "default hold/gap from insert (280ms + 94ms)", nums(ats));
+    check(ats[0] == 0 && ats[1] == 294000,
+          "default hold/gap from insert (200ms + 94ms)", nums(ats));
 
     // 点击「起始」格：预填旧值，首个数字覆盖整格，Enter 提交
     check(m.editor_input_begin(1, 0, 20).empty(), "begin inline edit on 起始");
-    check(m.editor_edit_active && m.editor_edit_fresh && m.editor_edit_buf == L"374",
+    check(m.editor_edit_active && m.editor_edit_fresh && m.editor_edit_buf == L"294",
           "inline edit prefills old ms value");
     m.editor_input_digit(L'9');
     m.editor_input_digit(L'0');
@@ -62,12 +62,12 @@ int main() {
           "first digit replaces whole cell", std::string(m.editor_edit_buf.begin(),
                                                          m.editor_edit_buf.end()));
     const std::wstring at_msg = m.editor_input_commit(20);
-    check(m.editor_chart().notes[1].at == 900000, "起始 374 → 900 ms", nums({m.editor_chart().notes[1].at}));
+    check(m.editor_chart().notes[1].at == 900000, "起始 294 → 900 ms", nums({m.editor_chart().notes[1].at}));
     check(!at_msg.empty() && !m.editor_edit_active, "commit returns hint and closes input");
-    check(m.editor_chart().gap_us(0) == 620000, "previous gap follows edited 起始",
+    check(m.editor_chart().gap_us(0) == 700000, "previous gap follows edited 起始",
           std::to_string(m.editor_chart().gap_us(0)));
 
-    m.editor_insert_lane(4, 20);   // 在改后的第 2 音之后补第 3 音：at = 1274000
+    m.editor_insert_lane(4, 20);   // 在改后的第 2 音之后补第 3 音：at = 1194000
     check(m.editor_chart().notes.size() == 3, "third note inserted after edited row");
 
     // 起始被上一音结束与下一音开始夹住
@@ -86,7 +86,7 @@ int main() {
     m.editor_input_digit(L'0');
     m.editor_input_digit(L'0');
     m.editor_input_commit(20);
-    check(m.editor_chart().notes[0].hold == 500000, "按下 280 → 500 ms",
+    check(m.editor_chart().notes[0].hold == 500000, "按下 200 → 500 ms",
           std::to_string(m.editor_chart().notes[0].hold));
     m.editor_set_value_ms(0, 1, 1, 20);
     check(m.editor_chart().notes[0].hold == 20000, "按下 clamped to 20 ms",
@@ -184,7 +184,7 @@ int main() {
         fm.editor_insert_lane(0, 20);
         fm.editor_insert_lane(2, 20);
         fm.editor_input_begin(1, 1, 20);
-        check(fm.editor_edit_buf == L"280", "prefill whole ms",
+        check(fm.editor_edit_buf == L"200", "prefill whole ms",
               std::string(fm.editor_edit_buf.begin(), fm.editor_edit_buf.end()));
         fm.editor_input_digit(L'2');
         fm.editor_input_digit(L'4');
@@ -497,6 +497,50 @@ int main() {
         check(origAfter2 == origText, "copy test: original still intact after editing copy");
 
         // 清理临时目录
+        _wunlink(origAbs.c_str());
+        _wunlink(copyAbs.c_str());
+        _wrmdir(chartsDir.c_str());
+        _wrmdir(dir.c_str());
+    }
+    {
+        // 横向2K：fold: 2 + fold_style: horizontal；摘要标签、头部写回、还原后清除
+        const std::wstring dir = L".\\test_fold_h2k_tmp";
+        const std::wstring chartsDir = dir + L"\\charts";
+        _wmkdir(dir.c_str());
+        _wmkdir(chartsDir.c_str());
+        const std::string origText =
+            "title: 横向测试\nbpm: 120\nstep: 8\nlead: 2000ms\nmode: event\n\n"
+            "@0 1 280\n@374 2 280\n@748 3 280\n";
+        const std::wstring origRel = L"charts\\横向测试.xbgd";
+        const std::wstring origAbs = dir + L"\\" + origRel;
+        xg::file_write_all(origAbs, origText);
+        StudioModel f;
+        f.set_base_dir(dir);
+        check(f.add_chart_from_text(origRel, origText) && f.open_editor(0),
+              "h2k: original chart opened");
+        const std::wstring bad = f.editor_convert_fold(4, true);
+        check(bad.find(L"横向2K 仅支持 2 键") != std::wstring::npos && !f.editor_is_folded(),
+              "h2k: horizontal rejected for non-2 keys");
+        const std::wstring msg = f.editor_convert_fold(2, true);
+        check(f.editor_is_folded() && f.editor_fold_keys() == 2 && f.editor_fold_horizontal(),
+              "h2k: editor switched to horizontal 2k",
+              std::string(msg.begin(), msg.end()));
+        check(f.editor_chart().fold_horizontal, "h2k: chart flag set");
+        const std::wstring copyAbs = dir + L"\\charts\\横向测试-2k横向.xbgd";
+        check(f.editor_path() == copyAbs, "h2k: copy path is -2k横向");
+        std::string copyText;
+        check(xg::file_read_all(copyAbs, copyText) &&
+                  copyText.find("fold: 2") != std::string::npos &&
+                  copyText.find("fold_style: horizontal") != std::string::npos,
+              "h2k: copy file carries fold + fold_style headers");
+        const auto& cs = f.charts().back();
+        check(cs.fold_keys == 2 && cs.fold_horizontal &&
+                  cs.title == L"横向测试-2k横向" &&
+                  cs.source.find(L"横向2K") != std::wstring::npos,
+              "h2k: summary marks horizontal 2k and title ends with 横向");
+        const std::wstring un = f.editor_unfold();
+        check(!f.editor_is_folded() && !f.editor_chart().fold_horizontal,
+              "h2k: unfold clears horizontal flag", std::string(un.begin(), un.end()));
         _wunlink(origAbs.c_str());
         _wunlink(copyAbs.c_str());
         _wrmdir(chartsDir.c_str());
@@ -1320,6 +1364,184 @@ int main() {
         const xg::ParseResult pr = xg::chart_parse(saved, round);
         check(pr.ok && round.multi_tempo, "multi-tempo: serialize/parse round-trip keeps flag");
         _wunlink(abs.c_str());
+        _wrmdir(chartsDir.c_str());
+        _wrmdir(dir.c_str());
+    }
+
+    std::printf("\n[13] JSON 谱面导入：写 charts、入库选中、重名编号、失败报告\n");
+    {
+        const std::wstring dir = L".\\test_json_import_tmp";
+        const std::wstring chartsDir = dir + L"\\charts";
+        _wmkdir(dir.c_str());
+        _wmkdir(chartsDir.c_str());
+        const std::wstring src_json = dir + L"\\星.json";
+        const std::string jtext =
+            "{\"title\":\"导入测试\",\"bpm\":120,\"sheet\":\"0 [AS] J - [K0]\","
+            "\"instrument\":\"guitar\",\"subtitle\":\"出处 · 副标题\",\"author\":\"谱师甲\","
+            "\"tags\":[\"游戏\",\"和风\"],\"difficulty\":2,"
+            "\"notes\":\"第一行说明\\n第二行说明\"}";
+        xg::file_write_all(src_json, jtext);
+
+        StudioModel jm;
+        jm.set_base_dir(dir);
+        const studio::ImportOutcome r = jm.import_chart_file(src_json);
+        check(r.ok && r.json_chart && !r.midi && r.note_count == 4 && r.bpm == 120 &&
+                  r.rel_path == L"charts\\导入测试.xbgd",
+              "json import ok -> charts\\导入测试.xbgd (4 notes, 120 bpm)",
+              xg::to_u8(r.report.head));
+        std::string saved;
+        check(xg::file_read_all(dir + L"\\" + r.rel_path, saved) &&
+                  saved.find("mode: event") != std::string::npos &&
+                  saved.find("json: measures1 tokens5 bpm120 notes4") != std::string::npos,
+              "imported .xbgd written with event mode & json meta");
+        check(jm.charts().size() == 1 && jm.selected_chart() == 0 &&
+                  jm.charts()[0].title == L"导入测试",
+              "library has imported chart selected");
+        {
+            const studio::ChartSummary& js = jm.charts()[0];
+            check(js.instrument == L"guitar" && js.subtitle == L"出处 · 副标题" &&
+                      js.author == L"谱师甲" && js.difficulty == 2 &&
+                      js.notes_text == L"第一行说明 第二行说明",
+                  "json metadata anno in summary (instrument/subtitle/author/difficulty/notes)",
+                  xg::to_u8(js.instrument + L"|" + js.subtitle + L"|" + js.author + L"|" +
+                            js.notes_text + L"|" + std::to_wstring(js.difficulty)));
+            check(js.tags.size() == 3 && js.tags[0] == L"导入" && js.tags[1] == L"游戏" &&
+                      js.tags[2] == L"和风",
+                  "json tags appended after 导入",
+                  js.tags.size() >= 3 ? xg::to_u8(js.tags[1] + L"/" + js.tags[2]) : "size");
+            check(js.description == L"第一行说明 第二行说明", "description uses json notes",
+                  xg::to_u8(js.description));
+            check(studio::instrument_label(L"recorder") == L"竖笛" &&
+                      studio::instrument_label(L"guitar") == L"吉他" &&
+                      studio::instrument_label(L"piano") == L"piano" &&
+                      studio::difficulty_label(1) == L"入门" && studio::difficulty_label(2) == L"进阶" &&
+                      studio::difficulty_label(3) == L"挑战",
+                  "metadata display labels");
+            StudioModel jm2;
+            check(jm2.add_chart_from_text(r.rel_path, saved), "reload saved chart into fresh model");
+            const studio::ChartSummary& jr = jm2.charts()[0];
+            check(jr.instrument == L"guitar" && jr.subtitle == L"出处 · 副标题" &&
+                      jr.author == L"谱师甲" && jr.difficulty == 2 && jr.tags.size() == 3 &&
+                      jr.notes_text == L"第一行说明 第二行说明",
+                  "json metadata survives reload from .xbgd comments",
+                  xg::to_u8(jr.author + L"|" + jr.notes_text));
+        }
+
+        const studio::ImportOutcome r2 = jm.import_chart_file(src_json);
+        check(r2.ok && r2.rel_path == L"charts\\导入测试-2.xbgd",
+              "same title again gets -2 suffix", xg::to_u8(r2.rel_path));
+
+        const std::wstring bad_json = dir + L"\\bad.json";
+        xg::file_write_all(bad_json, "{\"bpm\":120,\"sheet\":\"0 | [KX]\"}");
+        const studio::ImportOutcome f = jm.import_chart_file(bad_json);
+        check(!f.ok && f.json_chart && f.report.visible && f.report.title == L"无法导入 JSON 谱面" &&
+                  f.report.code == L"E_TOKEN" &&
+                  f.report.head.find(L"第 2 小节第 1 个记号「[KX]」") != std::wstring::npos,
+              "bad json import report carries located E_TOKEN", xg::to_u8(f.report.head));
+        check(jm.charts().size() == 2, "bad json adds no chart");
+
+        _wunlink((chartsDir + L"\\导入测试.xbgd").c_str());
+        _wunlink((chartsDir + L"\\导入测试-2.xbgd").c_str());
+        _wunlink(src_json.c_str());
+        _wunlink(bad_json.c_str());
+        _wrmdir(chartsDir.c_str());
+        _wrmdir(dir.c_str());
+    }
+    {
+        // 缺少 charts 目录（只拷贝 exe 到空目录）：导入应自动创建目录并成功，而不是报写文件失败
+        const std::wstring dir = L".\\test_import_nocharts_tmp";
+        _wmkdir(dir.c_str());
+        const std::wstring chartsDir = dir + L"\\charts";
+        const std::wstring src_json = dir + L"\\星.json";
+        xg::file_write_all(src_json,
+                           "{\"title\":\"缺目录导入\",\"bpm\":120,\"sheet\":\"1 2 3\"}");
+        StudioModel nm;
+        nm.set_base_dir(dir);
+        check(!xg::file_exists(chartsDir), "nocharts: charts dir absent before import");
+        const studio::ImportOutcome rj = nm.import_chart_file(src_json);
+        check(rj.ok && rj.json_chart && rj.rel_path == L"charts\\缺目录导入.xbgd",
+              "nocharts: json import auto-creates charts and succeeds",
+              xg::to_u8(rj.report.head));
+        std::string saved;
+        check(xg::file_read_all(dir + L"\\" + rj.rel_path, saved) && !saved.empty() &&
+                  xg::file_exists(chartsDir),
+              "nocharts: charts dir created and xbgd written");
+        check(nm.charts().size() == 1 && nm.selected_chart() == 0,
+              "nocharts: imported chart added to library");
+        const std::wstring src_xbgd = dir + L"\\外部.xbgd";
+        xg::file_write_all(src_xbgd,
+                           "title: 外部谱\nbpm: 120\nstep: 8\nmode: event\n\n@0 1 200\n");
+        const studio::ImportOutcome rx = nm.import_chart_file(src_xbgd);
+        check(rx.ok && rx.rel_path == L"charts\\外部.xbgd" &&
+                  xg::file_exists(dir + L"\\charts\\外部.xbgd"),
+              "nocharts: xbgd import copies into auto-created charts",
+              xg::to_u8(rx.report.head));
+        _wunlink((chartsDir + L"\\缺目录导入.xbgd").c_str());
+        _wunlink((chartsDir + L"\\外部.xbgd").c_str());
+        _wunlink(src_json.c_str());
+        _wunlink(src_xbgd.c_str());
+        _wrmdir(chartsDir.c_str());
+        _wrmdir(dir.c_str());
+    }
+
+    std::printf("\n[14] R 还原快照：导入谱打开即保存；量化失败不写假快照；步进/写法一并还原\n");
+    {
+        const std::wstring dir = L".\\test_raw_snapshot_tmp";
+        const std::wstring chartsDir = dir + L"\\charts";
+        _wmkdir(dir.c_str());
+        _wmkdir(chartsDir.c_str());
+
+        // 1) 导入 JSON（带 imported: 头）：打开编辑器即保存导入时快照，先手工编辑再量化仍能还原
+        const std::wstring src = dir + L"\\raw.json";
+        xg::file_write_all(src, "{\"title\":\"快照\",\"bpm\":120,\"sheet\":\"A S D\"}");
+        StudioModel m;
+        m.set_base_dir(dir);
+        const studio::ImportOutcome r = m.import_chart_file(src);
+        check(r.ok, "raw snapshot: import ok", xg::to_u8(r.report.head));
+        int idx = -1;
+        for (int i = 0; i < (int)m.charts().size(); ++i)
+            if (m.charts()[i].chart_file == r.rel_path) { idx = i; break; }
+        check(idx >= 0 && m.open_editor(idx), "raw snapshot: open imported chart");
+        const auto imported = m.editor_chart().notes;
+        const int imported_step = m.editor_chart().step;
+        const bool imported_event = m.editor_chart().event_mode;
+        check(imported.size() == 3 && imported_step == 8 && imported_event,
+              "raw snapshot: imported chart starts at step 8 / event mode");
+        // 手工编辑（改按下）+ 量化（会改 step）后，R 应回到导入时状态而不是“首次量化前”
+        m.editor_set_value_ms(0, 1, 100, 20);
+        check(m.editor_chart().notes[0].hold != imported[0].hold, "raw snapshot: manual edit applied");
+        check(m.editor_quantize_ex(16, 100, 20).find(L"量化") != std::wstring::npos,
+              "raw snapshot: quantize_ex runs");
+        check(m.editor_chart().step == 16, "raw snapshot: quantize_ex changed step to 16");
+        const std::wstring rmsg = m.editor_restore_raw(20);
+        check(rmsg.find(L"还原") != std::wstring::npos, "raw snapshot: restore message", xg::to_u8(rmsg));
+        check(m.editor_chart().notes.size() == imported.size() &&
+                  m.editor_chart().notes[0].hold == imported[0].hold &&
+                  m.editor_chart().notes[1].at == imported[1].at &&
+                  m.editor_chart().step == imported_step &&
+                  m.editor_chart().event_mode == imported_event,
+              "raw snapshot: restored to import-time notes + step + event_mode",
+              std::to_string(m.editor_chart().notes[0].hold) + "/" +
+                  std::to_string(m.editor_chart().step));
+
+        // 2) 非导入谱：量化因超差被拒绝时不得写入快照
+        const std::string off_grid =
+            "title: 远离网格\nbpm: 120\nstep: 8\nlead: 0ms\nmode: event\n\n@130 1 280\n";
+        const std::wstring off_rel = L"charts\\远离网格.xbgd";
+        xg::file_write_all(dir + L"\\" + off_rel, off_grid);
+        StudioModel nm;
+        nm.set_base_dir(dir);
+        check(nm.add_chart_from_text(off_rel, off_grid) && nm.open_editor(0),
+              "raw snapshot: off-grid chart opened");
+        const std::wstring qmsg = nm.editor_quantize(20);
+        check(qmsg.find(L"离网格太远") != std::wstring::npos, "raw snapshot: off-grid quantize rejected",
+              xg::to_u8(qmsg));
+        check(nm.editor_restore_raw(20).find(L"没有可还原") != std::wstring::npos,
+              "raw snapshot: rejected quantize leaves no snapshot");
+
+        _wunlink((dir + L"\\" + r.rel_path).c_str());
+        _wunlink(src.c_str());
+        _wunlink((dir + L"\\" + off_rel).c_str());
         _wrmdir(chartsDir.c_str());
         _wrmdir(dir.c_str());
     }

@@ -1,4 +1,4 @@
-// app_main.cpp —— xbgd-studio 最小主程序（M0 + M1 原型）
+// app_main.cpp —— 布谷音盒 跟弹层最小主程序（M0 + M1 原型）
 //
 // 目标：用最小代价验完这条主链路——
 //   加载 .xbgd  →  分层窗口  →  预烘焙 DIB 逐帧绘制  →  键盘只读钩子判定
@@ -150,12 +150,23 @@ inline const JudgeWindow& jw() { return kJudgeWindows[g_judge_mode]; }
 // 方向键、[ ] 这些全局开关，减少和游戏抢键。只剩绑定键本身（轨道 / 播放暂停 / 对齐 / 退出）。
 // 进曲后先对齐、音符停在起点等待，按「播放 / 暂停」键才开始滚动。
 studio::KeyBindings g_keys;
+// 普通 7 轨谱改键映射状态：g_remap_down[lane] = 该轨自定义物理键已映射注入固定游戏键（按下态）。
+// 改绑只是玩家侧映射：按自定义键时吞掉物理键，向游戏发送该轨固定键 A/S/D/F/J/K/L（按 Z 发 A）。
+bool g_remap_down[kLanes] = {};
+// 键组物理键按住态：[组][槽位]；组 0/1 = 2K F / J 轨，组 2 = 1K 单轨；槽位即 g_keys.group_key 组内下标。
+// 这是物理键电平（用于挡掉键盘自动重复）；每组的按住态归属见 g_group_active。
+bool g_horiz_down[studio::keys::GroupCount][studio::keys::MaxGroupKeys] = {};
+// 键组当前「生效中」的槽位（-1 = 该组没有键在生效）：同轨多键时以最后按下的键为准。
+// 旧键还按着就按下同组新键 → 断开旧键（视为抬起，长按此时结算）并立即重新按下新键，
+// 让同轨连续音不用等旧键完全松开也能判定成功；旧键后来抬起不影响新键。
+int g_group_active[studio::keys::GroupCount] = {-1, -1, -1};
 studio::ManualAlign g_manual;       // settings.ini [align] 手动对齐档案（识别失败兜底 / 手动键微调后保存）
 std::vector<studio::TargetEntry> g_targets;  // settings.ini [target.*] 目标窗口列表（不写死）
 studio::AutoPlayConsent g_consent;  // settings.ini [autoplay] 风险告知授权留痕
 bool g_auto_play = false;           // 自动弹奏开关（闸一）；真正注入还需 consent_valid（闸二）
 bool g_click_through_pref = true;   // 演奏时点击穿透（--no-click-through 关掉）
 int  g_fold_keys = kFullKeys;       // 当前谱面的折叠键数（加载谱面时从 chart.fold_keys 同步），7 = 普通谱
+bool g_fold_horiz = false;          // 横向2K：fold: 2 + fold_style: horizontal（左侧两键竖排、音符横移）
 
 // 手动合并的长按单元：来自谱面 merge_group，决定按住期间的逐键注入序列。
 std::vector<FoldUnit> g_fold_units;             // 以 group id 直接下标
@@ -583,6 +594,19 @@ bool game_in_foreground() {
     return game_window_present() && GetForegroundWindow() == g_game_hwnd;
 }
 
+inline bool horizontal_active();
+// 键组激活：2K 谱面（横向 / 竖向）用 2K 两组（F / J 轨），1K 谱面用 1K 组（单轨）。
+inline bool key_groups_active();
+// 键组查询：在激活的键组里查 vk；返回组下标（0/1/2），*disp_out 写显示轨，*slot_out 写槽位；
+// 不属于激活键组返回 -1。
+inline int key_group_lookup(int vk, int* disp_out = nullptr, int* slot_out = nullptr);
+
+// 普通 7 轨改键映射（按 Z 发 A）：返回 true 表示该键已由映射处理并需吞掉物理键
+// （事件已入队叠层判定）；返回 false 走原有透传入队。实现在 g_app 之后。
+bool remap_key_filter(int vk, bool down);
+// 释放所有由改键映射注入的固定游戏键（退出 / 曲终 / 暂停 / 暂停切出前台时调用）。
+void remap_release_all();
+
 LRESULT CALLBACK key_proc(int code, WPARAM wp, LPARAM lp) {
     const bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
     const bool up   = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
@@ -608,13 +632,21 @@ LRESULT CALLBACK key_proc(int code, WPARAM wp, LPARAM lp) {
         // 免得影响用户在别的程序里打字。
         if (fold_inject_armed() && !g_manual_mode && game_in_foreground()) {
             bool is_fold_key = false;
-            for (int d = 0; d < g_fold_keys && !is_fold_key; ++d)
-                if (vk == g_keys.lane[fold_key_index(d)]) is_fold_key = true;
+            if (key_groups_active()) {
+                // 2K / 1K 键组：组内全部物理键都算轨道键（如 2K 的 D/S/A、K/L/;，1K 的 8 个键）
+                is_fold_key = key_group_lookup(vk) >= 0;
+            } else {
+                for (int d = 0; d < g_fold_keys && !is_fold_key; ++d)
+                    if (vk == g_keys.lane[fold_key_index(d)]) is_fold_key = true;
+            }
             if (is_fold_key) {
                 keyq_push(vk, qpc_us(), down);
                 return 1;   // 吞掉：游戏不会收到玩家物理键，只收到注入的原始键
             }
         }
+        // 普通 7 轨谱改键映射：游戏内 A S D F J K L 固定不可改；玩家按自定义轨道键时
+        // 吞掉物理键，向游戏注入该轨对应的固定键（按 Z 发 A），事件照常入队给叠层判定。
+        if (!g_manual_mode && remap_key_filter(vk, down)) return 1;
         keyq_push(vk, qpc_us(), down);
     }
     return CallNextHookEx(nullptr, code, wp, lp);
@@ -634,6 +666,8 @@ inline bool injection_allowed() {
     return auto_play_armed() || fold_inject_armed();
 }
 
+extern FILE* g_log;   // 运行日志（定义在下方；注入失败时写入）
+
 // 真正的 SendInput 出口。按下必须过闸；松开绕过闸，避免授权中途失效时卡键。
 void inject_key_raw(int vk, bool down) {
     if (vk <= 0) return;
@@ -648,7 +682,17 @@ void inject_key_raw(int vk, bool down) {
         vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT ||
         vk == VK_INSERT || vk == VK_DELETE)
         in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-    SendInput(1, &in, sizeof(INPUT));
+    if (SendInput(1, &in, sizeof(INPUT)) == 0) {
+        // 目标进程完整性级别更高（管理员权限）时会被系统静默拦截：记录日志并限流，避免刷屏
+        static int warned = 0;
+        if (g_log && warned < 20) {
+            ++warned;
+            fprintf(g_log, "inject: SendInput failed vk=0x%02X down=%d err=%lu%s\n",
+                    (unsigned)vk, (int)down, (unsigned long)GetLastError(),
+                    warned == 20 ? " (further failures suppressed)" : "");
+            fflush(g_log);
+        }
+    }
 }
 
 void inject_key(int vk, bool down) {
@@ -664,14 +708,23 @@ void auto_press(int lane) {
     // 主循环检测到前台切走会自动暂停自动弹奏并松开已按键；这里再兜一道。
     if (!game_in_foreground()) return;
     g_auto_injected[lane] = true;
-    inject_key(g_keys.lane[lane], true);
+    // 游戏内轨道键固定为 A S D F J K L；自定义键位只影响玩家按什么键，注入始终发固定键
+    inject_key(studio::keys::kGameLaneKeys[lane], true);
 }
 void auto_release(int lane) {
     // 松开不做授权判断：授权撤销 / 曲终时也必须把已按下的键放掉。
     if (lane < 0 || lane >= kLanes) return;
     if (!g_auto_injected[lane]) return;
     g_auto_injected[lane] = false;
-    inject_key_raw(g_keys.lane[lane], false);
+    inject_key_raw(studio::keys::kGameLaneKeys[lane], false);
+}
+
+void remap_release_all() {
+    for (int l = 0; l < kLanes; ++l) {
+        if (!g_remap_down[l]) continue;
+        g_remap_down[l] = false;
+        inject_key_raw(studio::keys::kGameLaneKeys[l], false);
+    }
 }
 void fold_release_injected(int disp);   // 多键折叠：松开某显示轨已注入的键（下方定义）
 // 多键折叠注入状态定义在下方折叠注入区；auto_release_all 兜底清空时也要用到。
@@ -680,6 +733,7 @@ extern bool g_lane_injected[kLanes];               // 原始音级当前是否�
 extern int  g_lane_owner[kLanes];                  // 当前按下态归属的显示轨
 void auto_release_all() {
     for (int l = 0; l < kLanes; ++l) auto_release(l);
+    remap_release_all();             // 普通 7 轨改键映射注入的固定键也一并松开
     for (int d = 0; d < kLanes; ++d) {
         fold_release_injected(d);
         g_unit_idx[d] = -1;
@@ -713,7 +767,7 @@ void fold_inject_lanes(int disp, const int* lanes, int cnt, bool down) {
         for (int lane = 0; lane < kLanes; ++lane) {
             const unsigned int bit = 1u << lane;
             if (!(mask & bit)) continue;
-            inject_key_raw(g_keys.lane[lane], false);  // 授权失效也必须松开
+            inject_key_raw(studio::keys::kGameLaneKeys[lane], false);  // 游戏固定键，授权失效也必须松开
             g_lane_injected[lane] = false;
             if (g_lane_owner[lane] == disp) g_lane_owner[lane] = -1;
             mask &= ~bit;
@@ -737,9 +791,10 @@ void fold_inject_lanes(int disp, const int* lanes, int cnt, bool down) {
                 g_fold_injected_mask[old] &= ~bit;
                 g_press_lanes_mask[old] &= ~bit;   // 旧显示轨不再持有该音，暂停恢复时不会抢回
             }
-            inject_key_raw(g_keys.lane[lane], false);
+            inject_key_raw(studio::keys::kGameLaneKeys[lane], false);
         }
-        inject_key(g_keys.lane[lane], true);
+        // 游戏固定轨道键（A S D F J K L）：改绑只影响玩家按键，不改游戏键位
+        inject_key(studio::keys::kGameLaneKeys[lane], true);
         g_lane_injected[lane] = true;
         g_lane_owner[lane] = disp;
         mask |= bit;
@@ -786,11 +841,13 @@ struct Fx {
     i64 t0;
 };
 
-// --key-at=<ms>:<token>,...：调试用，在会话内指定时刻向判定队列投递一次合成
+// --key-at=<ms>:<token>[:<hold_ms>],...：调试用，在会话内指定时刻向判定队列投递一次合成
 // 按下 + 抬起（和钩子写入的是同一个队列、同一套分发；不验证钩子收键本身）。
+// 可选的第 3 段是按住时长（默认 45ms），用于模拟「旧键还没松开就按新键」的重叠按键。
 struct TestKey {
     i64 at_ms = 0;
     int vk = 0;
+    i64 hold_ms = 45;
     bool down_sent = false;
     bool up_sent = false;
     i64 up_at_ms = 0;
@@ -809,6 +866,12 @@ struct App {
     Font*     f_num   = nullptr;   // 键帽大数字
     Font*     f_note  = nullptr;   // 音符里的数字
     Font*     f_badge = nullptr;   // 键帽下方字母胶囊
+    // 横向2K 对齐游戏后收起为紧凑卡片时的字号（随卡片几何一起缩，避免大圆配小字 / 小圆配大字）
+    Font*     f_note_h  = nullptr;
+    Font*     f_num_h   = nullptr;
+    Font*     f_grade_h = nullptr;
+    Font*     f_badge_h = nullptr;
+    Font*     f_tiny_h  = nullptr;   // 键帽唱名
 
     std::vector<unsigned char> judged;
     std::vector<unsigned char> holding;      // 1 = 头部已命中、正在按住，等松手或走完
@@ -896,6 +959,142 @@ inline int display_color_index(int disp) {
     return display_folded() ? fold_view_color(disp, display_keys()) : disp;
 }
 
+// 横向2K（fold: 2 + fold_style: horizontal）：左侧两键竖排、音符从右向左横移。
+// 仅影响绘制几何；判定、按键映射（F/J）与注入仍走折叠显示轨逻辑。
+inline bool horizontal_active() {
+    return !g_app.demo && g_fold_horiz && g_fold_keys == 2;
+}
+// 键组激活：折叠谱 1K / 2K 走设置页的键组绑定（2K 不分横向与竖向：横向2K 与竖向2K 通用；
+// 1K 用「1K 按键绑定」）。其它折叠键数（3–6）与 7 键普通谱仍走 7 轨 lane 键。
+inline bool key_groups_active() {
+    return !g_app.demo && (g_fold_keys == 1 || g_fold_keys == 2);
+}
+// 显示轨 disp 对应的激活键组下标：2K → 0/1（F 轨 / J 轨）；1K → 2（单轨）；无返回 -1。
+inline int group_for_disp(int disp) {
+    if (!key_groups_active() || disp < 0) return -1;
+    if (g_fold_keys == 2) return disp < studio::keys::HorizLaneCount ? disp : -1;
+    return disp == 0 ? studio::keys::Group1K : -1;
+}
+// 键组查询：只有激活键组内的键算轨道键（键组是权威键表，不回退到 7 轨 lane 键）；
+// 返回组下标（0/1/2）；*disp_out 写显示轨（2K：0/1，1K：0），*slot_out 写组内槽位。
+inline int key_group_lookup(int vk, int* disp_out, int* slot_out) {
+    if (!key_groups_active() || vk <= 0) return -1;
+    const int g_first = (g_fold_keys == 2) ? 0 : studio::keys::Group1K;
+    const int g_num   = (g_fold_keys == 2) ? studio::keys::HorizLaneCount : 1;
+    for (int g = g_first; g < g_first + g_num; ++g) {
+        const int n = g_keys.group_count(g);
+        for (int s = 0; s < n; ++s) {
+            if (g_keys.group_key(g, s) == vk) {
+                if (disp_out) *disp_out = (g_fold_keys == 2) ? g : 0;
+                if (slot_out) *slot_out = s;
+                return g;
+            }
+        }
+    }
+    return -1;
+}
+
+// 普通 7 轨改键映射（按 Z 发 A）是否可生效：跟弹滚动中、非折叠普通谱、非演示、
+// 非自动弹奏、非手动对齐、已取得有效风险告知授权（改绑属于截获按键输入），
+// 且目标游戏窗口确实在前台（SendInput 会发给前台窗口）。
+// 未授权时自定义键一律不拦截，按键盘原生输入透传。
+bool remap_armed() {
+    return !g_app.demo && !g_manual_mode && !auto_play_armed() &&
+           studio::consent_valid(g_consent) &&
+           g_app.running && !g_app.finished && !display_folded() && game_in_foreground();
+}
+
+// 普通 7 轨改键映射：游戏内 A S D F J K L 固定不可改，设置页改绑只是玩家按键映射。
+// 玩家按自定义轨道键时：吞掉物理键并注入该轨固定游戏键（按 Z 发 A），事件照常入队判定。
+// 返回 true = 已处理且物理键需吞掉；false = 不属于映射范围，交回原有透传/折叠流程。
+bool remap_key_filter(int vk, bool down) {
+    int fixed = 0;
+    const int lane = studio::remap_lane_for_key(g_keys, vk, &fixed);
+    if (lane < 0) return false;              // 非自定义轨道键（默认键 / 动作键 / 未绑定键）
+    if (g_remap_down[lane]) {
+        // 之前已由映射按下：自动重复的 down 只入队不重复注入；up 同步释放固定键
+        if (!down) {
+            g_remap_down[lane] = false;
+            inject_key_raw(fixed, false);
+        }
+        keyq_push(vk, qpc_us(), down);
+        return true;
+    }
+    if (!down) return false;                 // 未映射过的抬起不拦截
+    if (!remap_armed()) return false;
+    g_remap_down[lane] = true;
+    inject_key_raw(fixed, true);
+    keyq_push(vk, qpc_us(), true);
+    return true;
+}
+
+struct HGeom {
+    float key_x = 80.0f;       // 判定点（键帽圆心）x
+    float row_y[2] = {300.0f, 420.0f};   // 上键 / 下键圆心 y
+    float row_gap = 120.0f;    // 两键圆心纵向间距
+    float key_r = 32.0f;
+    float note_r = 22.0f;
+    float scale = 1.0f;        // 相对对齐实测键帽的元素缩放
+    float k = 1.0f;            // 设计单位系数：字号 / 线宽 / 内边距 / 字母胶囊
+    bool  card = false;        // 对齐游戏后：收起为居中的浮动面板，不再铺满整个窗口
+    float panel_l = 0.0f, panel_r = 0.0f, panel_t = 0.0f, panel_b = 0.0f;
+    double ppu = 0.3;          // px / us（横向）
+};
+HGeom horiz_geom() {
+    // 识别（对齐）游戏成功后按参考样式整体缩小：横向2K不再铺满窗口，
+    // 而是收成一块居中的浮动面板（纵向中心 43% 窗口，宽度由竖向行程决定），
+    // 键帽 / 音符 / 字号 / 两行间距按实测尺寸的一半（回到设计比例），
+    // 音符只在面板内部从右向左滑。
+    constexpr float kCardScale   = 0.50f;
+    constexpr float kCardCenterY = 0.43f;
+    HGeom h;
+    if (g_L.aligned) {
+        h.card   = true;
+        h.scale  = kCardScale;
+        h.key_r  = std::max(12.0f, g_L.key_r * h.scale);
+        h.k      = std::max(0.35f, g_L.k * h.scale);
+        h.note_r = std::max(8.0f, g_L.note_r * h.scale);
+        // 与竖向端统一：横向进场行程 = 竖向的 (判定行 - 进场顶端)，
+        // 像素/时间比例也沿用竖向的 ppu。这样同一首歌横竖两版音符间距、
+        // 长按拖尾长度、提前看到的时间完全一致；面板宽度随行程收窄并居中。
+        const float travel_px = std::max(g_L.cy - g_L.top_y, h.key_r * 2.0f);
+        const float left_pad  = h.key_r + 10.0f * h.k;
+        const float pw = std::min((float)g_L.win_w, travel_px + left_pad);
+        h.panel_l = ((float)g_L.win_w - pw) * 0.5f;
+        h.panel_r = h.panel_l + pw;
+        h.row_gap = std::max(g_L.spacing * h.scale, h.key_r * 2.0f + 24.0f * h.k);
+        const float center_y = (float)g_L.win_h * kCardCenterY;
+        h.row_y[0] = center_y - h.row_gap * 0.5f;
+        h.row_y[1] = center_y + h.row_gap * 0.5f;
+        h.panel_t = h.row_y[0] - h.key_r - 12.0f * h.k;
+        h.panel_b = h.row_y[1] + h.key_r + 22.0f * h.k;   // 含下键字母胶囊
+        h.key_x   = h.panel_l + left_pad;
+        h.ppu     = (double)g_L.ppu;
+        return h;
+    }
+    // 未对齐（独立设计窗口）：沿用窗口内铺开的设计尺寸
+    h.key_r = std::max(14.0f, g_L.key_r);
+    h.k     = g_L.k;
+    const float usable_h = std::max(h.key_r * 2.0f + 20.0f,
+                                    (float)g_L.win_h - g_L.top_y - 84.0f);
+    h.row_gap = std::max(g_L.spacing, h.key_r * 2.0f + 14.0f);
+    if (h.row_gap > usable_h * 0.62f) h.row_gap = usable_h * 0.62f;
+    if (h.row_gap < h.key_r * 2.0f + 6.0f) h.row_gap = h.key_r * 2.0f + 6.0f;
+    const float center_y = g_L.top_y + usable_h * 0.5f;
+    h.row_y[0] = center_y - h.row_gap * 0.5f;
+    h.row_y[1] = center_y + h.row_gap * 0.5f;
+    h.key_x = h.key_r + 28.0f;
+    if (h.key_x > (float)g_L.win_w * 0.32f)
+        h.key_x = std::max(h.key_r + 8.0f, (float)g_L.win_w * 0.32f);
+    h.note_r  = std::max(10.0f, g_L.note_r);
+    h.panel_l = 0.0f;
+    h.panel_r = (float)g_L.win_w;
+    h.panel_t = h.row_y[0] - h.row_gap * 0.5f - 12.0f;
+    h.panel_b = h.row_y[1] + h.row_gap * 0.5f + 12.0f;
+    h.ppu = (double)g_L.ppu;   // 与竖向端同一比例（px / µs）
+    return h;
+}
+
 // 字体按布局缩放重建：对齐游戏后键帽半径变大（32 → 53 这类），
 // 音符里的数字与判定文字要跟着大，HUD 的固定文字不跟着变。
 FontFamily* g_fam = nullptr;
@@ -903,7 +1102,8 @@ FontFamily* g_fam = nullptr;
 void build_fonts() {
     Font** all[] = {&g_app.f_title, &g_app.f_sub,   &g_app.f_key,  &g_app.f_combo,
                     &g_app.f_tiny,  &g_app.f_grade, &g_app.f_num,  &g_app.f_note,
-                    &g_app.f_badge};
+                    &g_app.f_badge, &g_app.f_note_h, &g_app.f_num_h, &g_app.f_grade_h,
+                    &g_app.f_badge_h, &g_app.f_tiny_h};
     for (Font** p : all) {
         delete *p;
         *p = nullptr;
@@ -928,12 +1128,20 @@ void build_fonts() {
     g_app.f_num   = new Font(g_fam, 25.0f * k, FontStyleBold, UnitPixel);
     g_app.f_note  = new Font(g_fam, 21.0f * k, FontStyleBold, UnitPixel);
     g_app.f_badge = new Font(g_fam, 10.0f * k, FontStyleBold, UnitPixel);
+    // 横向2K 对齐游戏后的元素基准缩放（与 horiz_geom 的 kCardScale 保持一致）
+    const float kh = k * (g_L.aligned ? 0.50f : 1.0f);
+    g_app.f_note_h  = new Font(g_fam, 21.0f * kh, FontStyleBold, UnitPixel);
+    g_app.f_num_h   = new Font(g_fam, 25.0f * kh, FontStyleBold, UnitPixel);
+    g_app.f_grade_h = new Font(g_fam, 11.0f * kh, FontStyleBold, UnitPixel);
+    g_app.f_badge_h = new Font(g_fam, 10.0f * kh, FontStyleBold, UnitPixel);
+    g_app.f_tiny_h  = new Font(g_fam, 10.5f * kh, FontStyleRegular, UnitPixel);
 }
 
 void free_fonts() {
     Font** all[] = {&g_app.f_title, &g_app.f_sub,   &g_app.f_key,  &g_app.f_combo,
                     &g_app.f_tiny,  &g_app.f_grade, &g_app.f_num,  &g_app.f_note,
-                    &g_app.f_badge};
+                    &g_app.f_badge, &g_app.f_note_h, &g_app.f_num_h, &g_app.f_grade_h,
+                    &g_app.f_badge_h, &g_app.f_tiny_h};
     for (Font** p : all) {
         delete *p;
         *p = nullptr;
@@ -1210,6 +1418,7 @@ double accuracy() {
 //   - 注入：g_fold_units 保留组内每个成员的原始音级与时刻，按住期间逐键发。
 void sync_fold_from_chart() {
     g_fold_keys = valid_fold_keys(g_app.chart.fold_keys) ? g_app.chart.fold_keys : kFullKeys;
+    g_fold_horiz = (g_fold_keys == 2 && g_app.chart.fold_horizontal);
     // 兜底：即使谱面绕过了解析层校验，越界显示轨也先归一到 0..fold_keys-1，
     // 避免跟弹层只监听 fold_keys 个物理键却存在永远按不到 / 画到轨道外的音符。
     if (g_fold_keys < kFullKeys) fold_normalize_views(g_app.chart);
@@ -1250,6 +1459,7 @@ void sync_fold_from_chart() {
 
 void reset_session() {
     lane_sound_stop_all();          // 重开一局：先松开上一局可能仍按住的按键音
+    remap_release_all();            // 改键映射注入的固定键也先松开
     g_app.judged.assign(g_app.chart.notes.size(), 0);
     g_app.holding.assign(g_app.chart.notes.size(), 0);
     g_app.head_grade.assign(g_app.chart.notes.size(), (signed char)kPerfect);
@@ -1258,6 +1468,10 @@ void reset_session() {
         g_app.held[l] = false;
         g_unit_idx[l] = -1;
         g_unit_step[l] = 0;
+    }
+    for (int g = 0; g < studio::keys::GroupCount; ++g) {
+        for (int s = 0; s < studio::keys::MaxGroupKeys; ++s) g_horiz_down[g][s] = false;
+        g_group_active[g] = -1;
     }
     g_app.fx.clear();
     g_app.combo = g_app.max_combo = g_app.score = 0;
@@ -1473,6 +1687,41 @@ void release_lane(int disp, i64 tj) {
     }
 }
 
+// 键组物理键事件：按显示轨归并组内多键（2K：F 轨组 / J 轨组；1K：单组最多 8 键）。
+// 每组同一时刻只有一个「生效键」：
+//   · 按下：同轨旧键还按着就按同组新键 → 先断开旧键（释放显示轨，长按在此结算），
+//     再立刻重新按下新键 —— 同轨连续音不必等旧键完全松开，按 J 还没抬就按 K 也算 K 按下。
+//   · 抬起：只有生效键抬起才释放显示轨；已被新键断开的旧键抬起不再影响显示轨。
+//   · 键盘自动重复（同一物理键重复 down）忽略。返回 true 表示 vk 已归属激活键组（调用方不再走普通轨道匹配）。
+bool group_key_event(int vk, bool down, i64 te) {
+    int lane = -1, slot = -1;
+    const int g = key_group_lookup(vk, &lane, &slot);
+    if (g < 0 || lane < 0 || slot < 0 || slot >= studio::keys::MaxGroupKeys) return false;
+    if (down) {
+        if (g_horiz_down[g][slot]) return true;        // 自动重复（含已被新键断开的旧键）
+        g_horiz_down[g][slot] = true;
+        const int prev = g_group_active[g];
+        g_group_active[g] = slot;
+        if (prev >= 0 && prev != slot) {
+            // 同轨旧键还没松开就按了新键：断开旧键（释放显示轨），随后立刻重新按下新键
+            release_lane(lane, te);
+        }
+        press_lane(lane, te);
+    } else {
+        const bool isActive = (g_group_active[g] == slot);
+        const bool wasDown = g_horiz_down[g][slot];
+        g_horiz_down[g][slot] = false;
+        if (isActive) {
+            g_group_active[g] = -1;
+            release_lane(lane, te);                    // 生效键抬起：释放显示轨
+        } else if (!wasDown && g_group_active[g] < 0) {
+            // 未登记按下的键抬起（手动对齐时按键不进键组）：兜底清掉可能残留的按住态
+            release_lane(lane, te);
+        }
+    }
+    return true;
+}
+
 // 每帧收口：松手（含丢失 keyup 的兜底）与"按满整条"两种结局
 void tick_holds(i64 tj) {
     for (size_t i = 0; i < g_app.chart.notes.size(); ++i) {
@@ -1533,6 +1782,15 @@ void resume_injections() {
         for (int l = 0; l < kLanes; ++l)
             if (g_app.held[l]) auto_press(l);
     }
+    // 普通 7 轨改键映射：暂停时释放过注入键，恢复时按物理键仍按住的状态补发固定键
+    if (remap_armed()) {
+        for (int l = 0; l < kLanes; ++l) {
+            if (g_keys.lane[l] == studio::keys::kGameLaneKeys[l]) continue;
+            if ((GetAsyncKeyState(g_keys.lane[l]) & 0x8000) == 0) continue;
+            g_remap_down[l] = true;
+            inject_key_raw(studio::keys::kGameLaneKeys[l], true);
+        }
+    }
     if (!fold_inject_armed()) return;
     const int nkeys = display_keys();
     for (int disp = 0; disp < nkeys; ++disp) {
@@ -1569,6 +1827,7 @@ void pause_playing(i64 now) {
         auto_release(l);             // 释放自动弹奏注入的键
     }
     if (auto_play_armed()) auto_release_all();   // 兜底：未 held 的残留注入键也一并松开
+    remap_release_all();             // 普通 7 轨改键映射：暂停先松开固定键，恢复时按物理键重发
     lane_sound_stop_all();           // 暂停时按住音的按键全部停声
     g_app.played_us += (double)(now - g_app.run_t0) * g_app.speed;
     g_app.running = false;
@@ -1587,10 +1846,41 @@ void resync_held_keys() {
     if (g_app.demo || auto_play_armed()) return;   // 演示 / 自动弹奏不走物理键盘按住态
     const i64 now = qpc_us();
     const i64 tj = song_us_at(now) - (i64)(g_app.judge_ms * 1000.0);
+    if (key_groups_active()) {
+        // 键组（2K 两组 / 1K 单组）：物理电平以实际键态为准，生效键优先沿用原槽位，
+        // 失效时改取仍按着的最靠前槽位（与按下时「最后按下的键生效」一致）。
+        const int g_first = (g_fold_keys == 2) ? 0 : studio::keys::Group1K;
+        const int g_num   = (g_fold_keys == 2) ? studio::keys::HorizLaneCount : 1;
+        for (int g = g_first; g < g_first + g_num; ++g) {
+            const int lane = (g_fold_keys == 2) ? g : 0;
+            const int n = g_keys.group_count(g);
+            const int keep = g_group_active[g];
+            bool keepDown = false;
+            for (int s = 0; s < studio::keys::MaxGroupKeys; ++s) {
+                const bool d = s < n && (GetAsyncKeyState(g_keys.group_key(g, s)) & 0x8000) != 0;
+                g_horiz_down[g][s] = d;
+                if (s == keep && d) keepDown = true;
+            }
+            int active = keepDown ? keep : -1;
+            if (active < 0)
+                for (int s = 0; s < studio::keys::MaxGroupKeys; ++s)
+                    if (g_horiz_down[g][s]) { active = s; break; }
+            g_group_active[g] = active;
+            const bool down = active >= 0;
+            if (down && !g_app.held[lane]) press_lane(lane, tj);
+            else if (!down && g_app.held[lane]) release_lane(lane, tj);
+        }
+        return;
+    }
     const int nkeys = display_keys();
     for (int l = 0; l < nkeys; ++l) {
         const int physIdx = display_folded() ? fold_key_index(l) : l;
         const bool down = (GetAsyncKeyState(g_keys.lane[physIdx]) & 0x8000) != 0;
+        // 改键映射状态同步（仅普通 7 轨）：物理键已松开但映射按下态还在 → 补发固定键抬起
+        if (!display_folded() && !down && g_remap_down[l]) {
+            g_remap_down[l] = false;
+            inject_key_raw(studio::keys::kGameLaneKeys[l], false);
+        }
         if (down && !g_app.held[l]) press_lane(l, tj);
         else if (!down && g_app.held[l]) release_lane(l, tj);
     }
@@ -1617,13 +1907,17 @@ void sweep_miss(i64 tj) {
 // 圆形键帽：奶白键面 + 大号数字 + 唱名，字母压在一个深色小胶囊里（对齐参考样式）。
 // 对齐游戏后（glyphs=false）不画键面与文字——游戏自己已经画了同样的圆和数字，
 // 再叠一层只会双影；只留一圈极淡的描边，峰值时由动态层的判定环负责反馈。
-void draw_keycap(Graphics& g, int disp, float cx) {
-    const float cy = g_L.cy;
-    const float r  = g_L.key_r;
-    const float k  = g_L.k;
+void draw_keycap(Graphics& g, int disp, float cx, float cy, bool force_glyphs = false,
+                 float radius = -1.0f, float kscale = -1.0f,
+                 Font* f_num = nullptr, Font* f_badge = nullptr, Font* f_sol = nullptr) {
+    const float r  = radius > 0.0f ? radius : g_L.key_r;
+    const float k  = kscale > 0.0f ? kscale : g_L.k;
+    Font* const nf = f_num ? f_num : g_app.f_num;
+    Font* const bf = f_badge ? f_badge : g_app.f_badge;
+    Font* const sf = f_sol ? f_sol : g_app.f_tiny;
     const int physIdx = display_folded() ? fold_key_index(disp) : disp;
 
-    if (!g_L.glyphs) {
+    if (!g_L.glyphs && !force_glyphs) {
         stroke_circle(g, cx, cy, r + 1.5f, 1.6f, rgba(110, 58, 236, 226));   // (a,r,g,b)
         return;
     }
@@ -1644,7 +1938,7 @@ void draw_keycap(Graphics& g, int disp, float cx) {
     {
         wchar_t num[4];
         swprintf(num, 4, L"%d", disp + 1);
-        put_text(g, num, RectF(cx - r, cy - 23.0f * k, r * 2.0f, 27.0f * k), *g_app.f_num,
+        put_text(g, num, RectF(cx - r, cy - 23.0f * k, r * 2.0f, 27.0f * k), *nf,
                  rgba(255, 76, 60, 44), StringAlignmentCenter, StringAlignmentCenter);
     }
     {
@@ -1652,16 +1946,22 @@ void draw_keycap(Graphics& g, int disp, float cx) {
         const int src = physIdx;
         wchar_t sol[8];
         ::MultiByteToWideChar(CP_UTF8, 0, lane_solfege(src), -1, sol, 8);
-        put_text(g, sol, RectF(cx - r, cy + 3.0f * k, r * 2.0f, 13.0f * k), *g_app.f_tiny,
+        put_text(g, sol, RectF(cx - r, cy + 3.0f * k, r * 2.0f, 13.0f * k), *sf,
                  rgba(215, 122, 97, 72), StringAlignmentCenter, StringAlignmentCenter);
     }
     {
         const float pw = 25.0f * k, ph = 17.0f * k;
         const float px = cx - pw * 0.5f, py = cy + r + 2.0f;
         fill_round(g, RectF(px, py, pw, ph), ph * 0.5f, rgba(235, 74, 58, 44));
-        // 设计尺寸才画键帽；键名取玩家实际要按的物理键（折叠后是映射键）
-        const std::wstring kname = studio::key_label(g_keys.lane[physIdx]);
-        put_text(g, kname.c_str(), RectF(px, py + 1.0f, pw, ph - 2.0f), *g_app.f_badge,
+        // 设计尺寸才画键帽；键名取玩家实际要按的物理键（折叠后是映射键）。
+        // 1K / 2K 折叠谱下显示该显示轨所在「键组」的主键（组内第 1 个键），与实际判定键一致。
+        const int badgeGroup = group_for_disp(disp);
+        const int badgeVk =
+            (badgeGroup >= 0 && g_keys.group_count(badgeGroup) > 0)
+                ? g_keys.group_key(badgeGroup, 0)
+                : g_keys.lane[physIdx];
+        const std::wstring kname = studio::key_label(badgeVk);
+        put_text(g, kname.c_str(), RectF(px, py + 1.0f, pw, ph - 2.0f), *bf,
                  rgba(250, 255, 248, 236), StringAlignmentCenter, StringAlignmentCenter);
     }
 }
@@ -1755,45 +2055,74 @@ void draw_static(Graphics& g) {
     }
     const Chart& c = g_app.chart;
     const float k = g_L.k;
+    const bool horiz = horizontal_active();
+    HGeom hg;
+    if (horiz) hg = horiz_geom();
 
     // 底板：对齐游戏时只压住轨道带，不糊住整个画面
     if (g_app.panel) {
-        const float pt = g_L.aligned ? g_L.panel_t : 0.0f;
-        const float pb = g_L.aligned ? g_L.panel_b : (float)g_L.win_h;
-        const float pl = g_L.aligned ? g_L.panel_l : 0.0f;
-        const float pr = g_L.aligned ? g_L.panel_r : (float)g_L.win_w;
-        fill_round(g, RectF(pl, pt, pr - pl, pb - pt), g_L.aligned ? 14.0f : 18.0f,
+        if (horiz) {
+        // 横向2K：对齐游戏后是居中的紧凑卡片；未对齐时仍是窗口内铺开的面板带
+        fill_round(g, RectF(hg.panel_l, hg.panel_t, hg.panel_r - hg.panel_l,
+                            hg.panel_b - hg.panel_t),
+                   hg.card ? std::max(8.0f, 14.0f * hg.k) : 14.0f,
                    rgba(150, 14, 16, 22));
+    } else {
+            const float pt = g_L.aligned ? g_L.panel_t : 0.0f;
+            const float pb = g_L.aligned ? g_L.panel_b : (float)g_L.win_h;
+            const float pl = g_L.aligned ? g_L.panel_l : 0.0f;
+            const float pr = g_L.aligned ? g_L.panel_r : (float)g_L.win_w;
+            fill_round(g, RectF(pl, pt, pr - pl, pb - pt), g_L.aligned ? 14.0f : 18.0f,
+                       rgba(150, 14, 16, 22));
+        }
     }
 
-    // 轨道（到键帽上沿为止）与分隔线
     const int nkeys = display_keys();
-    const float laneH = g_L.cy - g_L.key_r - g_L.top_y;
-    for (int i = 0; i < nkeys; ++i) {
-        float cxPos = display_cx(i);
-        float x = cxPos - g_L.spacing * 0.5f;
-        fill_rect(g, RectF(x + 1.0f, g_L.top_y, g_L.spacing - 2.0f, laneH),
-                  rgba(i % 2 ? 10 : 5, 255, 255, 255));
-        fill_rect(g, RectF(x, g_L.top_y, 1.0f, laneH), rgba(20, 255, 255, 255));
-    }
-    fill_rect(g, RectF(display_cx(nkeys - 1) + g_L.spacing * 0.5f, g_L.top_y, 1.0f, laneH),
-              rgba(20, 255, 255, 255));
+    if (horiz) {
+        // 横向2K：两条横向轨道 + 左侧竖排两键（各自画完整键帽，对齐游戏时也保留）
+        const float x0 = std::max(0.0f, hg.key_x - hg.key_r - 10.0f * hg.k);
+        const float lw = std::max(1.0f, hg.panel_r - x0);
+        for (int i = 0; i < 2; ++i) {
+            const float y = hg.row_y[i];
+            fill_rect(g, RectF(x0 + 1.0f, y - hg.row_gap * 0.5f + 1.0f, std::max(0.0f, lw - 2.0f),
+                               std::max(0.0f, hg.row_gap - 2.0f)),
+                      rgba(i % 2 ? 10 : 5, 255, 255, 255));
+            fill_rect(g, RectF(x0, y - hg.row_gap * 0.5f, lw, 1.0f), rgba(20, 255, 255, 255));
+        }
+        fill_rect(g, RectF(x0, hg.row_y[1] + hg.row_gap * 0.5f, lw, 1.0f), rgba(20, 255, 255, 255));
+        for (int i = 0; i < 2; ++i)
+            draw_keycap(g, i, hg.key_x, hg.row_y[i], true, hg.key_r, hg.k,
+                        g_app.f_num_h, g_app.f_badge_h, g_app.f_tiny_h);
+    } else {
+        // 轨道（到键帽上沿为止）与分隔线
+        const float laneH = g_L.cy - g_L.key_r - g_L.top_y;
+        for (int i = 0; i < nkeys; ++i) {
+            float cxPos = display_cx(i);
+            float x = cxPos - g_L.spacing * 0.5f;
+            fill_rect(g, RectF(x + 1.0f, g_L.top_y, g_L.spacing - 2.0f, laneH),
+                      rgba(i % 2 ? 10 : 5, 255, 255, 255));
+            fill_rect(g, RectF(x, g_L.top_y, 1.0f, laneH), rgba(20, 255, 255, 255));
+        }
+        fill_rect(g, RectF(display_cx(nkeys - 1) + g_L.spacing * 0.5f, g_L.top_y, 1.0f, laneH),
+                  rgba(20, 255, 255, 255));
 
-    // 五线谱：穿过键帽圆心的细横线，键帽是不透明的，线只在圆之间的缝里露出来
-    for (int i = -2; i <= 2; ++i) {
-        fill_rect(g, RectF(g_L.panel_l, g_L.cy + (float)i * 7.0f * k,
-                           g_L.panel_r - g_L.panel_l, 1.0f),
-                  rgba(52, 252, 246, 230));
-    }
+        // 五线谱：穿过键帽圆心的细横线，键帽是不透明的，线只在圆之间的缝里露出来
+        for (int i = -2; i <= 2; ++i) {
+            fill_rect(g, RectF(g_L.panel_l, g_L.cy + (float)i * 7.0f * k,
+                               g_L.panel_r - g_L.panel_l, 1.0f),
+                      rgba(52, 252, 246, 230));
+        }
 
-    // 键帽
-    for (int i = 0; i < nkeys; ++i) draw_keycap(g, i, display_cx(i));
+        // 键帽
+        for (int i = 0; i < nkeys; ++i) draw_keycap(g, i, display_cx(i), g_L.cy);
+    }
 
     if (!g_app.hud) return;          // 对齐游戏时通常要把 HUD 关掉，别压住游戏自己的按钮
 
     // 标题块（自带的底，不然压在花的桌面上读不出来）
-    fill_round(g, RectF(g_L.panel_l + 8.0f, 6.0f, 246.0f, 54.0f), 10.0f, rgba(140, 6, 8, 12));
-    put_text(g, from_u8(c.title).c_str(), RectF(g_L.panel_l + 18.0f, 12.0f, 226.0f, 24.0f),
+    const float hud_l = horiz ? 12.0f : g_L.panel_l;
+    fill_round(g, RectF(hud_l + 8.0f, 6.0f, 246.0f, 54.0f), 10.0f, rgba(140, 6, 8, 12));
+    put_text(g, from_u8(c.title).c_str(), RectF(hud_l + 18.0f, 12.0f, 226.0f, 24.0f),
              *g_app.f_title, rgba(240, 245, 255, 255), StringAlignmentNear,
              StringAlignmentCenter);
     {
@@ -1801,7 +2130,7 @@ void draw_static(Graphics& g) {
         swprintf(sub, 128, L"bpm %g · step %d · %d 音 · 下落 %.1fs%s", c.bpm, c.step,
                  (int)c.notes.size(), g_travel_ms / 1000.0,
                  g_L.aligned ? L" · 已对齐游戏" : L"");
-        put_text(g, sub, RectF(g_L.panel_l + 18.0f, 36.0f, 246.0f, 16.0f), *g_app.f_tiny,
+        put_text(g, sub, RectF(hud_l + 18.0f, 36.0f, 246.0f, 16.0f), *g_app.f_tiny,
                  g_L.aligned ? rgba(130, 226, 255, 255) : rgba(158, 168, 188, 255));
     }
 
@@ -1850,6 +2179,9 @@ void draw_dynamic(Graphics& g, i64 now) {
     const double ppu = g_L.ppu;
     const float  cy0 = g_L.cy;
     const float  nr  = g_L.note_r;
+    const bool   horiz = horizontal_active();
+    HGeom hg;
+    if (horiz) hg = horiz_geom();
     i64 tp = qpc_us();
     auto lap = [&](int slot) {
         i64 t = qpc_us();
@@ -1860,6 +2192,98 @@ void draw_dynamic(Graphics& g, i64 now) {
     // 音符：奶白圆环 + 轨道色半透明内芯，环里是轨道号；长条是同宽胶囊。
     // 圆心一到判定点就钉住——判定点就是键帽圆心，所以视觉上是"落到键上"。
     // 注意顺序：先按真实圆心算长条尾，再截圆心；否则长条会整体下移一个"越线量"。
+    if (horiz) {
+        // 横向2K：两键在左侧竖排，音符自右向左滑向键帽（x 越小越接近判定点）
+        if (hg.card) {
+            // 对齐后是居中的浮动面板：音符与长条都裁在面板内，从面板右缘进场
+            g.SetClip(RectF(hg.panel_l, hg.panel_t, hg.panel_r - hg.panel_l,
+                            hg.panel_b - hg.panel_t));
+        }
+        const float hnr = hg.note_r;
+        for (size_t i = 0; i < c.notes.size(); ++i) {
+            if (g_app.judged[i]) continue;
+            const Note& n = c.notes[i];
+            const int   disp = note_display_lane(n);
+            const int   colorIdx = display_color_index(disp);
+            const float ky = hg.row_y[(disp & 1)];
+            const double x_raw = (double)hg.key_x + (double)(n.at - s_draw) * hg.ppu;
+            // 只给真正要按住的长音画尾巴；单音（按下即判定）画成圆点，不带小尾巴
+            const double hold_len = is_long_note(n) ? (double)n.hold * hg.ppu : 0.0;
+            const double x_tail = x_raw + hold_len;
+            if (g_app.holding[i]) {
+                if (x_tail > (double)hg.key_x + 1.0) {
+                    const float hw = hnr - 6.0f * hg.k;
+                    const float bl = (float)(x_tail - hg.key_x);
+                    fill_round(g, RectF(hg.key_x, ky - hw, bl, hw * 2.0f), hw,
+                               lane_color(colorIdx, 165));
+                    fill_round(g, RectF(hg.key_x + 5.0f * hg.k, ky - hw + 5.0f * hg.k,
+                                        std::max(0.0f, bl - 10.0f * hg.k),
+                                        hw * 2.0f - 10.0f * hg.k),
+                               hw - 5.0f * hg.k, lane_color(colorIdx, 105));
+                    fill_round(g, RectF((float)x_tail - 6.0f * hg.k, ky - hw, 6.0f * hg.k, hw * 2.0f),
+                               3.0f * hg.k, rgba(240, 252, 255, 225));
+                }
+                continue;
+            }
+            // 过了判定点的音头钉在键帽圆心（与纵向 yc 截在 cy0 对应），而不是滑到左边屏幕外
+            const double xc = std::max(x_raw, (double)hg.key_x);
+            if (xc - hnr > (double)hg.panel_r) continue;   // 音头还在面板右缘之外
+            if (hold_len > 2.0 && x_tail - xc > 2.0) {
+                const float hw = hnr - 6.0f * hg.k;
+                fill_round(g, RectF((float)xc, ky - hw, (float)(x_tail - xc), hw * 2.0f), hw,
+                           lane_color(colorIdx, 135));
+                fill_round(g, RectF((float)xc + 5.0f * hg.k, ky - hw + 5.0f * hg.k,
+                                    (float)(x_tail - xc) - 10.0f * hg.k, hw * 2.0f - 10.0f * hg.k),
+                           hw - 5.0f * hg.k, lane_color(colorIdx, 85));
+            }
+            if (g_L.aligned)
+                stroke_circle(g, (float)xc, ky, hnr + 3.0f * hg.k, 2.0f * hg.k,
+                              rgba(90, 34, 14, 120));
+            fill_circle(g, (float)xc, ky, hnr + 5.0f * hg.k, lane_color(colorIdx, 40));
+            fill_circle(g, (float)xc, ky, hnr - 1.0f, lane_color(colorIdx, 80));
+            stroke_circle(g, (float)xc, ky, hnr - 2.4f * hg.k, 3.6f * hg.k,
+                          rgba(245, 252, 248, 238));
+
+            wchar_t num[4];
+            swprintf(num, 4, L"%d", disp + 1);
+            put_text(g, num, RectF((float)xc - hnr, ky - 14.0f * hg.k, hnr * 2.0f,
+                                   28.0f * hg.k),
+                     *g_app.f_note_h, rgba(255, 255, 252, 244), StringAlignmentCenter,
+                     StringAlignmentCenter);
+        }
+
+        for (int l = 0; l < display_keys(); ++l) {
+            if (!g_app.held[l]) continue;
+            stroke_circle(g, hg.key_x, hg.row_y[(l & 1)], hg.key_r + 2.0f * hg.k,
+                          2.5f * hg.k, lane_color(display_color_index(l), 120));
+        }
+        lap(1);
+
+        for (auto& e : g_app.fx) {
+            double age = (double)(now - e.t0) / 1000.0;
+            if (age > 460.0) continue;
+            if (g_app.finished) continue;
+            double k = 1.0 - age / 460.0;
+            const int ld = ((e.lane % 2) + 2) % 2;
+            const float ky = hg.row_y[ld];
+            if (e.grade != kMiss) {
+                stroke_circle(g, hg.key_x, ky,
+                              hg.key_r + 3.0f * hg.k +
+                                  (float)((1.0 - k) * 7.0 * hg.k),
+                              3.0f * hg.k,
+                              Color((BYTE)(235 * k), kGradeColor[e.grade].GetR(),
+                                    kGradeColor[e.grade].GetG(), kGradeColor[e.grade].GetB()));
+            }
+            const float tx = hg.key_x + hg.key_r + 12.0f * hg.k + (float)(age * 0.03);
+            put_text(g, kGradeText[e.grade],
+                     RectF(tx, ky - 12.0f * hg.k, 140.0f, 24.0f * hg.k), *g_app.f_grade_h,
+                     Color((BYTE)(255 * k), kGradeColor[e.grade].GetR(),
+                           kGradeColor[e.grade].GetG(), kGradeColor[e.grade].GetB()),
+                     StringAlignmentNear, StringAlignmentCenter);
+        }
+        lap(2);
+        if (hg.card) g.ResetClip();
+    } else {
     for (size_t i = 0; i < c.notes.size(); ++i) {
         if (g_app.judged[i]) continue;
         if (g_app.holding[i]) {
@@ -1886,7 +2310,8 @@ void draw_dynamic(Graphics& g, i64 now) {
         const int   colorIdx = display_color_index(disp);
         const float  cx     = display_cx(disp);
         const double yc_raw = (double)cy0 - (double)(n.at - s_draw) * ppu;
-        const double hgt    = (double)n.hold * ppu;
+        // 只给真正要按住的长音（hold > kLongHoldUs）画尾巴；单音按下即判定，只画圆点
+        const double hgt    = is_long_note(n) ? (double)n.hold * ppu : 0.0;
         const double y_tail = yc_raw - hgt;
         const double yc     = std::min(yc_raw, (double)cy0);
         if (yc + nr < (double)g_L.top_y) continue;
@@ -1946,6 +2371,7 @@ void draw_dynamic(Graphics& g, i64 now) {
                  StringAlignmentCenter, StringAlignmentCenter);
     }
     lap(2);
+    }
 
     // 起始等待 / 暂停 / 未对齐提示：独立于 HUD 显示，关掉 HUD 也能看到当前状态与按键
     if (!g_app.running && !g_app.finished && !g_app.demo) {
@@ -1966,9 +2392,15 @@ void draw_dynamic(Graphics& g, i64 now) {
                 : (g_L.aligned ? L"已对齐游戏，音符停在起点等待开始"
                                : L"音符停在起点等待开始");
         }
-        const float bw = need_align ? 540.0f : 392.0f;
-        const float bx = ((float)g_L.win_w - bw) * 0.5f;
-        const float by = (g_L.top_y + cy0) * 0.5f - 32.0f;   // 放在轨道中段：不挡住停在顶端的起始音符
+        float bw = need_align ? 540.0f : 392.0f;
+        if (horiz && hg.card) bw = std::max(160.0f, std::min(bw, (hg.panel_r - hg.panel_l) - 32.0f * hg.k));
+        const float bx = (horiz && hg.card)
+                             ? hg.panel_l + ((hg.panel_r - hg.panel_l) - bw) * 0.5f
+                             : ((float)g_L.win_w - bw) * 0.5f;
+        const float by = horiz
+                             ? (hg.card ? hg.panel_t + ((hg.panel_b - hg.panel_t) - 64.0f) * 0.5f
+                                        : ((float)g_L.win_h * 0.5f - 32.0f))
+                             : ((g_L.top_y + cy0) * 0.5f - 32.0f);   // 放在轨道中段：不挡住停在顶端的起始音符
         fill_round(g, RectF(bx, by, bw, 64.0f), 16.0f, rgba(120, 8, 10, 24));
         put_text(g, main.c_str(), RectF(bx, by + 9.0f, bw, 24.0f), *g_app.f_title,
                  need_align ? rgba(250, 255, 228, 142) : rgba(244, 248, 255, 250),
@@ -1979,11 +2411,18 @@ void draw_dynamic(Graphics& g, i64 now) {
 
     // 连击（结算框盖住这一带，结束后就别再画了，否则会从框下沿露出来）
     if (g_app.combo >= 2 && !g_app.finished) {
+        const float combo_y = horiz
+                                  ? (hg.card ? std::max(6.0f, hg.panel_t - 92.0f)
+                                             : (g_L.top_y + 22.0f))
+                                  : (cy0 - 214.0f);
+        const float combo_x = (horiz && hg.card) ? hg.panel_l : 0.0f;
+        const float combo_w = (horiz && hg.card) ? (hg.panel_r - hg.panel_l)
+                                                 : (float)g_L.win_w;
         wchar_t buf[32];
         swprintf(buf, 32, L"%d", g_app.combo);
-        put_text(g, buf, RectF(0.0f, cy0 - 214.0f, (float)g_L.win_w, 52.0f), *g_app.f_combo,
+        put_text(g, buf, RectF(combo_x, combo_y, combo_w, 52.0f), *g_app.f_combo,
                  rgba(250, 252, 255, 235), StringAlignmentCenter, StringAlignmentCenter);
-        put_text(g, L"COMBO", RectF(0.0f, cy0 - 160.0f, (float)g_L.win_w, 16.0f), *g_app.f_tiny,
+        put_text(g, L"COMBO", RectF(combo_x, combo_y + 54.0f, combo_w, 16.0f), *g_app.f_tiny,
                  rgba(170, 180, 200, 200), StringAlignmentCenter);
     }
 
@@ -2479,18 +2918,18 @@ int run_gui(const std::wstring& chart_path) {
     // 加载谱面
     std::string text;
     if (!file_read_all(chart_path, text)) {
-        MessageBoxW(nullptr, (L"读不到谱面：\n" + chart_path).c_str(), L"xbgd-studio", MB_ICONERROR);
+        MessageBoxW(nullptr, (L"读不到谱面：\n" + chart_path).c_str(), L"布谷音盒", MB_ICONERROR);
         return 2;
     }
     ParseResult pr = chart_parse(text, g_app.chart);
     if (!pr.ok) {
         wchar_t msg[512];
         swprintf(msg, 512, L"谱面解析失败（第 %d 行）：%s", pr.line, from_u8(pr.msg).c_str());
-        MessageBoxW(nullptr, msg, L"xbgd-studio", MB_ICONERROR);
+        MessageBoxW(nullptr, msg, L"布谷音盒", MB_ICONERROR);
         return 3;
     }
     if (g_app.chart.notes.empty()) {
-        MessageBoxW(nullptr, L"谱面里没有音符。", L"xbgd-studio", MB_ICONERROR);
+        MessageBoxW(nullptr, L"谱面里没有音符。", L"布谷音盒", MB_ICONERROR);
         return 4;
     }
     g_app.rating_key = chart_rating::key_from_path(chart_path);   // 曲终评分写到该键
@@ -2503,7 +2942,7 @@ int run_gui(const std::wstring& chart_path) {
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"XbgdStudioOverlay";
+    wc.lpszClassName = L"BuguBoxOverlay";
     if (!RegisterClassExW(&wc)) return 5;
 
     // 对齐游戏：先找窗口、抓一帧认键帽，再按实测几何建窗口。
@@ -2541,7 +2980,7 @@ int run_gui(const std::wstring& chart_path) {
 
     HWND hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName,
-        L"xbgd-studio 播放层（原型）", WS_POPUP, 0, 0, g_L.win_w, g_L.win_h,
+        L"布谷音盒 · 跟弹层", WS_POPUP, 0, 0, g_L.win_w, g_L.win_h,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) return 6;
     g_overlay_hwnd = hwnd;
@@ -2587,7 +3026,7 @@ int run_gui(const std::wstring& chart_path) {
                  L"键盘钩子安装失败（错误码 %lu）：无法接收按键，跟弹判定不可用。\n\n"
                  L"请关闭可能拦截键盘钩子的安全软件后重试，或以管理员身份运行。",
                  (unsigned long)hook_err);
-        MessageBoxW(hwnd, msg, L"xbgd-studio", MB_ICONERROR | MB_OK);
+        MessageBoxW(hwnd, msg, L"布谷音盒", MB_ICONERROR | MB_OK);
         g_app.sf.destroy_all();
         DestroyWindow(hwnd);
         free_fonts();
@@ -2714,6 +3153,7 @@ int run_gui(const std::wstring& chart_path) {
             const int nkeys = display_keys();
             for (int l = 0; l < nkeys; ++l)
                 if (g_app.held[l]) release_lane(l, t_lost);
+            remap_release_all();   // 已注入游戏的固定键也松开，避免切走期间游戏卡键
         }
 
         // --key-at=：到点把合成按下/抬起写进同一个按键队列（调试开关；
@@ -2723,7 +3163,7 @@ int run_gui(const std::wstring& chart_path) {
             for (auto& tk : g_app.test_keys) {
                 if (!tk.down_sent && elapsed_ms >= tk.at_ms) {
                     tk.down_sent = true;
-                    tk.up_at_ms = tk.at_ms + 45;
+                    tk.up_at_ms = tk.at_ms + tk.hold_ms;
                     keyq_push(tk.vk, qpc_us(), true);
                     if (log) {
                         fprintf(log, "key-at: down vk=%d at %lldms\n", tk.vk,
@@ -2745,32 +3185,41 @@ int run_gui(const std::wstring& chart_path) {
                 if (g_q[i].down) {
                     handle_key(vk);
                 } else {
-                    // 抬起不判定，但要清掉按住态：否则恢复演奏后会误以为仍按着长条
-                    const int nkeys = display_keys();
-                    for (int l = 0; l < nkeys; ++l) {
-                        const int physIdx = display_folded() ? fold_key_index(l) : l;
-                        if (vk == g_keys.lane[physIdx]) { release_lane(l, 0); break; }
+                    // 抬起不判定，但要清掉按住态：否则恢复演奏后会误以为仍按着长条。
+                    // 键组（2K / 1K）的多键映射优先：非默认键抬起也要清按住态。
+                    if (!group_key_event(vk, false, 0)) {
+                        const int nkeys = display_keys();
+                        for (int l = 0; l < nkeys; ++l) {
+                            const int physIdx = display_folded() ? fold_key_index(l) : l;
+                            if (vk == g_keys.lane[physIdx]) { release_lane(l, 0); break; }
+                        }
                     }
                 }
                 continue;
             }
             bool lane_key = false;
-            const int nkeys = display_keys();
-            for (int l = 0; l < nkeys; ++l) {
-                // 折叠时玩家按的是显示轨对应的物理键（4k = D F J K），
-                // 非折叠时就是原始轨道键。
-                const int physIdx = display_folded() ? fold_key_index(l) : l;
-                if (vk == g_keys.lane[physIdx]) {
-                    const i64 te = song_us_at(g_q[i].ts) - (i64)(g_app.judge_ms * 1000.0);
-                    if (g_q[i].down) {
-                        // 发声在 press_lane 内按命中原始音级处理；
-                        // 已对齐游戏时 lane_sound_on() 为假，叠加层绝不发声。
-                        press_lane(l, te);
-                    } else {
-                        release_lane(l, te);
+            const i64 te = song_us_at(g_q[i].ts) - (i64)(g_app.judge_ms * 1000.0);
+            if (key_groups_active()) {
+                // 2K（横向 / 竖向）：F 轨组任意键 → 显示轨 0，J 轨组任意键 → 显示轨 1；
+                // 1K：单组任意键 → 显示轨 0。
+                lane_key = group_key_event(vk, g_q[i].down, te);
+            } else {
+                const int nkeys = display_keys();
+                for (int l = 0; l < nkeys; ++l) {
+                    // 折叠时玩家按的是显示轨对应的物理键（4k = D F J K），
+                    // 非折叠时就是原始轨道键。
+                    const int physIdx = display_folded() ? fold_key_index(l) : l;
+                    if (vk == g_keys.lane[physIdx]) {
+                        if (g_q[i].down) {
+                            // 发声在 press_lane 内按命中原始音级处理；
+                            // 已对齐游戏时 lane_sound_on() 为假，叠加层绝不发声。
+                            press_lane(l, te);
+                        } else {
+                            release_lane(l, te);
+                        }
+                        lane_key = true;
+                        break;
                     }
-                    lane_key = true;
-                    break;
                 }
             }
             // 操作键只在按下时处理：钩子现在也收 keyup，抬起再触发一次会让
@@ -3061,14 +3510,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         const int k = studio::key_from_token(tok);
         if (!k || !studio::key_supported(k)) {
             std::fwprintf(stderr,
-                          L"xbgd-studio: 忽略无法改绑的按键「%ls」（支持 A–Z、0–9、空格、方向键、F1–F12）\n",
+                          L"布谷音盒: 忽略无法改绑的按键「%ls」（支持 A–Z、0–9、空格、方向键、F1–F12 与符号键 ; = , - . / ` [ \\ ] '）\n",
                           tok.c_str());
             return false;
         }
         for (int i = 0; i < studio::keys::Count; ++i) {
             if (i != idx && g_keys.get(i) == k) {
-                std::fwprintf(stderr, L"xbgd-studio: 忽略按键绑定「%ls」：已绑定给「%ls」\n",
+                std::fwprintf(stderr, L"布谷音盒: 忽略按键绑定「%ls」：已绑定给「%ls」\n",
                               tok.c_str(), studio::binding_name(i).c_str());
+                return false;
+            }
+        }
+        // 动作键不能占用键组（2K F/J 轨、1K）里的键（与 7 个轨道键重叠允许）
+        if (idx >= studio::keys::LaneCount) {
+            const int hg = studio::group_find_key(g_keys, k);
+            if (hg >= 0) {
+                std::fwprintf(stderr, L"布谷音盒: 忽略按键绑定「%ls」：已用于「%ls」\n",
+                              tok.c_str(), studio::group_binding_name(hg).c_str());
                 return false;
             }
         }
@@ -3104,19 +3562,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         else if (opt_value(a, L"--hud=", &v)) {
             if (v == L"1") g_app.hud = true;
             else if (v == L"0") g_app.hud = false;
-            else std::fwprintf(stderr, L"xbgd-studio: 忽略 --hud=「%ls」（只接受 0 或 1）\n", v.c_str());
+            else std::fwprintf(stderr, L"布谷音盒: 忽略 --hud=「%ls」（只接受 0 或 1）\n", v.c_str());
         }
         else if (a == L"--no-click-through") g_click_through_pref = false;
         else if (opt_value(a, L"--visual-offset=", &v)) {
             if (parse_ms_offset(v, &num)) g_app.visual_ms = num;
             else std::fwprintf(stderr,
-                               L"xbgd-studio: 忽略 --visual-offset=「%ls」（需为 -100..100 的毫秒数）\n",
+                               L"布谷音盒: 忽略 --visual-offset=「%ls」（需为 -100..100 的毫秒数）\n",
                                v.c_str());
         }
         else if (opt_value(a, L"--judge-offset=", &v)) {
             if (parse_ms_offset(v, &num)) g_app.judge_ms = num;
             else std::fwprintf(stderr,
-                               L"xbgd-studio: 忽略 --judge-offset=「%ls」（需为 -100..100 的毫秒数）\n",
+                               L"布谷音盒: 忽略 --judge-offset=「%ls」（需为 -100..100 的毫秒数）\n",
                                v.c_str());
         }
         else if (opt_value(a, L"--keys=", &v)) {
@@ -3150,10 +3608,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                 for (int j = 0; j < kLanes; ++j) g_keys.lane[j] = tmp[j];
             } else if (!ok) {
                 std::fwprintf(stderr,
-                              L"xbgd-studio: 忽略 --keys（按键「%ls」无效、重复或与其它绑定冲突）\n",
+                              L"布谷音盒: 忽略 --keys（按键「%ls」无效、重复或与其它绑定冲突）\n",
                               bad.c_str());
             } else {
-                std::fwprintf(stderr, L"xbgd-studio: 忽略 --keys（需要正好 7 个逗号分隔的按键）\n");
+                std::fwprintf(stderr, L"布谷音盒: 忽略 --keys（需要正好 7 个逗号分隔的按键）\n");
             }
         }
         else if (opt_value(a, L"--key-play-pause=", &v)) {
@@ -3169,7 +3627,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             cli_bind(studio::keys::Exit, v);
         }
         else if (opt_value(a, L"--key-at=", &v)) {
-            // 调试：会话内指定时刻投递合成按键（走与钩子相同的分发），如 2000:Q,3500:F9
+            // 调试：会话内指定时刻投递合成按键（走与钩子相同的分发），
+            // 格式 <ms>:<token>[:<hold_ms>]，如 2000:Q,2500:J:300
             size_t p = 0;
             while (p <= v.size()) {
                 size_t c = v.find(L',', p);
@@ -3177,11 +3636,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                 const std::wstring item = v.substr(p, c - p);
                 const size_t colon = item.find(L':');
                 if (colon != std::wstring::npos && parse_double_strict(item.substr(0, colon), &num)) {
-                    const int vk = studio::key_from_token(item.substr(colon + 1));
+                    std::wstring rest = item.substr(colon + 1);
+                    i64 hold = 45;
+                    const size_t colon2 = rest.find(L':');
+                    if (colon2 != std::wstring::npos) {
+                        double hv = 0.0;
+                        const std::wstring htxt = rest.substr(colon2 + 1);
+                        if (parse_double_strict(htxt, &hv)) hold = (i64)std::min(10000.0, std::max(0.0, hv));
+                        rest = rest.substr(0, colon2);
+                    }
+                    const int vk = studio::key_from_token(rest);
                     if (vk) {
                         TestKey tk;
                         tk.at_ms = (i64)std::max(0.0, num);
                         tk.vk = vk;
+                        tk.hold_ms = hold;
                         g_app.test_keys.push_back(tk);
                     }
                 }
@@ -3204,7 +3673,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                 g_travel_ms = studio::note_speed_travel_ms(g_note_speed);
             } else {
                 std::fwprintf(stderr,
-                              L"xbgd-studio: 忽略 --note-speed=「%ls」（需为 0.1–5.0 的秒数，"
+                              L"布谷音盒: 忽略 --note-speed=「%ls」（需为 0.1–5.0 的秒数，"
                               L"最多一位小数）\n",
                               v.c_str());
             }
@@ -3216,11 +3685,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         else if (opt_value(a, L"--panel=", &v)) {
             if (v == L"1") g_app.panel = true;
             else if (v == L"0") g_app.panel = false;
-            else std::fwprintf(stderr, L"xbgd-studio: 忽略 --panel=「%ls」（只接受 0 或 1）\n", v.c_str());
+            else std::fwprintf(stderr, L"布谷音盒: 忽略 --panel=「%ls」（只接受 0 或 1）\n", v.c_str());
         }
         else if (opt_value(a, L"--speed=", &v)) {
             if (parse_double_strict(v, &num)) g_app.speed = std::max(0.25, std::min(20.0, num));
-            else std::fwprintf(stderr, L"xbgd-studio: 忽略 --speed=「%ls」（需为数字）\n", v.c_str());
+            else std::fwprintf(stderr, L"布谷音盒: 忽略 --speed=「%ls」（需为数字）\n", v.c_str());
         }
         else if (opt_value(a, L"--exit-after=", &v)) {
             if (parse_double_strict(v, &num)) g_app.exit_after_ms = (i64)std::max(0.0, num);
@@ -3238,6 +3707,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     if (!studio::key_bindings_valid(g_keys)) g_keys = studio::KeyBindings{};   // 命令行撞键则退回默认
 
     int rc = 0;
+    xg::ensure_directory(exe_dir() + L"\\charts");   // 程序目录缺少 charts 时自动创建
     if (studio_mode) {
         // 主界面是普通桌面窗口：不需要提权，也不经过悬浮层/钩子链路
         rc = studio::run_ui(GetModuleHandleW(nullptr), studio_page, studio_chart,

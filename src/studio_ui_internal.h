@@ -79,6 +79,11 @@ struct Hit {
     RectF rect;
 };
 
+// 改键捕获目标编码：0..keys::Count-1 = 普通绑定项；>= kKeyCaptureHorizBase 为键组
+// （0/1 = 2K F/J 轨，2 = 1K），offset = kKeyCaptureHorizBase + group * keys::MaxGroupKeys + slot
+// （slot == count 表示追加新键）。
+constexpr int kKeyCaptureHorizBase = 64;
+
 struct Ctx {
     Gdiplus::Graphics& g;
     Gdiplus::FontFamily& family;

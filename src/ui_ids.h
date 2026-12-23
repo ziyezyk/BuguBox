@@ -47,6 +47,7 @@ inline constexpr const wchar_t* kFoldApply = L"fold.apply";
 inline constexpr const wchar_t* kFoldCancel = L"fold.cancel";
 inline constexpr const wchar_t* kFoldClose = L"fold.close";
 inline constexpr const wchar_t* kFoldKeysPrefix = L"fold.keys.";
+inline constexpr const wchar_t* kFoldHoriz2K = L"fold.horiz2k";
 inline constexpr const wchar_t* kFoldUnfold = L"fold.unfold";
 
 // import
@@ -56,8 +57,13 @@ inline constexpr const wchar_t* kImportCopy = L"import.copy";
 
 // key
 inline constexpr const wchar_t* kKeyBindPrefix = L"key.bind.";
+inline constexpr const wchar_t* kHorizKeyPrefix = L"key.horiz.";       // 键组（2K F/J 轨、1K）：已有键块（点击改绑）
+inline constexpr const wchar_t* kHorizDelPrefix = L"key.horiz_del.";   // 键组：键块右侧 ×（移除）
+inline constexpr const wchar_t* kHorizAddPrefix = L"key.horiz_add.";   // 键组：＋ 添加
 
 // lib
+inline constexpr const wchar_t* kLibConvertJson = L"lib.convert_json";
+inline constexpr const wchar_t* kLibConvertMidi = L"lib.convert_midi";
 inline constexpr const wchar_t* kLibDelete = L"lib.delete";
 inline constexpr const wchar_t* kLibEdit = L"lib.edit";
 inline constexpr const wchar_t* kLibFavorite = L"lib.favorite";
@@ -74,6 +80,9 @@ inline constexpr const wchar_t* kLibSearch = L"lib.search";
 inline constexpr const wchar_t* kNavEditor = L"nav.editor";
 inline constexpr const wchar_t* kNavLibrary = L"nav.library";
 inline constexpr const wchar_t* kNavSettings = L"nav.settings";
+
+// side（左下角版本状态卡：整卡可点，始终跳转 Releases 下载页）
+inline constexpr const wchar_t* kSideUpdate = L"side.update";
 
 // pick
 inline constexpr const wchar_t* kPickPrefix = L"pick.";
@@ -100,11 +109,15 @@ inline constexpr const wchar_t* kSetAutocalToggle = L"set.autocal_toggle";
 inline constexpr const wchar_t* kSetAutoplayRevoke = L"set.autoplay_revoke";
 inline constexpr const wchar_t* kSetAutoplayToggle = L"set.autoplay_toggle";
 inline constexpr const wchar_t* kSetClickthroughToggle = L"set.clickthrough_toggle";
+inline constexpr const wchar_t* kSetConvertJson = L"set.convert_json";
+inline constexpr const wchar_t* kSetConvertMidi = L"set.convert_midi";
 inline constexpr const wchar_t* kSetHudToggle = L"set.hud_toggle";
 inline constexpr const wchar_t* kSetJudge0 = L"set.judge.0";
 inline constexpr const wchar_t* kSetJudge1 = L"set.judge.1";
 inline constexpr const wchar_t* kSetJudgeMinus = L"set.judge.minus";
 inline constexpr const wchar_t* kSetJudgePlus = L"set.judge.plus";
+inline constexpr const wchar_t* kSetKeysCard = L"set.keys_card";
+inline constexpr const wchar_t* kSetKeysBack = L"set.keys_back";
 inline constexpr const wchar_t* kSetKeysReset = L"set.keys_reset";
 inline constexpr const wchar_t* kSetMeasureSave = L"set.measure.save";
 inline constexpr const wchar_t* kSetOpenCharts = L"set.open_charts";
@@ -123,6 +136,7 @@ inline constexpr const wchar_t* kSetSpeedPlus = L"set.speed.plus";
 inline constexpr const wchar_t* kSetSpeedValue = L"set.speed.value";
 inline constexpr const wchar_t* kSetTabPrefix = L"set.tab.";
 inline constexpr const wchar_t* kSetTargetAdd = L"set.target.add";
+inline constexpr const wchar_t* kSetUpdateCard = L"set.update_card";
 inline constexpr const wchar_t* kSetTargetDelPrefix = L"set.target.del.";
 inline constexpr const wchar_t* kSetTargetRowPrefix = L"set.target.row.";
 inline constexpr const wchar_t* kSetVisualMinus = L"set.visual.minus";

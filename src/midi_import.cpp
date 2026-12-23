@@ -1,10 +1,12 @@
-// midi_import.cpp —— 自写 SMF 解析、C4 白键校验与错误清单
+// midi_import.cpp —— 自写 SMF 解析、C4 / C5 白键校验与错误清单
 //
 // 设计要点：
 // - 自写 ~500 行，无第三方库；只认 MThd + MTrk，跳过未知块；
 // - tick → 微秒按 tempo map 分段积分（多段变速不能拿单一 BPM 一把算）；
 // - 同音高重叠：同一（通道, 音高）先到者保留开始时刻，把后到者并入其长音；
-// - 只接受 C4 音域 7 个白键；任一黑键 / 越界 / 挂音 / 未闭合 → 硬失败并列出全部违规音。
+// - 只接受单个音域（C4 或 C5）的 7 个白键：两个音域混用整份拒绝（E_MIXED），
+//   音符数多者为主音域、另一副音域的音符列入错误清单；
+//   黑键 / 越界 / 挂音 / 未闭合 → 硬失败并列出全部违规音。
 #include "midi_import.h"
 
 #include <algorithm>
@@ -41,22 +43,30 @@ bool read_vlq(const std::string& d, size_t& p, size_t end, uint32_t& out) {
     return false;
 }
 
-// MIDI 音高 → 轨道（0..6）；不是白键返回 -1
+// MIDI 音高 → 轨道（0..6）；C4 / C5 两个八度内按相对音级映射，其余返回 -1
 int lane_for_pitch(int pitch) {
-    switch (pitch) {
-        case 60: return 0;   // C4 → A / do
-        case 62: return 1;   // D4 → S / re
-        case 64: return 2;   // E4 → D / mi
-        case 65: return 3;   // F4 → F / fa
-        case 67: return 4;   // G4 → J / so
-        case 69: return 5;   // A4 → K / la
-        case 71: return 6;   // B4 → L / ti
-        default: return -1;
+    if (pitch < 60 || pitch > 83) return -1;
+    switch (pitch % 12) {
+        case 0:  return 0;   // C → A / do
+        case 2:  return 1;   // D → S / re
+        case 4:  return 2;   // E → D / mi
+        case 5:  return 3;   // F → F / fa
+        case 7:  return 4;   // G → J / so
+        case 9:  return 5;   // A → K / la
+        case 11: return 6;   // B → L / ti
+        default: return -1;  // 1/3/6/8/10 = 黑键
     }
 }
 
 bool is_black_pitch(int pitch) {
-    return pitch == 61 || pitch == 63 || pitch == 66 || pitch == 68 || pitch == 70;
+    return pitch == 61 || pitch == 63 || pitch == 66 || pitch == 68 || pitch == 70 ||
+           pitch == 73 || pitch == 75 || pitch == 78 || pitch == 80 || pitch == 82;
+}
+
+// 该白键音高属于哪个八度：4 = C4–B4，5 = C5–B5，0 = 非白键
+int white_octave(int pitch) {
+    if (lane_for_pitch(pitch) < 0) return 0;
+    return pitch >= 72 ? 5 : 4;
 }
 
 std::string seconds_text(int64_t us) {
@@ -78,14 +88,24 @@ std::string first_issue_message(const MidiIssue& is) {
     const std::string name = midi_note_name(is.pitch);
     const std::string idx = std::to_string(is.index);
     switch (is.kind) {
+        case MidiIssueKind::Mixed: {
+            const int oct = white_octave(is.pitch);
+            const int main_oct = oct == 5 ? 4 : 5;
+            return "第 " + idx + " 个音符属于副音域 C" + std::to_string(oct) + "（与主音域 C" +
+                   std::to_string(main_oct) + " 冲突），请统一到同一音域";
+        }
         case MidiIssueKind::Black:
             return "第 " + idx + " 个音符是黑键（" + name + "），本程序只支持白键";
         case MidiIssueKind::Range:
-            return "第 " + idx + " 个音符超出 C4 音域（当前 " + name + "），请改用 C4–B4 范围内的白键 MIDI";
+            return "第 " + idx + " 个音符超出支持音域（当前 " + name +
+                   "），请改用 C4–B4 或 C5–B5 范围内的白键 MIDI（两者只能选其一）";
         case MidiIssueKind::Hang:
             return "第 " + idx + " 个音符持续 " + seconds_text(is.hold_us) + "s，疑似未闭合的挂音";
         case MidiIssueKind::Unclosed:
             return "第 " + idx + " 个音符未闭合（缺少松键），疑似未闭合的挂音";
+        case MidiIssueKind::Chord:
+            return "第 " + idx + " 个音符（" + name +
+                   "）与其他音符同时开始（和弦）；本程序只支持单声部谱面，请把同时按下的音错开或只保留一个后再导入";
     }
     return std::string();
 }
@@ -125,14 +145,22 @@ std::string midi_time_text(int64_t us) {
 
 std::string midi_issue_reason(const MidiIssue& is) {
     switch (is.kind) {
+        case MidiIssueKind::Mixed: {
+            const int oct = white_octave(is.pitch);
+            const int main_oct = oct == 5 ? 4 : 5;
+            return "属于副音域 C" + std::to_string(oct) + "（与主音域 C" + std::to_string(main_oct) +
+                   " 冲突），请统一到同一音域";
+        }
         case MidiIssueKind::Black:
             return "黑键（" + midi_note_name(is.pitch) + "），只支持白键";
         case MidiIssueKind::Range:
-            return "超出 C4 音域（当前 " + midi_note_name(is.pitch) + "）";
+            return "超出支持音域（当前 " + midi_note_name(is.pitch) + "）";
         case MidiIssueKind::Hang:
             return "持续 " + seconds_text(is.hold_us) + "s，疑似未闭合的挂音";
         case MidiIssueKind::Unclosed:
             return "未闭合（缺少松键），疑似挂音";
+        case MidiIssueKind::Chord:
+            return "与其他音符同时开始（和弦），本程序只支持单声部谱面";
     }
     return std::string();
 }
@@ -448,8 +476,34 @@ MidiImport midi_import_bytes(const std::string& bytes) {
         if (c.pitch > out.pitch_max) out.pitch_max = c.pitch;
     }
 
+    // ---- 音域一致性：一份 MIDI 只能选用 C4 或 C5 其中一个八度的白键 ----
+    // 两个八度的白键同时出现时整份拒绝：14 个音映射到同一组 7 条轨道会冲突。
+    // 音符数多的音域作为主音域，另一副音域的白键音符列入违规清单；
+    // 数量相同时取最早出现的白键所属音域为主音域（规则确定、可复现）。
+    int main_octave = 0;
+    {
+        int c4_notes = 0;
+        int c5_notes = 0;
+        int first_oct = 0;
+        for (const Cand& c : cands) {
+            const int oct = white_octave(c.pitch);
+            if (oct == 4) ++c4_notes;
+            else if (oct == 5) ++c5_notes;
+            if (oct != 0 && first_oct == 0) first_oct = oct;
+        }
+        if (c4_notes > 0 && c5_notes > 0) {
+            if (c4_notes > c5_notes) main_octave = 4;
+            else if (c5_notes > c4_notes) main_octave = 5;
+            else main_octave = first_oct;
+        }
+    }
+
     // ---- 校验：任一违规即硬失败，清单按音符序号升序 ----
-    std::vector<Note> good;
+    struct KeptNote {
+        Note note;
+        int  pitch = 0;
+    };
+    std::vector<KeptNote> good;
     good.reserve(cands.size());
     for (size_t i = 0; i < cands.size(); ++i) {
         const Cand& c = cands[i];
@@ -465,6 +519,11 @@ MidiImport midi_import_bytes(const std::string& bytes) {
             out.issues.push_back(issue);
             continue;
         }
+        if (main_octave != 0 && white_octave(c.pitch) != main_octave) {
+            issue.kind = MidiIssueKind::Mixed;
+            out.issues.push_back(issue);
+            continue;
+        }
         if (c.unclosed) {
             issue.kind = MidiIssueKind::Unclosed;
             out.issues.push_back(issue);
@@ -475,34 +534,49 @@ MidiImport midi_import_bytes(const std::string& bytes) {
             out.issues.push_back(issue);
             continue;
         }
-        Note nt;
-        nt.lane = lane;
-        nt.at = c.on_us;
-        nt.hold = hold;
-        good.push_back(nt);
+        KeptNote kn;
+        kn.note.lane = lane;
+        kn.note.at = c.on_us;
+        kn.note.hold = hold;
+        kn.pitch = c.pitch;
+        good.push_back(kn);
     }
     if (!out.issues.empty()) {
-        const MidiIssue& f = out.issues.front();
+        // 混用八度只是其中一类违规：若还有更具体的黑键 / 越界 / 挂音，优先报告具体问题，
+        // 避免用户按提示改完八度后再次因另一类违规失败；只有全是 Mixed 时才返回 E_MIXED 固定提示。
+        const MidiIssue* specific = nullptr;
+        for (const MidiIssue& is : out.issues) {
+            if (is.kind != MidiIssueKind::Mixed) {
+                specific = &is;
+                break;
+            }
+        }
+        if (!specific && main_octave != 0)
+            return fail("E_MIXED",
+                        "此 MIDI 文件同时包含 C4 与 C5 两个八度的音符，请只保留一个八度后重新导入");
+        const MidiIssue& f = specific ? *specific : out.issues.front();
         const char* code = "E_RANGE";
         if (f.kind == MidiIssueKind::Black) code = "E_BLACK";
         else if (f.kind == MidiIssueKind::Hang || f.kind == MidiIssueKind::Unclosed) code = "E_HANG";
+        else if (f.kind == MidiIssueKind::Mixed) code = "E_MIXED";
         return fail(code, first_issue_message(f));
     }
 
     // ---- 同轨重叠合并（跨通道同音高）：并入先到者的长音 ----
-    std::sort(good.begin(), good.end(), [](const Note& a, const Note& b) {
-        if (a.at != b.at) return a.at < b.at;
-        if (a.lane != b.lane) return a.lane < b.lane;
-        return a.hold < b.hold;
+    std::sort(good.begin(), good.end(), [](const KeptNote& a, const KeptNote& b) {
+        if (a.note.at != b.note.at) return a.note.at < b.note.at;
+        if (a.note.lane != b.note.lane) return a.note.lane < b.note.lane;
+        return a.note.hold < b.note.hold;
     });
-    std::vector<Note> merged;
+    std::vector<KeptNote> merged;
     merged.reserve(good.size());
     int last_in_lane[kLaneCount];
     for (int l = 0; l < kLaneCount; ++l) last_in_lane[l] = -1;
-    for (const Note& nt : good) {
+    for (const KeptNote& kn : good) {
+        const Note& nt = kn.note;
         const int li = last_in_lane[nt.lane];
         if (li >= 0) {
-            Note& prev = merged[(size_t)li];
+            Note& prev = merged[(size_t)li].note;
             if (nt.at < prev.at + prev.hold) {
                 const int64_t end = std::max(prev.at + prev.hold, nt.at + nt.hold);
                 prev.hold = end - prev.at;
@@ -510,22 +584,47 @@ MidiImport midi_import_bytes(const std::string& bytes) {
             }
         }
         last_in_lane[nt.lane] = (int)merged.size();
-        merged.push_back(nt);
+        merged.push_back(kn);
     }
 
     // ---- 归零到最早音，算 lead；时值统一四舍五入到整毫秒（1ms 以下不可感知）----
-    const int64_t first_us = merged.front().at;
-    const int64_t first_ms = ((first_us + 500) / 1000) * 1000;
-    out.first_us = first_ms;
-    out.lead_us = first_ms > kLeadMarginUs ? first_ms - kLeadMarginUs : 0;
+    const int64_t first_us = merged.front().note.at;
+    const int64_t first_us_rounded = ((first_us + 500) / 1000) * 1000;
+    out.first_us = first_us_rounded;
+    out.lead_us = first_us_rounded > kLeadMarginUs ? first_us_rounded - kLeadMarginUs : 0;
     out.notes.clear();
     out.notes.reserve(merged.size());
-    for (const Note& nt : merged) {
-        Note m = nt;
+    for (const KeptNote& kn : merged) {
+        Note m = kn.note;
         m.at -= first_us;
         out.notes.push_back(m);
     }
     notes_round_ms(out.notes);
+
+    // ---- 跨轨同刻（和弦）检查：编谱器只支持单声部，同刻多音整份拒绝并列出同刻音符 ----
+    {
+        bool has_chord = false;
+        size_t i = 0;
+        while (i < out.notes.size()) {
+            size_t j = i + 1;
+            while (j < out.notes.size() && out.notes[j].at == out.notes[i].at) ++j;
+            if (j - i > 1) {
+                has_chord = true;
+                for (size_t k = i; k < j; ++k) {
+                    MidiIssue issue;
+                    issue.index = (int)k + 1;
+                    issue.at_us = out.notes[k].at + first_us;
+                    issue.hold_us = out.notes[k].hold;
+                    issue.pitch = merged[k].pitch;
+                    issue.kind = MidiIssueKind::Chord;
+                    out.issues.push_back(issue);
+                }
+            }
+            i = j;
+        }
+        if (has_chord) return fail("E_CHORD", first_issue_message(out.issues.front()));
+    }
+
     int64_t last_end = 0;
     for (const Note& m : out.notes) {
         const int64_t e = m.at + m.hold;

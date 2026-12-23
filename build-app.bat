@@ -1,11 +1,14 @@
 @echo off
 setlocal
-rem xbgd-studio main app build (minimal runnable: layered window + .xbgd falling notes)
+rem BuguBox main app build (minimal runnable: layered window + .xbgd falling notes)
+rem Optional: set ZIG_EXE=C://path//to//zig.exe to override; otherwise uses %TEMP% zig 0.13.0, then zig on PATH.
+if defined ZIG_EXE set "ZIG=%ZIG_EXE%"
+if defined ZIG goto :have_zig
 set "ZIG=%TEMP%\zigtool\zig-windows-x86_64-0.13.0\zig.exe"
 if exist "%ZIG%" goto :have_zig
 where zig >nul 2>nul
 if errorlevel 1 (
-  echo [x] zig not found: install zig 0.13.0 on PATH or at %TEMP%\zigtool\zig-windows-x86_64-0.13.0\zig.exe
+  echo [x] zig not found: set ZIG_EXE, install zig 0.13.0 on PATH, or place it at %TEMP%\zigtool\zig-windows-x86_64-0.13.0\zig.exe
   exit /b 1
 )
 set "ZIG=zig"
@@ -21,14 +24,14 @@ if errorlevel 1 (
 "%ZIG%" c++ -std=c++17 -O2 -municode -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN ^
   -Wall -Wextra -Wshadow -target x86_64-windows-gnu ^
   res\app.res ^
-  src\score.cpp src\midi_import.cpp src\preview_audio.cpp src\app_main.cpp ^
+  src\score.cpp src\midi_import.cpp src\json_chart.cpp src\chart_export.cpp src\update_check.cpp src\preview_audio.cpp src\app_main.cpp ^
   src\lane_sound.cpp src\studio_model.cpp src\chart_rating.cpp src\studio_render.cpp src\studio_pages.cpp src\studio_shell.cpp ^
   src\settings_store.cpp src\target_finder.cpp src\auto_play_notice.cpp src\key_fold.cpp ^
   -Wl,--subsystem,windows ^
   -lgdiplus -lgdi32 -luser32 -lshell32 -lwinmm -lcomdlg32 ^
-  -o xbgd-studio.exe
+  -o BuguBox.exe
 if errorlevel 1 (
   echo [x] build failed
   exit /b 1
 )
-echo [ok] xbgd-studio.exe
+echo [ok] BuguBox.exe

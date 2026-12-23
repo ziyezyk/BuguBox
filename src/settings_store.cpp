@@ -119,6 +119,12 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
     // [target.N] 先收集到临时 map（按编号排序），读完再整体覆盖 s.targets。
     std::vector<std::pair<int, TargetEntry>> target_tmp;
 
+    // [keys] horiz_f / horiz_j / one：先收集，读完整组校验后再采用（坏档保留默认）。
+    bool h_seen[keys::GroupCount] = {false, false, false};
+    bool h_ok[keys::GroupCount] = {false, false, false};
+    int  h_keys[keys::GroupCount][keys::MaxGroupKeys] = {};
+    int  h_count[keys::GroupCount] = {0, 0, 0};
+
     std::wstring section;
     size_t pos = 0;
     while (pos <= text.size()) {
@@ -167,7 +173,9 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
                 wchar_t* end = nullptr;
                 const double sec = wcstod(v.c_str(), &end);
                 if (end && end != v.c_str() && *end == L'\0' && std::isfinite(sec)) {
-                    const int tenths = (int)std::llround(sec * 10.0);
+                    // 先夹到 0.1–5.0 秒再取整，避免超大有限值（如 1e300）llround 溢出（UB）
+                    const double clamped = std::max(0.1, std::min(5.0, sec));
+                    const int tenths = (int)std::llround(clamped * 10.0);
                     s.note_speed = clamp_note_speed(tenths);
                 }
             } else if (key == L"hud") {
@@ -206,24 +214,51 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
                     bool ok = true;
                     for (int i = 0; i < keys::LaneCount; ++i) {
                         tmp[i] = key_from_token(toks[(size_t)i]);
-                        if (!tmp[i]) { ok = false; break; }
+                        if (!tmp[i] || !key_supported(tmp[i])) { ok = false; break; }
                     }
                     if (ok)
                         for (int i = 0; i < keys::LaneCount; ++i) kb.lane[i] = tmp[i];
                 }
+            } else if (key == L"horiz_f" || key == L"horiz_j" || key == L"one") {
+                // 键组：2K F 轨（horiz_f，1..4 键）/ 2K J 轨（horiz_j，1..4 键）/ 1K（one，1..8 键），
+                // 逗号分隔的受支持按键，组内不可重复
+                const int g = (key == L"horiz_f") ? keys::Group2KF
+                              : (key == L"horiz_j") ? keys::Group2KJ : keys::Group1K;
+                h_seen[g] = true;
+                h_ok[g] = false;
+                const std::vector<std::wstring> toks = split_comma(val);
+                if (!toks.empty() && toks.size() <= (size_t)keys::MaxGroupKeys) {
+                    int tmp[keys::MaxGroupKeys] = {};
+                    int cnt = 0;
+                    bool ok = true;
+                    for (const std::wstring& tok : toks) {
+                        const int k = key_from_token(tok);
+                        if (!k || !key_supported(k)) { ok = false; break; }
+                        bool dup = false;
+                        for (int j = 0; j < cnt; ++j)
+                            if (tmp[j] == k) { dup = true; break; }
+                        if (dup) { ok = false; break; }
+                        tmp[cnt++] = k;
+                    }
+                    if (ok && cnt >= 1) {
+                        for (int j = 0; j < cnt; ++j) h_keys[g][j] = tmp[j];
+                        h_count[g] = cnt;
+                        h_ok[g] = true;
+                    }
+                }
             } else if (key == L"play_pause" || key == L"restart") {
                 // restart 是上一版 ini 的旧名（那个键当时是「重新开始」），读进来沿用
                 const int v = key_from_token(val);
-                if (v) kb.play_pause = v;
+                if (v && key_supported(v)) kb.play_pause = v;
             } else if (key == L"realign") {
                 const int v = key_from_token(val);
-                if (v) kb.realign = v;
+                if (v && key_supported(v)) kb.realign = v;
             } else if (key == L"manual_align") {
                 const int v = key_from_token(val);
-                if (v) kb.manual_align = v;
+                if (v && key_supported(v)) kb.manual_align = v;
             } else if (key == L"exit") {
                 const int v = key_from_token(val);
-                if (v) kb.exit = v;
+                if (v && key_supported(v)) kb.exit = v;
             }
         } else if (section == L"align") {
             if (key == L"manual") {
@@ -253,6 +288,50 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
                 s.consent.version = val;
             } else if (key == L"doc_hash") {
                 s.consent.doc_hash = val;
+            }
+        }
+    }
+    // 键组（2K F / J 轨各 1..4 键，1K 1..8 键）：只写其中一组时其余用默认值；整体校验
+    // （每组 1..上限、组内不重复、两组 2K 之间不重复、1K 与 2K 可重叠、不与动作键冲突）
+    // 通过才写入，任一坏档三组都保留默认，避免半截覆盖。
+    if (h_seen[0] || h_seen[1] || h_seen[2]) {
+        const KeyBindings def;
+        int cand[keys::GroupCount][keys::MaxGroupKeys] = {};
+        int cnt[keys::GroupCount] = {0, 0, 0};
+        bool ok = true;
+        for (int g = 0; g < keys::GroupCount; ++g) {
+            if (h_seen[g]) {
+                if (!h_ok[g]) { ok = false; break; }
+                cnt[g] = h_count[g];
+                for (int j = 0; j < cnt[g]; ++j) cand[g][j] = h_keys[g][j];
+            } else {
+                cnt[g] = def.group_count(g);
+                for (int j = 0; j < cnt[g]; ++j) cand[g][j] = def.group_key(g, j);
+            }
+            if (cnt[g] < 1 || cnt[g] > def.group_max_keys(g)) ok = false;
+        }
+        if (ok) {
+            for (int g = 0; g < keys::GroupCount && ok; ++g) {
+                for (int j = 0; j < cnt[g] && ok; ++j) {
+                    const int v = cand[g][j];
+                    for (int j2 = j + 1; j2 < cnt[g] && ok; ++j2)
+                        if (cand[g][j2] == v) ok = false;
+                    // 只有 2K 两组之间互斥
+                    if (g < keys::HorizLaneCount) {
+                        const int other = (g == 0) ? 1 : 0;
+                        for (int j2 = 0; j2 < cnt[other] && ok; ++j2)
+                            if (cand[other][j2] == v) ok = false;
+                    }
+                    for (int a = keys::LaneCount; a < keys::Count && ok; ++a)
+                        if (kb.get(a) == v) ok = false;
+                }
+            }
+        }
+        if (ok) {
+            for (int g = 0; g < keys::GroupCount; ++g) {
+                const int maxK = def.group_max_keys(g);
+                for (int j = 0; j < maxK; ++j) kb.group_set(g, j, 0);
+                for (int j = 0; j < cnt[g]; ++j) kb.group_set(g, j, cand[g][j]);
             }
         }
     }
@@ -293,7 +372,7 @@ bool save_settings_ini(const std::wstring& path, const SettingsState& s, const K
         lane += xg::to_u8(key_token(kb.lane[i]));
     }
 
-    fprintf(f, "; xbgd-studio settings (auto-generated; hand edits are fine and read on next launch)\r\n");
+    fprintf(f, "; BuguBox settings (auto-generated; hand edits are fine and read on next launch)\r\n");
     fprintf(f, "[play]\r\n");
     fprintf(f, "judge=%s\r\n", s.judge_mode == 1 ? "easy" : "normal");
     fprintf(f, "note_speed=%.1f\r\n", note_speed_seconds(s.note_speed));
@@ -309,6 +388,17 @@ bool save_settings_ini(const std::wstring& path, const SettingsState& s, const K
     fprintf(f, "show_track_preview=%s\r\n", s.show_track_preview ? "true" : "false");
     fprintf(f, "\r\n[keys]\r\n");
     fprintf(f, "lane=%s\r\n", lane.c_str());
+    for (int g = 0; g < keys::GroupCount; ++g) {
+        std::string hg;
+        const int n = kb.group_count(g);
+        for (int j = 0; j < n; ++j) {
+            if (j) hg += ",";
+            hg += xg::to_u8(key_token(kb.group_key(g, j)));
+        }
+        fprintf(f, "%s=%s\r\n",
+                g == keys::Group2KF ? "horiz_f" : (g == keys::Group2KJ ? "horiz_j" : "one"),
+                hg.c_str());
+    }
     fprintf(f, "play_pause=%s\r\n", xg::to_u8(key_token(kb.play_pause)).c_str());
     fprintf(f, "realign=%s\r\n", xg::to_u8(key_token(kb.realign)).c_str());
     fprintf(f, "manual_align=%s\r\n", xg::to_u8(key_token(kb.manual_align)).c_str());
