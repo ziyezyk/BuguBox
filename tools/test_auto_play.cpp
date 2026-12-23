@@ -198,6 +198,15 @@ int main() {
                   studio::key_from_token(L";") == studio::keys::kSemicolon &&
                   studio::key_label(studio::keys::kSemicolon) == L";",
               "semicolon key supported and round-trips");
+        check(studio::key_from_token(L"F5") == studio::keys::kF1 + 4 &&
+                  studio::key_from_token(L"F12") == studio::keys::kF1 + 11 &&
+                  studio::key_from_token(L"f1") == studio::keys::kF1 &&
+                  studio::key_from_token(L"F5abc") == 0 &&
+                  studio::key_from_token(L"F05") == 0 &&
+                  studio::key_from_token(L"F+1") == 0 &&
+                  studio::key_from_token(L"F13") == 0 &&
+                  studio::key_from_token(L"F") == 'F',
+              "F-key tokens parsed strictly (F1..F12 only)");
         check(studio::key_bindings_valid(kb), "default bindings valid with 2K + 1K groups");
         check(studio::group_find_key(kb, 'D') == 0 && studio::group_find_key(kb, 'S') == 0 &&
                   studio::group_find_key(kb, 'A') == 0 && studio::group_find_key(kb, 'F') == 0 &&

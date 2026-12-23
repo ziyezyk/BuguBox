@@ -65,7 +65,9 @@ void gray_mix(Graphics& g, const RectF& r, float rad, const Color& top, const Co
 float text_w(Graphics& g, FontFamily& fam, const std::wstring& s, float px, int weight) {
     if (s.empty()) return 0.0f;
     Font f = make_font(fam, px, weight);
-    RectF box(0, 0, 4000, 400), bounds;
+    // 布局矩形取足够大的尺寸（NoWrap 只关心宽度）：过窄（原 4000px）会让超长文本
+    // 的测量宽度被截断，进而影响胶囊宽度与省略号判断。
+    RectF box(0, 0, 100000.0f, 1000.0f), bounds;
     StringFormat fmt;
     fmt.SetFormatFlags(StringFormatFlagsNoWrap);
     g.MeasureString(s.c_str(), (INT)s.size(), &f, box, &fmt, &bounds);

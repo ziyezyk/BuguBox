@@ -17,6 +17,11 @@ constexpr int64_t kTapHoldUs = 200000;
 // 不超过 200ms 的音按下即结算，只画圆点、不画尾巴。
 constexpr int64_t kLongHoldUs = 200000;
 
+// 时间轴上限：10 小时（毫秒 / 微秒）。.xbgd 解析、JSON 导入、MIDI 导入共用同一上限，
+// 保证导入生成的谱面一定能被自身回读，同时挡住 long double / double 转 int64 的溢出。
+constexpr int64_t kMaxTimelineMs = 36000000LL;
+constexpr int64_t kMaxTimelineUs = kMaxTimelineMs * 1000LL;
+
 struct Note {
     int     lane = 0;   // 0..6，原始音级，对应 1..7 / A S D F J K L（注入用，折叠时不变）
     int64_t at   = 0;   // 微秒，相对曲首
@@ -32,11 +37,20 @@ struct Note {
 inline int  note_view(const Note& n) { return n.view >= 0 ? n.view : n.lane; }
 inline bool note_merged(const Note& n) { return n.merge_group >= 0; }
 
+// 谱面音色（乐器）：recorder = 竖笛（缺省，竖笛/钢琴式持续音）；guitar = 吉他（拨弦和弦采样）。
+// 写入 .xbgd 头部 `instrument: recorder|guitar`，每首歌可单独设置。
+enum class Instrument { Recorder = 0, Guitar = 1 };
+inline const char* instrument_id(Instrument i) {
+    return i == Instrument::Guitar ? "guitar" : "recorder";
+}
+
 struct Chart {
     std::string title = "未命名";
     double  bpm    = 120.0;
     int     step   = 8;
     int64_t lead_us = 2000000;
+    Instrument instrument = Instrument::Recorder;   // 音色：竖笛 / 吉他（头部 instrument:）
+    int     difficulty = -1;            // 难度：-1 = 未设置；0..5（头部 difficulty:，旧注释 # 难度： 回退）
     bool    event_mode = false;          // 保存时用事件行还是网格行
     bool    multi_tempo = false;         // 多段变速事件谱（原 MIDI 含多个速度段）：
                                          // bpm 只记录首段，网格量化不适用于后半段（文件头 tempo: multi）

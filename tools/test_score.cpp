@@ -434,6 +434,59 @@ int main() {
               std::to_string(effective_lead_us(-100)));
     }
 
+
+    // ---------- 8. 音色（instrument） ----------
+    std::printf("[8] instrument header (音色)\n");
+    {
+        Chart d;
+        check(d.instrument == Instrument::Recorder, "default instrument = recorder");
+        d.title = "音色";
+        d.bpm = 120;
+        d.step = 8;
+        Note n;
+        n.lane = 0;
+        n.at = 0;
+        n.hold = kTapHoldUs;
+        d.notes = {n};
+        check(chart_serialize(d).find("instrument:") == std::string::npos,
+              "recorder omitted from header (default)");
+
+        d.instrument = Instrument::Guitar;
+        const std::string gt = chart_serialize(d);
+        check(gt.find("instrument: guitar") != std::string::npos,
+              "guitar writes instrument: guitar");
+        Chart back;
+        ParseResult gr = chart_parse(gt, back);
+        check(gr.ok && back.instrument == Instrument::Guitar, "guitar round-trips", gr.msg);
+
+        Chart rec;
+        ParseResult rr = chart_parse(
+            "title: t\nbpm: 120\nstep: 8\nlead: 2000ms\ninstrument: recorder\n\n1\n", rec);
+        check(rr.ok && rec.instrument == Instrument::Recorder,
+              "explicit instrument: recorder parses", rr.msg);
+
+        Chart bad;
+        ParseResult br = chart_parse(
+            "title: t\nbpm: 120\nstep: 8\nlead: 2000ms\ninstrument: piano\n\n1\n", bad);
+        check(!br.ok && br.msg.find("recorder") != std::string::npos,
+              "unknown instrument rejected", br.msg);
+
+        // 旧 JSON 导入注释兼容：无 instrument 头但注释写 guitar → 吉他
+        Chart legacy;
+        ParseResult lr = chart_parse(
+            "# 由 JSON 谱面导入\n# 乐器：guitar\ntitle: t\nbpm: 120\nstep: 8\nlead: 2000ms\n\n1\n",
+            legacy);
+        check(lr.ok && legacy.instrument == Instrument::Guitar,
+              "legacy # 乐器：guitar comment -> guitar", lr.msg);
+        // 显式 instrument 头优先于旧注释
+        Chart prefer;
+        ParseResult pr8 = chart_parse(
+            "# 乐器：guitar\ntitle: t\nbpm: 120\nstep: 8\nlead: 2000ms\ninstrument: recorder\n\n1\n",
+            prefer);
+        check(pr8.ok && prefer.instrument == Instrument::Recorder,
+              "instrument header overrides legacy comment", pr8.msg);
+    }
+
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

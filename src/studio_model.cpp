@@ -270,15 +270,19 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
     if (s.duration_sec < 1 && !c.notes.empty()) s.duration_sec = 1;
     s.preview_notes = preview_notes_from(c);
 
-    // MIDI 导入的谱面在文件头留有 source:（来源文件名）；随包内置谱留有 builtin:（内置 id）
+    // MIDI 导入的谱面在文件头留有 source:（来源文件名）与 midi:（曲速/音域摘要）；
+    // 随包内置谱留有 builtin:（内置 id）；JSON 导入则为 json: 摘要。
     std::wstring import_source;
     std::string builtin_id;
+    bool has_midi_meta = false;
     for (const std::string& l : c.meta_extra) {
         const std::string low = xg::u8_lower(xg::u8_trim(l));
         if (low.rfind("source:", 0) == 0)
             import_source = xg::from_u8(xg::u8_trim(l.substr(7)));
         else if (low.rfind("builtin:", 0) == 0)
             builtin_id = xg::u8_trim(l.substr(8));
+        else if (low.rfind("midi:", 0) == 0)
+            has_midi_meta = true;
     }
 
     // JSON 谱面自带的标注（写在生成谱面的注释里；MIDI 导入没有这些行，保持为空）：
@@ -328,7 +332,7 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
         } else if (!(v = after(L"难度：")).empty()) {
             wchar_t* endp = nullptr;
             const long d = std::wcstol(v.c_str(), &endp, 10);
-            if (endp && *endp == L'\0' && d >= 1 && d <= 3) j_difficulty = (int)d;
+            if (endp && *endp == L'\0' && d >= 0 && d <= 5) j_difficulty = (int)d;
         }
     }
 
@@ -372,9 +376,20 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
         s.builtin = true;
         s.accent = bm->accent;
         s.tags = {L"内置", bm->tag};
+        // 随包内置曲目统一按竖笛、难度 1 星展示（详情卡与列表音色胶囊）
+        s.instrument = L"recorder";
+        s.difficulty = 1;
     } else if (!import_source.empty()) {
         s.id = stem;
         s.source = L"导入谱面 · " + import_source;
+        {
+            const std::wstring low_src = xg::w_lower(import_source);
+            const bool mid_ext = low_src.size() >= 4 &&
+                                 (low_src.compare(low_src.size() - 4, 4, L".mid") == 0 ||
+                                  (low_src.size() >= 5 &&
+                                   low_src.compare(low_src.size() - 5, 5, L".midi") == 0));
+            s.midi_import = has_midi_meta || mid_ext;
+        }
         s.subtitle = j_subtitle;
         s.author = j_author;
         s.instrument = j_instrument;
@@ -399,6 +414,11 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
         s.accent = accent_for_title(s.title);
         s.tags = {L"本地"};
     }
+    // 音色：吉他谱面在曲库详情 / JSON 导出中标注 guitar；切回竖笛后不再保留旧的吉他标注。
+    if (c.instrument == xg::Instrument::Guitar) s.instrument = L"guitar";
+    else if (xg::w_lower(s.instrument) == L"guitar") s.instrument.clear();
+    // 难度：头部 difficulty:（含编辑页保存的显式 0）优先于旧 JSON 注释 # 难度：
+    if (c.difficulty >= 0 && c.difficulty <= 5) s.difficulty = c.difficulty;
     // 折叠谱统一标注来源与标签，方便在「多键折叠库」筛选里识别。
     apply_fold_meta(s);
     return s;
@@ -695,6 +715,8 @@ void StudioModel::go(Page p) {
     if (p != Page::Settings) {
         speed_input_cancel();
         settings_keys_detail = false;
+        settings_scroll = 0.0f;
+        settings_scroll_max = 0.0f;
     }
 }
 
@@ -994,6 +1016,12 @@ void StudioModel::apply_edit(const EditorEdit& e, bool forward) {
         break;
     case EditorEdit::SetTitle:
         editor_chart_.title = xg::to_u8(forward ? e.title_after : e.title_before);
+        break;
+    case EditorEdit::SetInstrument:
+        editor_chart_.instrument = forward ? e.instrument_after : e.instrument_before;
+        break;
+    case EditorEdit::SetDifficulty:
+        editor_chart_.difficulty = forward ? e.difficulty_after : e.difficulty_before;
         break;
     case EditorEdit::Load: {
         const bool was_folded = editor_is_folded();
@@ -1297,6 +1325,25 @@ std::wstring StudioModel::editor_set_value_us(int row, int field, int64_t us, in
         lo = kMinHoldUs;
         if (i + 1 < (size_t)n) hi = editor_chart_.notes[i + 1].at - note.at;
         if (hi < lo) return L"按下无法调整：与下一个音符重叠，先调「间隔」";
+        // 按下继续增大超过与下一音的间隔（间隔已为 0）时：
+        // 保持间隔为 0，把后方所有音符的起始整体后移同样距离
+        if (i + 1 < (size_t)n && us > hi) {
+            const int64_t target2 = std::min(kMaxValueUs, us);
+            const int64_t push = target2 - hi;
+            if (push > 0) {
+                xg::Chart after = editor_chart_;
+                after.notes[i].hold = target2;
+                for (size_t j = i + 1; j < after.notes.size(); ++j) after.notes[j].at += push;
+                EditorEdit e;
+                e.kind = EditorEdit::Load;
+                e.before = editor_chart_;
+                e.after = after;
+                commit_edit(e);
+                editor_ensure_visible(rows_visible);
+                return L"按下 " + std::to_wstring(ridx + 1) + L" → " + ms_text(target2) +
+                       L" ms（间隔保持 0，后方音符起始整体后移 " + ms_text(push) + L" ms）";
+            }
+        }
     }
     const int64_t target = std::max(lo, std::min(hi, us));
     const int64_t old = (field == 0) ? note.at : note.hold;
@@ -1598,9 +1645,28 @@ std::wstring StudioModel::editor_adjust(int delta_ms, int rows_visible) {
         if (ridx + 1 >= (int)rows.size()) return L"最后一个音没有「间隔」";
         cur = rows[(size_t)ridx + 1].at - vr.end;
     }
+    // 输入框打开且用户已改写数字时，以框内数值为基准调整（未改写则沿用谱面原值以保留亚毫秒）
+    if (editor_edit_active && !editor_edit_fresh && !editor_edit_buf.empty())
+        cur = (int64_t)_wtoi64(editor_edit_buf.c_str()) * 1000;
     // 保留谱面里的亚毫秒时值：在原微秒值上直接增减，不先取整到 ms
     const int64_t target = cur + (int64_t)delta_ms * 1000;
-    return editor_set_value_us(ridx, editor_field, target, rows_visible);
+    const std::wstring msg = editor_set_value_us(ridx, editor_field, target, rows_visible);
+    // 行内输入框仍打开时，把预填值同步为调整后的结果，避免框内显示旧值
+    if (editor_edit_active) {
+        const auto nr = editor_view_rows();
+        if (ridx >= 0 && ridx < (int)nr.size()) {
+            const EditorViewRow& vr2 = nr[(size_t)ridx];
+            int64_t us = 0;
+            if (editor_field == 0) us = vr2.at;
+            else if (editor_field == 1) us = vr2.hold;
+            else if (ridx + 1 < (int)nr.size()) us = nr[(size_t)ridx + 1].at - vr2.end;
+            wchar_t buf[32] = {};
+            swprintf(buf, 32, L"%lld", (long long)std::llround(static_cast<double>(us) / 1000.0));
+            editor_edit_buf = buf;
+            editor_edit_fresh = true;
+        }
+    }
+    return msg;
 }
 
 std::wstring StudioModel::editor_input_begin(int row, int field, int rows_visible) {
@@ -1694,10 +1760,15 @@ std::wstring StudioModel::meta_input_begin(int field) {
     if (editor_is_folded() && field == 1) return kFoldedStepReadonly;
     editor_edit_active = false;
     editor_edit_buf.clear();
-    meta_edit_field = (field == 1) ? 1 : (field == 2 ? 2 : 0);
+    meta_edit_field = (field == 1) ? 1 : (field == 2 ? 2 : (field == 3 ? 3 : 0));
     if (meta_edit_field == 0) meta_edit_buf = meta_number_text(editor_chart_.bpm);
     else if (meta_edit_field == 1) meta_edit_buf = std::to_wstring(editor_chart_.step);
-    else meta_edit_buf = xg::from_u8(editor_chart_.title);
+    else if (meta_edit_field == 3) {
+        int d = editor_chart_.difficulty;
+        if (d < 0 && editing_ >= 0 && editing_ < (int)charts_.size())
+            d = charts_[(size_t)editing_].difficulty;   // 内置 / 未写 difficulty 头的谱面沿用摘要难度
+        meta_edit_buf = std::to_wstring(std::max(0, std::min(5, d)));
+    } else meta_edit_buf = xg::from_u8(editor_chart_.title);
     meta_edit_active = true;
     // 光标停在末尾；标题保留原文，可直接方向键移到要改的位置；
     // BPM / 步进保留「首个数字覆盖整格」的老习惯（移动光标后改为局部插入）。
@@ -1759,7 +1830,7 @@ void StudioModel::meta_input_char(wchar_t ch) {
         return;
     }
     if (ch != L'.' && (ch < L'0' || ch > L'9')) return;
-    if (meta_edit_field == 1 && ch == L'.') return;   // 步进是整数
+    if ((meta_edit_field == 1 || meta_edit_field == 3) && ch == L'.') return;   // 步进 / 难度是整数
     const bool dot = ch == L'.';
     meta_erase_selection();                           // 数字格有选区时同样先替换选区
     if (dot && meta_edit_buf.find(L'.') != std::wstring::npos) return;
@@ -1855,6 +1926,7 @@ std::wstring StudioModel::meta_input_commit(int rows_visible) {
     meta_input_cancel();
     if (field == 2) return editor_set_title(buf);
     if (buf.empty()) return std::wstring();
+    if (field == 3) return editor_set_difficulty(_wtoi(buf.c_str()));
     if (field == 0) {
         const double v = wcstod(buf.c_str(), nullptr);
         return editor_set_meta(v, editor_chart_.step, rows_visible);
@@ -2042,6 +2114,37 @@ std::wstring StudioModel::editor_set_title(const std::wstring& title) {
     e.title_after = clean;
     commit_edit(e);
     return L"标题已改为「" + clean + L"」（Ctrl+S 保存后生效，可撤销）";
+}
+
+std::wstring StudioModel::editor_set_instrument(xg::Instrument instrument) {
+    if (!editor_loaded_) return std::wstring();
+    const xg::Instrument before = editor_chart_.instrument;
+    if (before == instrument) return L"音色没有变化";
+    EditorEdit e;
+    e.kind = EditorEdit::SetInstrument;
+    e.instrument_before = before;
+    e.instrument_after = instrument;
+    commit_edit(e);
+    return std::wstring(L"音色已改为") +
+           (instrument == xg::Instrument::Guitar ? L"吉他" : L"竖笛") +
+           L"（Ctrl+S 保存后生效，可撤销）";
+}
+
+std::wstring StudioModel::editor_set_difficulty(int difficulty) {
+    if (!editor_loaded_) return std::wstring();
+    if (difficulty < 0 || difficulty > 5) return L"难度需在 0..5 之间（未改动）";
+    // 未写头部 difficulty: 的谱面（内置 / 旧本地谱）编辑前先同步摘要里的默认难度
+    int before = editor_chart_.difficulty;
+    if (before < 0 && editing_ >= 0 && editing_ < (int)charts_.size())
+        before = charts_[(size_t)editing_].difficulty;
+    if (before < 0) before = 0;
+    if (before == difficulty) return L"难度没有变化";
+    EditorEdit e;
+    e.kind = EditorEdit::SetDifficulty;
+    e.difficulty_before = before;
+    e.difficulty_after = difficulty;
+    commit_edit(e);
+    return L"难度已设为 " + std::to_wstring(difficulty) + L"（Ctrl+S 保存后生效，可撤销）";
 }
 
 // 把谱面所有时值按 ratio 缩放：at / hold / lead_us 同乘。
@@ -2258,7 +2361,7 @@ std::wstring StudioModel::editor_quantize(int rows_visible) {
     editor_reset_selection_to_active();
     editor_ensure_visible(rows_visible);
     return L"已吸附到 1/" + std::to_wstring(editor_chart_.step) + L" 网格，最大偏差 " +
-           ms_text(err) + L" ms（可撤销 / R 还原）";
+           ms_text(err) + L" ms（可撤销）";
 }
 
 std::wstring StudioModel::editor_quantize_ex(int grid, int strength, int rows_visible) {
@@ -2308,7 +2411,7 @@ std::wstring StudioModel::editor_quantize_ex(int grid, int strength, int rows_vi
     editor_ensure_visible(rows_visible);
     return L"已按 1/" + std::to_wstring(grid) + L" 网格量化（强度 " +
            std::to_wstring(strength) + L"%）：" + std::to_wstring(moved) +
-           L" 个音符移动" + (moved == 0 ? L"，已对齐" : L"") + L"（可撤销 / R 还原）";
+           L" 个音符移动" + (moved == 0 ? L"，已对齐" : L"") + L"（可撤销）";
 }
 
 std::wstring StudioModel::editor_restore_raw(int rows_visible) {
@@ -2388,6 +2491,10 @@ bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
     const bool was_folded = is_folded_summary(sm);
     sm.title = xg::from_u8(editor_chart_.title);
     sm.bpm = (int)std::lround(editor_chart_.bpm);
+    if (editor_chart_.instrument == xg::Instrument::Guitar) sm.instrument = L"guitar";
+    else if (xg::w_lower(sm.instrument) == L"guitar") sm.instrument.clear();
+    if (editor_chart_.difficulty >= 0 && editor_chart_.difficulty <= 5)
+        sm.difficulty = editor_chart_.difficulty;
     sm.fold_keys = editor_chart_.fold_keys;
     sm.fold_horizontal = (editor_chart_.fold_keys == 2 && editor_chart_.fold_horizontal);
     sm.note_count = (int)editor_chart_.notes.size();
@@ -2557,6 +2664,7 @@ ImportOutcome StudioModel::import_chart_file(const std::wstring& abs_path) {
         out.midi = true;
         if (!out.ok) return out;
         out.multi_tempo = mi.variable_tempo;
+        out.overlaps_trimmed = mi.overlaps_trimmed;
         if (mi.variable_tempo) {
             // 多段变速成功导入：给明确警告（不是失败）。谱面按事件绝对时刻保存，
             // 但 Chart 只有一个 bpm（首段），网格量化对后半段会错位，已禁用。
@@ -2889,6 +2997,10 @@ int key_from_token(const std::wstring& token) {
     if (t == L"enter" || t == L"return") return 0x0D;   // 调试 token（不可改绑，--key-at 手动对齐用）
     if (t == L"esc")   return keys::kEsc;
     if (t.size() >= 2 && t[0] == L'f') {
+        // 严格接受 F1–F12：f 后只能是 1–2 位数字且无前导零（拒绝 F5abc / F05 / F+1）
+        if (t.size() > 3 || t[1] == L'0') return 0;
+        for (size_t i = 1; i < t.size(); ++i)
+            if (t[i] < L'0' || t[i] > L'9') return 0;
         const int n = _wtoi(t.c_str() + 1);
         if (n >= 1 && n <= 12) return keys::kF1 + n - 1;
     }

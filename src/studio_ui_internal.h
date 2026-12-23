@@ -121,10 +121,10 @@ inline bool hovered(const Ctx& c, const std::wstring& id) { return c.hover == id
 // 编辑页右侧栏：轨道预览卡与谱面信息卡之间的最小高度 / 间距（页面绘制与
 // 外壳拖动分隔条共用同一套约束，避免两边算出的比例不一致）。
 constexpr float kEditorMinPrevH = 150.0f;
-constexpr float kEditorMinInfoH = 118.0f;
+constexpr float kEditorMinInfoH = 170.0f;
 constexpr float kEditorRightGap = 12.0f;
-// 编辑页底部留白：快捷键提示一行 + 谱面下方 MIDI 导入建议小字一行
-constexpr float kEditorFooterH = 46.0f;
+// 编辑页底部留白：仅底部一行 MIDI 导入建议小字（其余空间归还事件表 / 预览 / 信息卡）
+constexpr float kEditorFooterH = 20.0f;
 
 // 编辑页事件表可见行数（与 studio_pages.cpp 的 draw_editor 布局一致：
 // 内容区高度 − 工具栏 62 − 底部提示区 kEditorFooterH − 卡片标题/表头/边距 100，

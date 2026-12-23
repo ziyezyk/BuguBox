@@ -260,6 +260,8 @@ ChartExportResult chart_export_midi_bytes(const Chart& c, const ExportMeta& meta
     trk.push_back(0x2F);
     trk.push_back(0x00);
 
+    if (trk.size() > 0xFFFFFFFFull)
+        return fail("E_RANGE", "MIDI 轨道数据超过 4GB 上限，无法导出");
     out.reserve(14 + 8 + trk.size());
     out += "MThd";
     put_be32(out, 6);
@@ -361,7 +363,9 @@ ChartExportResult chart_export_json_bytes(const Chart& c, const ExportMeta& meta
         if (e > max_end) max_end = e;
     long double ceil_end = std::ceil(max_end - 1e-9L);
     if (ceil_end < 1.0L) ceil_end = 1.0L;
-    if (ceil_end > 200000.0L)
+    // ceil_end == 200000 时 total_beats 会是 200001，必然在裁尾前的拍数上限失败，
+    // 这里提前拒绝，避免先分配一批结构再失败。
+    if (ceil_end >= 200000.0L)
         return fail("E_GRID", "谱面拍数过多（超过 200000 拍），无法导出 JSON");
     // 多留 1 拍缓冲：末音起点若吸附到曲末拍线，仍能在缓冲拍落下；
     // 否则会得到 qs == S、qe == S+1，填格循环一次不执行而静默丢掉末音。
@@ -599,7 +603,7 @@ ChartExportResult chart_export_json_bytes(const Chart& c, const ExportMeta& meta
         arr += "]";
         fields.emplace_back("tags", arr);
     }
-    if (meta.difficulty >= 1 && meta.difficulty <= 3)
+    if (meta.difficulty >= 1 && meta.difficulty <= 5)
         fields.emplace_back("difficulty", std::to_string(meta.difficulty));
 
     std::string text = "{\n";

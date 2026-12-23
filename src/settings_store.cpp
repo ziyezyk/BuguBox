@@ -346,7 +346,8 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
         tmp.key_r = ma_key_r;
         if (manual_align_valid(tmp)) ma = tmp;
     }
-    // 目标列表：按编号排序，只收有效项（三者全空 = 半截坏档，忽略）
+    // 目标列表：按编号排序，只收有效项（三者全空 = 半截坏档，忽略）。
+    // 目标窗口只能绑定一个：旧配置里若残留多条，保留编号最大的那条（最后一次绑定）。
     if (!target_tmp.empty()) {
         std::sort(target_tmp.begin(), target_tmp.end(),
                   [](const std::pair<int, TargetEntry>& a, const std::pair<int, TargetEntry>& b) {
@@ -355,7 +356,8 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
         std::vector<TargetEntry> loaded;
         for (const auto& kv : target_tmp)
             if (target_entry_valid(kv.second)) loaded.push_back(kv.second);
-        s.targets = loaded;
+        s.targets.clear();
+        if (!loaded.empty()) s.targets.push_back(loaded.back());
     }
     return true;
 }
@@ -413,16 +415,16 @@ bool save_settings_ini(const std::wstring& path, const SettingsState& s, const K
         fprintf(f, "spacing=%.2f\r\n", ma.spacing);
         fprintf(f, "key_r=%.2f\r\n", ma.key_r);
     }
-    // 目标窗口列表：[target.N]，跳过无效项（exe/title/cls 全空）。
-    int tno = 0;
-    for (const TargetEntry& t : s.targets) {
-        if (!target_entry_valid(t)) continue;
-        ++tno;
-        fprintf(f, "\r\n[target.%d]\r\n", tno);
-        fprintf(f, "name=%s\r\n", ini_value(t.name).c_str());
-        fprintf(f, "exe=%s\r\n", ini_value(t.exe).c_str());
-        fprintf(f, "title=%s\r\n", ini_value(t.title).c_str());
-        fprintf(f, "cls=%s\r\n", ini_value(t.cls).c_str());
+    // 目标窗口只绑定一个：跳过无效项（exe/title/cls 全空），多条时只写最后一条有效项。
+    const TargetEntry* one_target = nullptr;
+    for (const TargetEntry& t : s.targets)
+        if (target_entry_valid(t)) one_target = &t;
+    if (one_target) {
+        fprintf(f, "\r\n[target.1]\r\n");
+        fprintf(f, "name=%s\r\n", ini_value(one_target->name).c_str());
+        fprintf(f, "exe=%s\r\n", ini_value(one_target->exe).c_str());
+        fprintf(f, "title=%s\r\n", ini_value(one_target->title).c_str());
+        fprintf(f, "cls=%s\r\n", ini_value(one_target->cls).c_str());
     }
     // 自动弹奏授权留痕 [autoplay]：撤销后 granted=false，只写 ack=false 并清空其它项。
     fprintf(f, "\r\n[autoplay]\r\n");

@@ -124,10 +124,11 @@ struct ChartSummary {
     std::wstring author;        // 谱面创作者昵称（JSON author）
     std::wstring instrument;    // 乐器原始值 recorder / guitar（空 = 未标注）
     std::wstring notes_text;    // 改编说明（JSON notes，已折成单行）
-    int  difficulty  = 0;       // 0 = 未标注；1 入门 / 2 进阶 / 3 挑战
+    int  difficulty  = 0;       // 0 = 未标注；1..5 难度（0..5 均可由编辑页设置；详情卡五颗星点亮数 = 难度）
+    bool midi_import = false;   // MIDI 导入（头部含 midi: 或来源为 .mid/.midi）：详情卡提示无有效元信息
 };
 
-// 元信息展示名：乐器（recorder→竖笛、guitar→吉他，其他原样）；难度（1 入门 / 2 进阶 / 3 挑战）
+// 元信息展示名：乐器（recorder→竖笛、guitar→吉他，其他原样）；难度（1 入门 / 2 进阶 / 3 挑战，4/5 无文字档名）
 std::wstring instrument_label(const std::wstring& raw);
 std::wstring difficulty_label(int difficulty);
 
@@ -138,7 +139,7 @@ bool load_chart_with_summary(const std::wstring& abs_path, xg::Chart& chart, Cha
 
 // 编谱器的一次可撤销操作（差分，不存全量快照；Load/SetMeta 存操作前后的整谱）
 struct EditorEdit {
-    enum Kind { Insert, Remove, SetHold, SetAt, ShiftTail, SetMeta, SetTitle, Load } kind = Insert;
+    enum Kind { Insert, Remove, SetHold, SetAt, ShiftTail, SetMeta, SetTitle, SetInstrument, SetDifficulty, Load } kind = Insert;
     size_t   idx = 0;
     xg::Note note{};          // Insert/Remove：被插/删的音；SetHold/SetAt：改动前的值在此
     int64_t  hold_after = 0;  // SetHold：改动后的按下时长（微秒）
@@ -149,6 +150,10 @@ struct EditorEdit {
     double   bpm_before = 0;  // SetMeta：改动前的 BPM
     int      step_before = 0; // SetMeta：改动前的步进
     std::wstring title_before, title_after;  // SetTitle：改动前后的标题
+    xg::Instrument instrument_before = xg::Instrument::Recorder;  // SetInstrument：改动前后的音色
+    xg::Instrument instrument_after = xg::Instrument::Recorder;
+    int      difficulty_before = -1;  // SetDifficulty：改动前后的难度（-1 未设置；0..5）
+    int      difficulty_after = -1;
     xg::Chart before, after;  // Load：量化 / 还原 / 按键记录；SetMeta：改 BPM 缩放前后整谱
     // SetMeta 改 BPM 时 imported_raw_ 的前后快照（仅 bpm 变化时携带）
     std::vector<xg::Note> raw_before, raw_after;
@@ -204,7 +209,7 @@ struct SettingsState {
     bool auto_play         = false;  // 自动弹奏开关；需 consent_valid 才真正注入
     AutoPlayConsent consent;          // 风险告知授权留痕 [autoplay]
     int  fold_keys         = 7;      // 已废弃：折叠改由谱面 fold 头决定；此字段仅为兼容旧 settings.ini 保留
-    std::vector<TargetEntry> targets; // 目标窗口列表 [target.N]，不写命令行，跟弹层读 ini
+    std::vector<TargetEntry> targets; // 目标窗口（仅保留最后一个有效绑定）[target.N]，不写命令行，跟弹层读 ini
 };
 
 // ---------------------------------------------------------------- 键位绑定
@@ -318,6 +323,7 @@ struct ImportOutcome {
     bool         json_chart = false;    // 源文件是外部 JSON 谱面
     bool         existed = false;       // 曲库已有同一文件（.xbgd 同路径 / 内容相同）
     bool         multi_tempo = false;   // MIDI 含多段变速：成功时 report 带警告提示（非失败）
+    int          overlaps_trimmed = 0;  // MIDI 导入时自动消除的相邻重叠处数
     std::wstring title;
     std::wstring rel_path;              // charts\xxx.xbgd
     int          note_count = 0;
@@ -404,7 +410,7 @@ public:
 
     bool   meta_edit_active = false;     // 谱面信息卡 标题 / BPM / 步进 正在行内输入
     bool   meta_edit_fresh = false;      // 数字格：首个数字覆盖整格旧值；标题不整格覆盖
-    int    meta_edit_field = 0;          // 0 = BPM，1 = 步进，2 = 标题
+    int    meta_edit_field = 0;          // 0 = BPM，1 = 步进，2 = 标题，3 = 难度
     std::wstring meta_edit_buf;
     int    meta_edit_caret = 0;          // 输入光标（0..meta_edit_buf.size()），支持方向键局部修改
     int    meta_edit_sel_anchor = -1;    // 选区锚点（-1 = 无选区）；与 meta_edit_caret 组成选区，支持 Ctrl+A / Ctrl+C
@@ -514,7 +520,7 @@ public:
     int editor_view_row_of_note(int note_idx) const;   // notes 下标 → 显示行下标（越界 -1）
 
     // 谱面信息卡：标题 / BPM / 步进行内输入（与事件表共用数字输入通路，字段独立）
-    // field: 0 = BPM（数字/小数），1 = 步进（整数），2 = 标题（任意可打印文本）
+    // field: 0 = BPM（数字/小数），1 = 步进（整数），2 = 标题（任意可打印文本），3 = 难度（整数 0..5）
     std::wstring meta_input_begin(int field);
     void meta_input_char(wchar_t ch);             // 按字段过滤并在光标处插入：数字格只收 0-9 与 '.'，标题收可打印字符
     void meta_input_text(const std::wstring& s);  // 粘贴整段文本（标题；控制字符 / 换行转空格后在光标处逐个插入）
@@ -547,6 +553,8 @@ public:
     std::wstring speed_input_commit(bool* applied = nullptr);
     std::wstring editor_set_meta(double bpm, int step, int rows_visible);
     std::wstring editor_set_title(const std::wstring& title);   // 改标题（可撤销；空标题拒绝）
+    std::wstring editor_set_instrument(xg::Instrument instrument);   // 改音色（竖笛 / 吉他，可撤销）
+    std::wstring editor_set_difficulty(int difficulty);   // 改难度（0..5，可撤销；0 = 未点亮）
 
     // 量化面板：按网格 + 强度吸附（强度 100 = 完全吸附，25 = 向网格靠近 1/4）
     std::wstring editor_quantize_ex(int grid, int strength, int rows_visible);
@@ -572,6 +580,8 @@ public:
     // ---- 设置 ----
     SettingsTab settings_tab = SettingsTab::Gameplay;
     bool        settings_keys_detail = false;   // 按键绑定页：已点开「游戏键位设置」详情
+    float       settings_scroll = 0.0f;         // 设置页正文纵向滚动像素（0 = 顶部；小窗口滚动）
+    float       settings_scroll_max = 0.0f;     // 绘制时算出的最大滚动像素
     SettingsState settings;
     KeyBindings keys;
 

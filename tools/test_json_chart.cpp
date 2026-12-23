@@ -160,6 +160,44 @@ int main() {
               j3i.chart.title);
     }
 
+    // ---------------------------------------------------------------- 2b. instrument 自动识别
+    std::printf("[2b] instrument field -> chart instrument (guitar / recorder / unknown)\n");
+    {
+        const JsonChartImport g = json_chart_import_bytes(
+            "{\"title\":\"吉他曲\",\"bpm\":120,\"sheet\":\"A S D\",\"instrument\":\"guitar\"}",
+            "fb", "g.json", "t");
+        check(g.ok && g.chart.instrument == Instrument::Guitar,
+              "instrument: guitar -> Instrument::Guitar", g.code + " " + g.msg);
+        const std::string gt = chart_serialize(g.chart);
+        check(gt.find("instrument: guitar") != std::string::npos,
+              "serialized JSON-import chart writes instrument: guitar");
+        Chart gb;
+        const ParseResult gp = chart_parse(gt, gb);
+        check(gp.ok && gb.instrument == Instrument::Guitar, "re-parsed chart keeps guitar", gp.msg);
+
+        const JsonChartImport gu = json_chart_import_bytes(
+            "{\"bpm\":120,\"sheet\":\"A\",\"instrument\":\" Guitar \"}", "fb", "g2.json", "t");
+        check(gu.ok && gu.chart.instrument == Instrument::Guitar,
+              "instrument value trimmed & case-insensitive", gu.code + " " + gu.msg);
+
+        const JsonChartImport rr = json_chart_import_bytes(
+            "{\"bpm\":120,\"sheet\":\"A\",\"instrument\":\"recorder\"}", "fb", "r.json", "t");
+        check(rr.ok && rr.chart.instrument == Instrument::Recorder,
+              "instrument: recorder -> Instrument::Recorder", rr.code + " " + rr.msg);
+        check(chart_serialize(rr.chart).find("instrument:") == std::string::npos,
+              "recorder chart omits instrument header (default)");
+
+        const JsonChartImport un = json_chart_import_bytes(
+            "{\"bpm\":120,\"sheet\":\"A\",\"instrument\":\"piano\"}", "fb", "p.json", "t");
+        check(un.ok && un.chart.instrument == Instrument::Recorder,
+              "unknown instrument falls back to recorder", un.code + " " + un.msg);
+        check(un.chart.preamble.size() > 1 &&
+                  has(un.chart.preamble[1], "# 乐器：piano") &&
+                  chart_serialize(un.chart).find("instrument:") == std::string::npos,
+              "unknown instrument kept as comment only (no header)",
+              un.chart.preamble.size() > 1 ? un.chart.preamble[1] : "missing");
+    }
+
     // ---------------------------------------------------------------- 3. 首音前留白 -> lead；标题回退 / 截断
     std::printf("[3] leading rests -> lead; title fallback / truncation\n");
     {
@@ -387,6 +425,36 @@ int main() {
         const JsonChartImport r2 = json_chart_import_bytes(j2, "fb", "big2.json", "t");
         check(!r2.ok && r2.code == "E_GRID" && has(r2.msg, "符号格过多"), "huge bracket -> E_GRID",
               r2.code + " " + r2.msg);
+    }
+
+    // ---------------------------------------------------------------- 9. 时间轴上限（与 .xbgd 一致：10 小时）
+    std::printf("[9] timeline limit (E_TIME, shared with .xbgd 10h cap)\n");
+    {
+        // bpm 20：一拍 3 秒；一个音延长 12001 拍 = 36003 秒 > 10 小时
+        std::string long_note = "A";
+        for (int k = 0; k < 12001; ++k) long_note += " -";
+        const std::string j = "{\"bpm\":20,\"sheet\":\"" + long_note + "\"}";
+        const JsonChartImport r = json_chart_import_bytes(j, "fb", "long.json", "t");
+        check(!r.ok && r.code == "E_TIME" && has(r.msg, "10 小时"), "over 10h hold -> E_TIME",
+              r.code + " " + r.msg);
+
+        // 时刻超限：最后一个音起点超过 10 小时
+        std::string many;
+        many.reserve(12003 * 2);
+        for (int k = 0; k < 12002; ++k) many += "A ";
+        const std::string j2 = "{\"bpm\":20,\"sheet\":\"" + many + "\"}";
+        const JsonChartImport r2 = json_chart_import_bytes(j2, "fb", "long2.json", "t");
+        check(!r2.ok && r2.code == "E_TIME", "over 10h start time -> E_TIME",
+              r2.code + " " + r2.msg);
+
+        // 上限内的长谱仍正常导入：12000 拍 @ bpm20 = 恰好 10 小时
+        std::string ok_sheet;
+        ok_sheet.reserve(12000 * 2);
+        for (int k = 0; k < 12000; ++k) ok_sheet += "A ";
+        const std::string j3 = "{\"bpm\":20,\"sheet\":\"" + ok_sheet + "\"}";
+        const JsonChartImport r3 = json_chart_import_bytes(j3, "fb", "ok.json", "t");
+        check(r3.ok && r3.chart.notes.size() == 12000, "exactly 10h still imports",
+              r3.code + " " + std::to_string(r3.chart.notes.size()));
     }
 
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);

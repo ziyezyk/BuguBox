@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,27 @@ using namespace Gdiplus;
 using namespace xg;
 
 namespace {
+
+// 命令行参数告警：GUI 子系统下没有控制台，stderr 不可见；改为立即输出到调试器并暂存，
+// 在运行日志 app-run.log 打开后写入（主界面模式追加写入同一日志）。
+std::vector<std::wstring> g_cli_warnings;
+
+void cli_warn(const wchar_t* fmt, ...) {
+    wchar_t buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    OutputDebugStringW(buf);
+    g_cli_warnings.emplace_back(buf);
+}
+
+void write_cli_warnings(FILE* f) {
+    if (!f || g_cli_warnings.empty()) return;
+    for (const std::wstring& w : g_cli_warnings)
+        fprintf(f, "cli: %s\n", to_u8(w).c_str());
+    fflush(f);
+}
 
 // ---------------------------------------------------------------- 时间
 
@@ -99,12 +121,12 @@ struct Layout {
 };
 Layout g_L;
 
-// 识别失败（未对齐游戏）独立打谱时的按键 MIDI 发声；对齐游戏后必须静音
+// 识别失败（未对齐游戏）独立打谱时的按键采样发声（游戏竖笛音色）；对齐游戏后必须静音
 LaneSound g_lane_sound;
 
 // 折叠谱按键发声跟随命中原音的「原始音级」（不是玩家按的物理键音高）。
 // g_sound_want[显示轨] = 该轨当前应发声的原始音级掩码（bit i = 原始音级 i）；
-// 多条显示轨同时按住时取并集，再与 MIDI 设备实际发声集合做差异同步。
+// 多条显示轨同时按住时取并集，再与当前实际发声集合做差异同步。
 unsigned g_sound_want[kLanes] = {};
 unsigned g_press_lanes_mask[kLanes] = {};   // judge_at 本次按下命中的原始音级
 
@@ -112,6 +134,15 @@ void lane_sound_sync() {
     unsigned want = 0;
     for (int d = 0; d < kLanes; ++d) want |= g_sound_want[d];
     g_lane_sound.set_mask(want);
+}
+
+// 去重同步后补一次「同音重新起音」：本次按键 / 切换命中的原始音级里，若该音级本来就在
+// 发声（连续同音级成员 / 另一条显示轨按住同一原始键），set_mask 会视为未变化而跳过，
+// 这里只对这些「本次命中且已在发声」的位显式重触发（单声部抢占下只抢占旧声部，
+// 不会把另一条一直按着、但本次没按的旧音级重新拉起）。
+void lane_sound_retrigger_overlap(unsigned prev_sounding, unsigned attacked) {
+    const unsigned overlap = attacked & prev_sounding;
+    if (overlap) g_lane_sound.retrigger_mask(overlap);
 }
 
 void lane_sound_stop_all() {
@@ -135,7 +166,7 @@ struct JudgeWindow {
 
 const JudgeWindow kJudgeWindows[] = {
     // 普通：现役值。PERFECT ±45ms ≈ 60fps 三帧，听得见拍子就进得去。
-    {L"普通", "normal", 45000, 85000, 135000, 160000, 40, 70000},
+    {L"普通", "normal", 45000, 85000, 135000, 200000, 40, 70000},
     // 简单：PERFECT 放宽一倍，接近"在拍上就给"。GOOD 上限 240ms 特意压在
     // 120BPM 八分格（250ms）以内：窗口一旦跨格，一次按键就会被算到下一个音头上。
     {L"简单", "easy", 90000, 160000, 240000, 300000, 55, 140000},
@@ -160,8 +191,11 @@ bool g_horiz_down[studio::keys::GroupCount][studio::keys::MaxGroupKeys] = {};
 // 旧键还按着就按下同组新键 → 断开旧键（视为抬起，长按此时结算）并立即重新按下新键，
 // 让同轨连续音不用等旧键完全松开也能判定成功；旧键后来抬起不影响新键。
 int g_group_active[studio::keys::GroupCount] = {-1, -1, -1};
+// 组内按下顺序（末尾 = 最后按下），用于队列溢出重同步时恢复「最后按下生效」语义
+int g_group_order[studio::keys::GroupCount][studio::keys::MaxGroupKeys] = {};
+int g_group_order_n[studio::keys::GroupCount] = {0, 0, 0};
 studio::ManualAlign g_manual;       // settings.ini [align] 手动对齐档案（识别失败兜底 / 手动键微调后保存）
-std::vector<studio::TargetEntry> g_targets;  // settings.ini [target.*] 目标窗口列表（不写死）
+std::vector<studio::TargetEntry> g_targets;  // settings.ini [target.*] 目标窗口（仅保留最后一个有效绑定）
 studio::AutoPlayConsent g_consent;  // settings.ini [autoplay] 风险告知授权留痕
 bool g_auto_play = false;           // 自动弹奏开关（闸一）；真正注入还需 consent_valid（闸二）
 bool g_click_through_pref = true;   // 演奏时点击穿透（--no-click-through 关掉）
@@ -184,8 +218,9 @@ inline bool fold_active() { return g_fold_keys < kFullKeys; }
 // 显示折叠但无授权时：玩家按显示轨只在本机判定，不往游戏注入原始键。
 inline bool fold_inject_armed() {
     // 折叠映射注入由手动跟弹和折叠谱自动弹奏共用：两者都需要已对齐的目标游戏
-    // 和有效的风险告知授权；演示模式不产生任何注入。
-    return fold_active() && !demo_active() && studio::consent_valid(g_consent);
+    // 和有效的风险告知授权；未对齐时只做本机判定与叠加层采样发声，不注入；
+    // 演示模式不产生任何注入。
+    return fold_active() && g_L.aligned && !demo_active() && studio::consent_valid(g_consent);
 }
 // 显示轨 disp 对应的玩家物理键（g_keys.lane 下标）
 inline int fold_key_index(int disp) { return fold_key_offset(g_fold_keys) + disp; }
@@ -604,6 +639,12 @@ inline int key_group_lookup(int vk, int* disp_out = nullptr, int* slot_out = nul
 // 普通 7 轨改键映射（按 Z 发 A）：返回 true 表示该键已由映射处理并需吞掉物理键
 // （事件已入队叠层判定）；返回 false 走原有透传入队。实现在 g_app 之后。
 bool remap_key_filter(int vk, bool down);
+// 未对齐独立演奏（桌面叠层自己当界面）：手动对齐 / 演示 / 已对齐游戏不适用。
+bool standalone_play_mode();
+// 未对齐独立演奏且叠层当前位于前台（拥有键盘焦点）。
+bool standalone_overlay_focused();
+// 是否为本局绑定的轨道键（含 2K/1K 键组、折叠谱显示轨键）。
+bool is_bound_lane_key(int vk);
 // 释放所有由改键映射注入的固定游戏键（退出 / 曲终 / 暂停 / 暂停切出前台时调用）。
 void remap_release_all();
 
@@ -616,6 +657,22 @@ LRESULT CALLBACK key_proc(int code, WPARAM wp, LPARAM lp) {
         // （判定由 demo 路径按谱面精确时刻喂入；注入的键只发给游戏窗口）。
         if (k->flags & LLKHF_INJECTED) return CallNextHookEx(nullptr, code, wp, lp);
         const int vk = (int)k->vkCode;
+        // 未对齐独立演奏：叠层有焦点时拦截全部按键（不让任何键漏到后方程序），
+        // 其中轨道键与操作热键入队参与判定/控制；失焦后主循环会自动暂停，
+        // 按键交还后方程序，只保留退出 / 重新对齐 / 手动对齐三个全局热键。
+        if (standalone_play_mode()) {
+            if (standalone_overlay_focused()) {
+                const bool hotkey = vk == g_keys.exit || vk == g_keys.play_pause ||
+                                    vk == g_keys.realign || vk == g_keys.manual_align ||
+                                    vk == VK_ESCAPE;
+                if (is_bound_lane_key(vk) || hotkey) keyq_push(vk, qpc_us(), down);
+                return 1;   // 吞掉全部按键：有焦点时键盘只属于叠层
+            }
+            const bool hotkey = vk == g_keys.exit || vk == g_keys.realign ||
+                                vk == g_keys.manual_align;
+            if (hotkey) keyq_push(vk, qpc_us(), down);
+            return CallNextHookEx(nullptr, code, wp, lp);
+        }
         // 手动对齐时叠加层不抢焦点（通常还开着点击穿透），焦点可能停在别的窗口，
         // 因此调参按键（方向键 / Enter / Esc）必须全局记录；退出键始终全局生效。
         // 普通演奏时：操作热键仍全局入队（在聊天窗口里也能按 F9 关掉叠加层），
@@ -668,6 +725,15 @@ inline bool injection_allowed() {
 
 extern FILE* g_log;   // 运行日志（定义在下方；注入失败时写入）
 
+// 需要 KEYEVENTF_EXTENDEDKEY 的扩展键：方向键 / Home/End/PgUp/PgDn/Insert/Delete
+constexpr int kExtendedKeys[] = {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME,
+                                 VK_END, VK_PRIOR, VK_NEXT, VK_INSERT, VK_DELETE};
+bool is_extended_key(int vk) {
+    for (int k : kExtendedKeys)
+        if (vk == k) return true;
+    return false;
+}
+
 // 真正的 SendInput 出口。按下必须过闸；松开绕过闸，避免授权中途失效时卡键。
 void inject_key_raw(int vk, bool down) {
     if (vk <= 0) return;
@@ -677,11 +743,7 @@ void inject_key_raw(int vk, bool down) {
     in.ki.wVk = (WORD)vk;
     in.ki.wScan = (WORD)scan;
     in.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP);
-    // 方向键 / Home/End/Insert/Delete 等扩展键要带 EXTENDEDKEY
-    if (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
-        vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT ||
-        vk == VK_INSERT || vk == VK_DELETE)
-        in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (is_extended_key(vk)) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     if (SendInput(1, &in, sizeof(INPUT)) == 0) {
         // 目标进程完整性级别更高（管理员权限）时会被系统静默拦截：记录日志并限流，避免刷屏
         static int warned = 0;
@@ -704,6 +766,9 @@ bool g_auto_injected[kLanes] = {};   // 每条轨道注入按下态，防止重�
 void auto_press(int lane) {
     if (!auto_play_armed() || lane < 0 || lane >= kLanes) return;
     if (g_auto_injected[lane]) return;
+    // 未对齐游戏时不注入：此时由叠加层按谱面音色采样发声，注入既无法保证命中
+    // 正确键位，也会与叠加层采样叠成双声。
+    if (!g_L.aligned) return;
     // 目标不在前台时不注入：SendInput 会打到当前前台窗口（浏览器/聊天框等）。
     // 主循环检测到前台切走会自动暂停自动弹奏并松开已按键；这里再兜一道。
     if (!game_in_foreground()) return;
@@ -926,6 +991,8 @@ struct App {
 App g_app;
 bool g_focus_paused = false;   // 自动弹奏因目标窗口失去前台而自动暂停（回到游戏后自动续播）
 size_t g_miss_scan = 0;        // sweep_miss 游标：at 已越过 MISS 线的音符不再重复扫描
+size_t g_demo_scan = 0;        // 演示 / 自动弹奏游标：按 at 升序只推进新到时刻的音符
+std::vector<size_t> g_holding_idx[kLanes];   // 每显示轨当前 holding 的音符下标缓存（holding_end 用）
 
 bool demo_active() { return g_app.demo; }
 
@@ -992,6 +1059,33 @@ inline int key_group_lookup(int vk, int* disp_out, int* slot_out) {
         }
     }
     return -1;
+}
+
+// 普通 7 轨改键映射（按 Z 发 A）是否可生效：跟弹滚动中、非折叠普通谱、非演示、
+// 非自动弹奏、非手动对齐、已取得有效风险告知授权（改绑属于截获按键输入），
+// 且目标游戏窗口确实在前台（SendInput 会发给前台窗口）。
+// 未授权时自定义键一律不拦截，按键盘原生输入透传。
+// 未对齐独立演奏（桌面叠层自己当界面）：手动对齐（调参按键全局记录但不吞键）、
+// 演示模式（自动喂判定）与已对齐游戏不适用。
+bool standalone_play_mode() {
+    return !g_L.aligned && !g_manual_mode && !demo_active();
+}
+// 未对齐独立演奏且叠层位于前台（拥有键盘焦点）：只有此时才拦截全部按键。
+bool standalone_overlay_focused() {
+    if (!standalone_play_mode()) return false;
+    const HWND hwnd = g_overlay_hwnd;
+    return hwnd && IsWindow(hwnd) && GetForegroundWindow() == hwnd;
+}
+
+// 是否为本局绑定的轨道键：2K/1K 走激活键组；其余（含折叠 3–6K / 普通 7K）走显示轨物理键。
+bool is_bound_lane_key(int vk) {
+    if (key_groups_active()) return key_group_lookup(vk) >= 0;
+    const int nkeys = display_keys();
+    for (int l = 0; l < nkeys; ++l) {
+        const int physIdx = display_folded() ? fold_key_index(l) : l;
+        if (vk == g_keys.lane[physIdx]) return true;
+    }
+    return false;
 }
 
 // 普通 7 轨改键映射（按 Z 发 A）是否可生效：跟弹滚动中、非折叠普通谱、非演示、
@@ -1178,14 +1272,15 @@ void set_manual_notice(const std::wstring& s) {
     g_manual_msg_until = qpc_us() + 2500000;
 }
 
-// ---- 未对齐独立打谱的按键 MIDI 发声 ----
-// 仅识别失败（未对齐游戏）且真正在演奏时按键才出声；已对齐游戏 / 手动对齐 /
-// 演示 / 自动弹奏（会同时向游戏注入按键）一律静音，绝不与游戏声音叠加。
+// ---- 未对齐独立打谱的按键采样发声 ----
+// 仅识别失败（未对齐游戏）且真正在演奏（含未对齐时的自动弹奏）才出声；
+// 已对齐游戏 / 手动对齐 / 演示一律静音，绝不与游戏声音叠加。
+// 未对齐自动弹奏不向游戏注入按键，声音完全由这里播放。
 inline bool lane_sound_on() {
-    return lane_sound_enabled(g_L.aligned, g_manual_mode, g_app.demo, auto_play_armed());
+    return lane_sound_enabled(g_L.aligned, g_manual_mode, g_app.demo);
 }
 
-// 开播前预先打开 MIDI 设备，避免第一下按键才初始化带来起音延迟
+// 开播前预先打开音频输出并加载采样，避免第一下按键才初始化带来起音延迟
 void lane_sound_prepare() {
     if (!lane_sound_on()) {
         if (g_log) {
@@ -1196,14 +1291,15 @@ void lane_sound_prepare() {
         }
         return;
     }
+    g_lane_sound.set_instrument(g_app.chart.instrument);   // 按键发声跟随谱面音色（竖笛 / 吉他）
     if (!g_app.running || g_lane_sound.ready()) return;
     if (g_lane_sound.open()) {
         if (g_log) {
-            fprintf(g_log, "lane-sound: midi out ready (unaligned standalone play)\n");
+            fprintf(g_log, "lane-sound: sample out ready (unaligned standalone play)\n");
             fflush(g_log);
         }
     } else if (g_log) {
-        fprintf(g_log, "lane-sound: midiOutOpen failed err=%d\n", g_lane_sound.last_error());
+        fprintf(g_log, "lane-sound: audio open failed err=%d\n", g_lane_sound.last_error());
         fflush(g_log);
     }
 }
@@ -1221,6 +1317,28 @@ void set_overlay_click_through(bool on) {
     g_app.click_through = on;
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+}
+
+// 未对齐独立演奏：主动把叠层提到前台并取得键盘焦点，避免每次都要先用鼠标点一下。
+// 焦点被系统拒绝或被切走时仍由钩子全局捕获绑定键，判定照常可用且不漏到后方程序。
+void focus_overlay_if_standalone() {
+    HWND hwnd = g_overlay_hwnd;
+    if (!hwnd || g_L.aligned || g_manual_mode) return;
+    if (GetForegroundWindow() == hwnd) {
+        SetFocus(hwnd);
+        return;
+    }
+    const HWND fg = GetForegroundWindow();
+    const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD my_tid = GetCurrentThreadId();
+    const bool attached = (fg_tid && fg_tid != my_tid &&
+                           AttachThreadInput(my_tid, fg_tid, TRUE) != 0);
+    ShowWindow(hwnd, SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() != hwnd) SwitchToThisWindow(hwnd, TRUE);
+    SetFocus(hwnd);
+    if (attached) AttachThreadInput(my_tid, fg_tid, FALSE);
 }
 
 // 手动档按当前客户区尺寸换算：高度等比缩放，水平按客户端中心守恒（带鱼屏只改宽时键距不拉伸）。
@@ -1464,6 +1582,8 @@ void reset_session() {
     g_app.holding.assign(g_app.chart.notes.size(), 0);
     g_app.head_grade.assign(g_app.chart.notes.size(), (signed char)kPerfect);
     g_miss_scan = 0;
+    g_demo_scan = 0;
+    for (int l = 0; l < kLanes; ++l) g_holding_idx[l].clear();
     for (int l = 0; l < kLanes; ++l) {
         g_app.held[l] = false;
         g_unit_idx[l] = -1;
@@ -1472,6 +1592,7 @@ void reset_session() {
     for (int g = 0; g < studio::keys::GroupCount; ++g) {
         for (int s = 0; s < studio::keys::MaxGroupKeys; ++s) g_horiz_down[g][s] = false;
         g_group_active[g] = -1;
+        g_group_order_n[g] = 0;
     }
     g_app.fx.clear();
     g_app.combo = g_app.max_combo = g_app.score = 0;
@@ -1495,6 +1616,19 @@ bool is_long_note(const Note& n) { return n.hold > kLongHoldUs; }
 
 inline int note_display_lane(const Note& n);   // 下方定义：音符的显示轨（折叠后归并）
 
+// holding 下标缓存维护：仅记录 g_app.holding[i] == 1 的音符，按显示轨分桶。
+void hold_index_add(size_t i) {
+    const int l = note_display_lane(g_app.chart.notes[i]);
+    if (l >= 0 && l < kLanes) g_holding_idx[l].push_back(i);
+}
+void hold_index_remove(size_t i) {
+    const int l = note_display_lane(g_app.chart.notes[i]);
+    if (l < 0 || l >= kLanes) return;
+    auto& v = g_holding_idx[l];
+    for (auto it = v.begin(); it != v.end(); ++it)
+        if (*it == i) { v.erase(it); break; }
+}
+
 // 计分与连击的唯一出口：单音在按下时结算，长按在松手/走完时结算。
 void award(int lane, int grade) {
     g_app.count[grade]++;
@@ -1510,6 +1644,7 @@ void award(int lane, int grade) {
 
 void finish_hold(int i, int grade) {
     g_app.holding[i] = 0;
+    hold_index_remove((size_t)i);
     g_app.judged[i] = 1;
     award(note_display_lane(g_app.chart.notes[i]), grade);
 }
@@ -1605,6 +1740,7 @@ void judge_at(int disp, i64 tj) {
             // 长按头部只定"起步档位"，不立刻计分，但折叠模式仍要注入原始键。
             g_app.holding[i] = 1;
             g_app.head_grade[i] = (signed char)grade;
+            hold_index_add(i);
         } else {
             g_app.judged[i] = 1;
             // 每个命中单音各记一次判定：折叠后同轨同刻的和弦按音符逐个计分
@@ -1659,13 +1795,17 @@ void press_lane(int disp, i64 tj) {
     if (g_app.held[disp]) return;          // 自动重复的 keydown 不算新按下
     g_app.held[disp] = true;
     g_app.press_t[disp] = tj;
-    if (g_app.running) judge_at(disp, tj);
+    judge_at(disp, tj);
     // 未对齐独立打谱时按键发声。折叠谱按命中原音的原始音级发声
     // （与轨道数字/颜色对应的原轨道音）；空按回退到物理键本身音高。
     if (lane_sound_on()) {
+        const unsigned prev_sounding = g_lane_sound.sounding_mask();
         const int phys = display_folded() ? fold_key_index(disp) : disp;
-        g_sound_want[disp] = lane_sound_press_mask(g_press_lanes_mask[disp], phys);
+        const unsigned pressed = lane_sound_press_mask(g_press_lanes_mask[disp], phys);
+        g_sound_want[disp] = pressed;
         lane_sound_sync();
+        // 同一原始音级若已被别的显示轨按着，新按下仍应重新起音（并抢占其余键位声部）
+        lane_sound_retrigger_overlap(prev_sounding, pressed);
     }
 }
 
@@ -1687,6 +1827,29 @@ void release_lane(int disp, i64 tj) {
     }
 }
 
+// 组内按下顺序维护：touch 把槽位移到末尾（最后按下），remove 移除槽位
+void group_order_touch(int g, int slot) {
+    int* ord = g_group_order[g];
+    int& n = g_group_order_n[g];
+    for (int i = 0; i < n; ++i) {
+        if (ord[i] != slot) continue;
+        for (int j = i; j + 1 < n; ++j) ord[j] = ord[j + 1];
+        --n;
+        break;
+    }
+    if (n < studio::keys::MaxGroupKeys) ord[n++] = slot;
+}
+void group_order_remove(int g, int slot) {
+    int* ord = g_group_order[g];
+    int& n = g_group_order_n[g];
+    for (int i = 0; i < n; ++i) {
+        if (ord[i] != slot) continue;
+        for (int j = i; j + 1 < n; ++j) ord[j] = ord[j + 1];
+        --n;
+        break;
+    }
+}
+
 // 键组物理键事件：按显示轨归并组内多键（2K：F 轨组 / J 轨组；1K：单组最多 8 键）。
 // 每组同一时刻只有一个「生效键」：
 //   · 按下：同轨旧键还按着就按同组新键 → 先断开旧键（释放显示轨，长按在此结算），
@@ -1700,6 +1863,7 @@ bool group_key_event(int vk, bool down, i64 te) {
     if (down) {
         if (g_horiz_down[g][slot]) return true;        // 自动重复（含已被新键断开的旧键）
         g_horiz_down[g][slot] = true;
+        group_order_touch(g, slot);
         const int prev = g_group_active[g];
         g_group_active[g] = slot;
         if (prev >= 0 && prev != slot) {
@@ -1711,6 +1875,7 @@ bool group_key_event(int vk, bool down, i64 te) {
         const bool isActive = (g_group_active[g] == slot);
         const bool wasDown = g_horiz_down[g][slot];
         g_horiz_down[g][slot] = false;
+        group_order_remove(g, slot);
         if (isActive) {
             g_group_active[g] = -1;
             release_lane(lane, te);                    // 生效键抬起：释放显示轨
@@ -1759,11 +1924,15 @@ void tick_fold_units(i64 tj) {
             const int cnt = fold_unit_group_lanes(u, step, lanes);
             if (inject) fold_switch_lanes(disp, lanes, cnt);
             if (sound) {
-                // 合并长按内部切到下一个原音时，独立打谱的发声也跟着换原始音级
+                // 合并长按内部切到下一个原音时，独立打谱的发声也跟着换原始音级。
+                // 连续成员原始音级相同（如 1-1-1）时掩码不变，set_mask 不会重新起音，
+                // 需对仍在新掩码里的已发声音显式 retrigger，否则多个音会被拖成一个长音。
+                const unsigned prev_sounding = g_lane_sound.sounding_mask();
                 unsigned m = 0;
                 for (int j = 0; j < cnt; ++j) m |= 1u << lanes[j];
                 g_sound_want[disp] = m;
                 lane_sound_sync();
+                lane_sound_retrigger_overlap(prev_sounding, m);
             }
         }
         g_unit_step[disp] = step;
@@ -1808,12 +1977,42 @@ void resume_injections() {
     }
 }
 
+// 暂停时 lane_sound_stop_all() 清空了 g_sound_want[]；恢复滚动时按仍按住的显示轨
+// 重建发声掩码并同步，否则未对齐独立演奏中「按住长条 → 暂停 → 继续」会按键无声。
+// 合并长按进行中按当前步的原始音级发声；普通按住沿用按下时命中的音级（空按回退物理键）。
+void resume_lane_sound() {
+    if (!lane_sound_on()) return;
+    const int nkeys = display_keys();
+    for (int d = 0; d < nkeys; ++d) {
+        if (!g_app.held[d]) {
+            g_sound_want[d] = 0;
+            continue;
+        }
+        unsigned m = 0;
+        const int group = g_unit_idx[d];
+        if (group >= 0 && group < (int)g_fold_units.size() && !g_fold_units[group].empty()) {
+            const FoldUnit& u = g_fold_units[group];
+            const size_t step = g_unit_step[d] < u.ats.size() ? g_unit_step[d] : 0;
+            int lanes[kLanes] = {};
+            const int cnt = fold_unit_group_lanes(u, step, lanes);
+            for (int j = 0; j < cnt; ++j) m |= 1u << lanes[j];
+        }
+        if (!m) {
+            const int phys = display_folded() ? fold_key_index(d) : d;
+            m = lane_sound_press_mask(g_press_lanes_mask[d], phys);
+        }
+        g_sound_want[d] = m;
+    }
+    lane_sound_sync();
+}
+
 // 开始 / 继续滚动：之后 song_us 才随时间推进。
 void start_playing(i64 now) {
     g_app.run_t0 = now;
     g_app.running = true;
     g_app.paused = false;
-    lane_sound_prepare();            // 未对齐独立打谱：先开 MIDI 设备，首键即响
+    lane_sound_prepare();            // 未对齐独立打谱：先打开采样输出，首键即响
+    resume_lane_sound();             // 暂停时清空的按键发声按仍按住轨道重建
     resume_injections();             // 从暂停恢复：把仍按住的轨道重新注入游戏
 }
 
@@ -1847,8 +2046,8 @@ void resync_held_keys() {
     const i64 now = qpc_us();
     const i64 tj = song_us_at(now) - (i64)(g_app.judge_ms * 1000.0);
     if (key_groups_active()) {
-        // 键组（2K 两组 / 1K 单组）：物理电平以实际键态为准，生效键优先沿用原槽位，
-        // 失效时改取仍按着的最靠前槽位（与按下时「最后按下的键生效」一致）。
+        // 键组（2K 两组 / 1K 单组）：物理电平以实际键态为准，生效键优先沿用原槽位；
+        // 失效时按组内按下顺序取最后一个仍按住的键（与按下时「最后按下的键生效」一致）。
         const int g_first = (g_fold_keys == 2) ? 0 : studio::keys::Group1K;
         const int g_num   = (g_fold_keys == 2) ? studio::keys::HorizLaneCount : 1;
         for (int g = g_first; g < g_first + g_num; ++g) {
@@ -1862,9 +2061,39 @@ void resync_held_keys() {
                 if (s == keep && d) keepDown = true;
             }
             int active = keepDown ? keep : -1;
+            if (active < 0) {
+                for (int i = g_group_order_n[g] - 1; i >= 0; --i) {
+                    const int s = g_group_order[g][i];
+                    if (s >= 0 && s < studio::keys::MaxGroupKeys && g_horiz_down[g][s]) {
+                        active = s;
+                        break;
+                    }
+                }
+            }
             if (active < 0)
-                for (int s = 0; s < studio::keys::MaxGroupKeys; ++s)
+                for (int s = studio::keys::MaxGroupKeys - 1; s >= 0; --s)
                     if (g_horiz_down[g][s]) { active = s; break; }
+            // 重建按下顺序：其余仍按住的键保持原顺序，生效键放末尾
+            {
+                int rebuilt[studio::keys::MaxGroupKeys] = {};
+                int rn = 0;
+                for (int i = 0; i < g_group_order_n[g]; ++i) {
+                    const int s = g_group_order[g][i];
+                    if (s < 0 || s >= studio::keys::MaxGroupKeys || !g_horiz_down[g][s] || s == active)
+                        continue;
+                    rebuilt[rn++] = s;
+                }
+                for (int s = 0; s < studio::keys::MaxGroupKeys && rn < studio::keys::MaxGroupKeys; ++s) {
+                    if (!g_horiz_down[g][s] || s == active) continue;
+                    bool seen = false;
+                    for (int j = 0; j < rn; ++j)
+                        if (rebuilt[j] == s) { seen = true; break; }
+                    if (!seen) rebuilt[rn++] = s;
+                }
+                if (active >= 0 && rn < studio::keys::MaxGroupKeys) rebuilt[rn++] = active;
+                for (int i = 0; i < rn; ++i) g_group_order[g][i] = rebuilt[i];
+                g_group_order_n[g] = rn;
+            }
             g_group_active[g] = active;
             const bool down = active >= 0;
             if (down && !g_app.held[lane]) press_lane(lane, tj);
@@ -2661,6 +2890,7 @@ void cancel_manual_adjust() {
     SetWindowPos(hwnd, HWND_TOPMOST, wr.left, wr.top, g_L.win_w, g_L.win_h, SWP_NOACTIVATE);
     build_fonts();
     set_overlay_click_through(prev_trans);
+    focus_overlay_if_standalone();   // 回到未对齐独立演奏：重新取得键盘焦点
     g_app.dirty_bg = true;
     if (g_log) {
         fprintf(g_log, "manual-align: cancelled\n");
@@ -2995,8 +3225,10 @@ int run_gui(const std::wstring& chart_path) {
         x = (sw - g_L.win_w) / 2;
         y = sh > g_L.win_h + 80 ? 40 : 0;
     }
+    // 未对齐独立演奏：显示时直接激活并取得键盘焦点（已对齐时仍不抢游戏焦点）
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, g_L.win_w, g_L.win_h,
-                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                 SWP_SHOWWINDOW | (g_L.aligned ? SWP_NOACTIVATE : 0u));
+    focus_overlay_if_standalone();
 
     if (!g_app.sf.create(hwnd, g_L.win_w, g_L.win_h)) {
         DestroyWindow(hwnd);
@@ -3040,6 +3272,7 @@ int run_gui(const std::wstring& chart_path) {
     FILE* log = _wfopen((exe_dir() + L"\\app-run.log").c_str(), L"wb");
     g_log = log;
     if (log) {
+        write_cli_warnings(log);
         if (!hook)
             fprintf(log, "hook: install failed err=%lu (demo/auto continues without keyboard input)\n",
                     (unsigned long)hook_err);
@@ -3117,10 +3350,13 @@ int run_gui(const std::wstring& chart_path) {
         // 跟着游戏窗口走：改分辨率 / 挪位置 / 迟到的对齐机会
         poll_game_window(now);
 
-        // 自动弹奏前台保护：只在游戏窗口确实存在、未处于手动对齐且离开前台时暂停
-        // 并松开已注入键（不向别的窗口打字），回到游戏后续播。游戏未运行时（桌面
-        // 独立显示层）没有注入目标，自动弹奏照常运行，不能因为“游戏不在前台”一直暂停。
-        if (!g_app.demo && !g_manual_mode && auto_play_armed() && game_window_present()) {
+        // 自动弹奏前台保护：只在「已对齐游戏」且游戏窗口存在、未处于手动对齐时，
+        // 离开前台才暂停并松开已注入键（不向别的窗口打字），回到游戏后续播。
+        // 未对齐时叠加层是桌面独立显示层（没有可注入的对齐目标），即便后台仍开着
+        // 游戏窗口也不该因为“游戏不在前台”一直自动暂停；注入出口 auto_press 自身
+        // 仍要求 game_in_foreground，不会把按键打进其它窗口。
+        if (!g_app.demo && !g_manual_mode && auto_play_armed() &&
+            g_L.aligned && game_window_present()) {
             if (!game_in_foreground()) {
                 if (g_app.running) {
                     pause_playing(now);
@@ -3145,10 +3381,26 @@ int run_gui(const std::wstring& chart_path) {
             g_focus_paused = false;
         }
 
+        // 未对齐独立演奏：叠层失去键盘焦点（鼠标点了别的应用 / 切到后台）时自动暂停，
+        // 并松开仍按住的轨道（失焦后钩子不再拦截，抬起事件可能收不到）。
+        // 不自动续播：点回叠层后按播放/暂停键继续。
+        if (standalone_play_mode() && !standalone_overlay_focused() && g_app.running) {
+            pause_playing(now);
+            const i64 t_lost = song_us(now) - (i64)(g_app.judge_ms * 1000.0);
+            const int nkeys = display_keys();
+            for (int l = 0; l < nkeys; ++l)
+                if (g_app.held[l]) release_lane(l, t_lost);
+            if (log) {
+                fprintf(log, "focus: standalone overlay lost foreground, paused\n");
+                fflush(log);
+            }
+        }
+
         // 手动跟弹时前台切到别的程序：把仍按住的轨道按松手结算，避免 keyup 未入队
         // 导致长按卡住 / 被误算按满（自动弹奏与演示不走物理键盘按住态，不处理）。
+        // 未对齐独立演奏已由上方失焦自动暂停处理，不在这里重复。
         if (!g_manual_mode && g_app.running && !g_app.demo && !auto_play_armed() &&
-            !input_target_active()) {
+            !standalone_play_mode() && !input_target_active()) {
             const i64 t_lost = song_us(now) - (i64)(g_app.judge_ms * 1000.0);
             const int nkeys = display_keys();
             for (int l = 0; l < nkeys; ++l)
@@ -3248,12 +3500,12 @@ int run_gui(const std::wstring& chart_path) {
             // 仍由 auto_press 按原始轨道直接注入。注入键带 LLKHF_INJECTED，被 key_proc 过滤，
             // 不会再次进判定队列造成重复。
             if (g_app.demo || auto_play_armed()) {
-                // 显示轨 l 当前按住的音符对应的结算时刻（多条时取最早结束的那条）
+                // 显示轨 l 当前按住的音符对应的结算时刻（多条时取最早结束的那条）；
+                // 只遍历该轨的 holding 缓存，不再全谱扫描。
                 auto holding_end = [](int l, i64* rel_out) -> bool {
                     bool found = false;
                     i64 best = 0;
-                    for (size_t j = 0; j < g_app.chart.notes.size(); ++j) {
-                        if (!g_app.holding[j] || note_display_lane(g_app.chart.notes[j]) != l) continue;
+                    for (size_t j : g_holding_idx[l]) {
                         const Note& hn = g_app.chart.notes[j];
                         const i64 rel = hn.at + hn.hold - g_app.demo_cut_us;
                         if (!found || rel < best) {
@@ -3264,16 +3516,20 @@ int run_gui(const std::wstring& chart_path) {
                     if (found && rel_out) *rel_out = best;
                     return found;
                 };
-                for (size_t i = 0; i < g_app.chart.notes.size(); ++i) {
-                    if (g_app.judged[i] || g_app.holding[i]) continue;
+                // notes 按 at 升序且 demo_off_us 为常量：游标只推进到 t_press <= tj 的新音符，
+                // 每帧不再从 0 遍历全谱（长谱 / 自动弹奏帧率不再随谱面长度退化）。
+                while (g_demo_scan < g_app.chart.notes.size()) {
+                    const size_t i = g_demo_scan;
                     const Note& n = g_app.chart.notes[i];
                     const i64 t_press = n.at + g_app.demo_off_us;
-                    if (t_press > tj) continue;
+                    if (t_press > tj) break;
+                    ++g_demo_scan;
+                    if (g_app.judged[i] || g_app.holding[i]) continue;
                     const int l = note_display_lane(n);
                     if (g_app.held[l]) {
                         // 该显示轨上一音还没抬起（帧延迟积压 / 同轨快速连续音）：先按上一音自己的
                         // 结束时刻结算并抬起，否则 press_lane 会被 held 挡掉，本音随后被误判 MISS。
-                        if (g_app.press_t[l] == t_press) continue;   // 本音已按过但没接住判定，别每帧重发
+                        if (g_app.press_t[l] == t_press) continue;   // 本音已按过但没接住判定，别重发
                         i64 rel = 0;
                         if (holding_end(l, &rel))
                             release_lane(l, std::min(rel, t_press));
@@ -3366,7 +3622,7 @@ int run_gui(const std::wstring& chart_path) {
             double tmp[240];
             std::memcpy(tmp, g_app.work_ms, sizeof(double) * (size_t)g_app.work_n);
             std::sort(tmp, tmp + g_app.work_n);
-            g_app.p50 = tmp[(int)(g_app.work_n * 0.50)];
+            g_app.p50 = tmp[std::min(g_app.work_n - 1, (int)(g_app.work_n * 0.50))];
             g_app.p99 = tmp[std::min(g_app.work_n - 1, (int)(g_app.work_n * 0.99))];
         }
 
@@ -3414,7 +3670,7 @@ int run_gui(const std::wstring& chart_path) {
         g_log = nullptr;
     }
 
-    g_lane_sound.close();            // 退出：松开所有按键音并释放 MIDI 设备
+    g_lane_sound.close();            // 退出：松开所有按键音并释放采样音频设备
     timeEndPeriod(1);
     if (hook) UnhookWindowsHookEx(hook);
     g_app.sf.destroy();
@@ -3454,6 +3710,35 @@ bool parse_double_strict(const std::wstring& v, double* out) {
     *out = d;
     return true;
 }
+
+// 命令行键位覆盖：逐项校验。无法识别（如 ENTER/ESC 调试 token）或与其它绑定冲突时
+// 只拒绝该项并提示，不把整组键位作废回退默认（避免一个坏 token 让所有覆盖静默失效）。
+bool cli_bind(int idx, const std::wstring& tok) {
+        const int k = studio::key_from_token(tok);
+        if (!k || !studio::key_supported(k)) {
+            cli_warn(L"布谷音盒: 忽略无法改绑的按键「%ls」（支持 A–Z、0–9、空格、方向键、F1–F12 与符号键 ; = , - . / ` [ \\ ] '）\n",
+                     tok.c_str());
+            return false;
+        }
+        for (int i = 0; i < studio::keys::Count; ++i) {
+            if (i != idx && g_keys.get(i) == k) {
+                cli_warn(L"布谷音盒: 忽略按键绑定「%ls」：已绑定给「%ls」\n",
+                         tok.c_str(), studio::binding_name(i).c_str());
+                return false;
+            }
+        }
+        // 动作键不能占用键组（2K F/J 轨、1K）里的键（与 7 个轨道键重叠允许）
+        if (idx >= studio::keys::LaneCount) {
+            const int hg = studio::group_find_key(g_keys, k);
+            if (hg >= 0) {
+                cli_warn(L"布谷音盒: 忽略按键绑定「%ls」：已用于「%ls」\n",
+                         tok.c_str(), studio::group_binding_name(hg).c_str());
+                return false;
+            }
+        }
+        g_keys.set(idx, k);
+        return true;
+    }
 
 } // namespace
 
@@ -3504,211 +3789,223 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         }
     }
 
-    // 命令行键位覆盖：逐项校验。无法识别（如 ENTER/ESC 调试 token）或与其它绑定冲突时
-    // 只拒绝该项并提示，不把整组键位作废回退默认（避免一个坏 token 让所有覆盖静默失效）。
-    auto cli_bind = [&](int idx, const std::wstring& tok) {
-        const int k = studio::key_from_token(tok);
-        if (!k || !studio::key_supported(k)) {
-            std::fwprintf(stderr,
-                          L"布谷音盒: 忽略无法改绑的按键「%ls」（支持 A–Z、0–9、空格、方向键、F1–F12 与符号键 ; = , - . / ` [ \\ ] '）\n",
-                          tok.c_str());
-            return false;
-        }
-        for (int i = 0; i < studio::keys::Count; ++i) {
-            if (i != idx && g_keys.get(i) == k) {
-                std::fwprintf(stderr, L"布谷音盒: 忽略按键绑定「%ls」：已绑定给「%ls」\n",
-                              tok.c_str(), studio::binding_name(i).c_str());
-                return false;
-            }
-        }
-        // 动作键不能占用键组（2K F/J 轨、1K）里的键（与 7 个轨道键重叠允许）
-        if (idx >= studio::keys::LaneCount) {
-            const int hg = studio::group_find_key(g_keys, k);
-            if (hg >= 0) {
-                std::fwprintf(stderr, L"布谷音盒: 忽略按键绑定「%ls」：已用于「%ls」\n",
-                              tok.c_str(), studio::group_binding_name(hg).c_str());
-                return false;
-            }
-        }
-        g_keys.set(idx, k);
-        return true;
+    // 命令行解析状态与表驱动分派：无值开关 → flags，--name=value → vals。
+    struct CliState {
+        bool probe = false;
+        bool no_elevate = false;
+        bool studio_mode = false;
+        bool studio_no_elevate = false;
+        std::wstring studio_page, studio_chart, studio_import;
+        std::wstring path;
+        double num = 0.0;
+    } cli;
+    cli.probe = probe;
+    cli.no_elevate = no_elevate;
+    cli.studio_mode = studio_mode;
+    cli.studio_no_elevate = studio_no_elevate;
+    cli.studio_page = studio_page;
+    cli.studio_chart = studio_chart;
+    cli.studio_import = studio_import;
+
+    using FlagFn = void (*)(CliState&);
+    using ValFn  = void (*)(CliState&, const std::wstring&);
+    struct FlagOpt { const wchar_t* name; FlagFn fn; };
+    struct ValOpt  { const wchar_t* prefix; ValFn fn; };
+
+    const FlagOpt flags[] = {
+        {L"--selftest", [](CliState& s) { s.probe = true; }},
+        {L"--studio", [](CliState& s) { s.studio_mode = true; }},
+        {L"--studio-no-elevate", [](CliState& s) {
+             s.studio_mode = true;
+             s.studio_no_elevate = true;
+         }},
+        {L"--demo", [](CliState&) { g_app.demo = true; }},
+        {L"--auto-play", [](CliState&) { g_auto_play = true; }},   // 闸一；闸二 consent 另校验
+        {L"--no-align", [](CliState&) { g_app.want_align = false; }},
+        {L"--no-elevate", [](CliState& s) { s.no_elevate = true; }},
+        {L"--dump-grab", [](CliState&) { g_dump_grab = true; }},
+        {L"--no-click-through", [](CliState&) { g_click_through_pref = false; }},
+    };
+
+    const ValOpt vals[] = {
+        {L"--studio-page=", [](CliState& s, const std::wstring& v) {
+             s.studio_mode = true;
+             s.studio_page = v;
+         }},
+        {L"--studio-chart=", [](CliState& s, const std::wstring& v) {
+             s.studio_mode = true;
+             s.studio_chart = v;
+         }},
+        {L"--studio-import=", [](CliState& s, const std::wstring& v) {
+             s.studio_mode = true;
+             s.studio_import = v;
+         }},
+        {L"--hud=", [](CliState&, const std::wstring& v) {
+             if (v == L"1") g_app.hud = true;
+             else if (v == L"0") g_app.hud = false;
+             else cli_warn(L"布谷音盒: 忽略 --hud=「%ls」（只接受 0 或 1）\n", v.c_str());
+         }},
+        {L"--visual-offset=", [](CliState& s, const std::wstring& v) {
+             if (parse_ms_offset(v, &s.num)) g_app.visual_ms = s.num;
+             else cli_warn(L"布谷音盒: 忽略 --visual-offset=「%ls」（需为 -100..100 的毫秒数）\n", v.c_str());
+         }},
+        {L"--judge-offset=", [](CliState& s, const std::wstring& v) {
+             if (parse_ms_offset(v, &s.num)) g_app.judge_ms = s.num;
+             else cli_warn(L"布谷音盒: 忽略 --judge-offset=「%ls」（需为 -100..100 的毫秒数）\n", v.c_str());
+         }},
+        {L"--keys=", [](CliState&, const std::wstring& v) {
+             // 逗号分隔 7 个轨道键（A,S,D,F,J,K,L）；全部受支持且互不重复、不与其它绑定冲突才采用
+             int tmp[kLanes] = {};
+             int n = 0;
+             bool ok = true;
+             std::wstring bad;
+             size_t p = 0;
+             while (p <= v.size()) {
+                 size_t c = v.find(L',', p);
+                 if (c == std::wstring::npos) c = v.size();
+                 const std::wstring tok = v.substr(p, c - p);
+                 const int k = studio::key_from_token(tok);
+                 if (n >= kLanes || !k || !studio::key_supported(k)) {
+                     ok = false;
+                     bad = tok;
+                     break;
+                 }
+                 for (int j = 0; j < n; ++j)
+                     if (tmp[j] == k) { ok = false; bad = tok; break; }
+                 if (!ok) break;
+                 for (int idx = studio::keys::LaneCount; idx < studio::keys::Count; ++idx)
+                     if (g_keys.get(idx) == k) { ok = false; bad = tok; break; }
+                 if (!ok) break;
+                 tmp[n++] = k;
+                 if (c >= v.size()) break;
+                 p = c + 1;
+             }
+             if (ok && n == kLanes) {
+                 for (int j = 0; j < kLanes; ++j) g_keys.lane[j] = tmp[j];
+             } else if (!ok) {
+                 cli_warn(L"布谷音盒: 忽略 --keys（按键「%ls」无效、重复或与其它绑定冲突）\n", bad.c_str());
+             } else {
+                 cli_warn(L"布谷音盒: 忽略 --keys（需要正好 7 个逗号分隔的按键）\n");
+             }
+         }},
+        {L"--key-play-pause=", [](CliState&, const std::wstring& v) { cli_bind(studio::keys::PlayPause, v); }},
+        {L"--key-realign=", [](CliState&, const std::wstring& v) { cli_bind(studio::keys::Realign, v); }},
+        {L"--key-manual-align=", [](CliState&, const std::wstring& v) { cli_bind(studio::keys::ManualAlign, v); }},
+        {L"--key-exit=", [](CliState&, const std::wstring& v) { cli_bind(studio::keys::Exit, v); }},
+        {L"--key-at=", [](CliState& s, const std::wstring& v) {
+             // 调试：会话内指定时刻投递合成按键（走与钩子相同的分发），
+             // 格式 <ms>:<token>[:<hold_ms>]，如 2000:Q,2500:J:300
+             size_t p = 0;
+             while (p <= v.size()) {
+                 size_t c = v.find(L',', p);
+                 if (c == std::wstring::npos) c = v.size();
+                 const std::wstring item = v.substr(p, c - p);
+                 const size_t colon = item.find(L':');
+                 if (colon != std::wstring::npos && parse_double_strict(item.substr(0, colon), &s.num)) {
+                     std::wstring rest = item.substr(colon + 1);
+                     i64 hold = 45;
+                     const size_t colon2 = rest.find(L':');
+                     if (colon2 != std::wstring::npos) {
+                         double hv = 0.0;
+                         const std::wstring htxt = rest.substr(colon2 + 1);
+                         if (parse_double_strict(htxt, &hv)) hold = (i64)std::min(10000.0, std::max(0.0, hv));
+                         rest = rest.substr(0, colon2);
+                     }
+                     const int vk = studio::key_from_token(rest);
+                     if (vk) {
+                         TestKey tk;
+                         tk.at_ms = (i64)std::min(1.0e9, std::max(0.0, s.num));
+                         tk.vk = vk;
+                         tk.hold_ms = hold;
+                         g_app.test_keys.push_back(tk);
+                     }
+                 }
+                 if (c >= v.size()) break;
+                 p = c + 1;
+             }
+         }},
+        {L"--hold-cut=", [](CliState& s, const std::wstring& v) {
+             if (parse_double_strict(v, &s.num))
+                 g_app.demo_cut_us = (i64)(std::min(1.0e9, std::max(0.0, s.num)) * 1000.0);
+         }},
+        {L"--demo-offset=", [](CliState& s, const std::wstring& v) {
+             if (parse_double_strict(v, &s.num))
+                 g_app.demo_off_us = (i64)(std::min(1.0e9, std::max(0.0, s.num)) * 1000.0);
+         }},
+        {L"--note-speed=", [](CliState&, const std::wstring& v) {
+             const int tenths = studio::parse_note_speed_seconds(v);
+             if (tenths > 0) {
+                 g_note_speed = studio::clamp_note_speed(tenths);
+                 g_travel_ms = studio::note_speed_travel_ms(g_note_speed);
+             } else {
+                 cli_warn(L"布谷音盒: 忽略 --note-speed=「%ls」（需为 0.1–5.0 的秒数，最多一位小数）\n",
+                          v.c_str());
+             }
+         }},
+        {L"--judge=", [](CliState&, const std::wstring& v) {
+             for (int k = 0; k < kJudgeWindowCount; ++k)
+                 if (v == from_u8(kJudgeWindows[k].key)) g_judge_mode = k;
+         }},
+        {L"--panel=", [](CliState&, const std::wstring& v) {
+             if (v == L"1") g_app.panel = true;
+             else if (v == L"0") g_app.panel = false;
+             else cli_warn(L"布谷音盒: 忽略 --panel=「%ls」（只接受 0 或 1）\n", v.c_str());
+         }},
+        {L"--speed=", [](CliState& s, const std::wstring& v) {
+             if (parse_double_strict(v, &s.num)) g_app.speed = std::max(0.25, std::min(20.0, s.num));
+             else cli_warn(L"布谷音盒: 忽略 --speed=「%ls」（需为数字）\n", v.c_str());
+         }},
+        {L"--exit-after=", [](CliState& s, const std::wstring& v) {
+             if (parse_double_strict(v, &s.num))
+                 g_app.exit_after_ms = (i64)std::min(1.0e9, std::max(0.0, s.num));
+         }},
+        {L"--at=", [](CliState& s, const std::wstring& v) {
+             if (parse_double_strict(v, &s.num))
+                 g_app.freeze_at = (i64)std::llround(std::min(1.0e9, std::max(0.0, s.num)) * 1000.0);   // ms
+         }},
     };
 
     for (int i = 1; i < argc; ++i) {
-        std::wstring a = argv[i];
-        std::wstring v;   // opt_value 的结果缓冲（每个分支只在匹配时写入）
-        double num = 0.0;
-        if (a == L"--selftest") probe = true;
-        else if (a == L"--studio") studio_mode = true;
-        else if (a == L"--studio-no-elevate") {
-            studio_mode = true;
-            studio_no_elevate = true;
+        const std::wstring a = argv[i];
+        bool matched = false;
+        for (const FlagOpt& f : flags) {
+            if (a != f.name) continue;
+            f.fn(cli);
+            matched = true;
+            break;
         }
-        else if (opt_value(a, L"--studio-page=", &v)) {
-            studio_mode = true;
-            studio_page = v;
-        } else if (opt_value(a, L"--studio-chart=", &v)) {
-            studio_mode = true;
-            studio_chart = v;
-        } else if (opt_value(a, L"--studio-import=", &v)) {
-            studio_mode = true;
-            studio_import = v;
-        }
-        else if (a == L"--demo") g_app.demo = true;
-        else if (a == L"--auto-play") g_auto_play = true;   // 闸一；闸二 consent 另校验
-        else if (a == L"--no-align") g_app.want_align = false;
-        else if (a == L"--no-elevate") no_elevate = true;
-        else if (a == L"--dump-grab") g_dump_grab = true;
-        else if (opt_value(a, L"--hud=", &v)) {
-            if (v == L"1") g_app.hud = true;
-            else if (v == L"0") g_app.hud = false;
-            else std::fwprintf(stderr, L"布谷音盒: 忽略 --hud=「%ls」（只接受 0 或 1）\n", v.c_str());
-        }
-        else if (a == L"--no-click-through") g_click_through_pref = false;
-        else if (opt_value(a, L"--visual-offset=", &v)) {
-            if (parse_ms_offset(v, &num)) g_app.visual_ms = num;
-            else std::fwprintf(stderr,
-                               L"布谷音盒: 忽略 --visual-offset=「%ls」（需为 -100..100 的毫秒数）\n",
-                               v.c_str());
-        }
-        else if (opt_value(a, L"--judge-offset=", &v)) {
-            if (parse_ms_offset(v, &num)) g_app.judge_ms = num;
-            else std::fwprintf(stderr,
-                               L"布谷音盒: 忽略 --judge-offset=「%ls」（需为 -100..100 的毫秒数）\n",
-                               v.c_str());
-        }
-        else if (opt_value(a, L"--keys=", &v)) {
-            // 逗号分隔 7 个轨道键（A,S,D,F,J,K,L）；全部受支持且互不重复、不与其它绑定冲突才采用
-            int tmp[kLanes] = {};
-            int n = 0;
-            bool ok = true;
-            std::wstring bad;
-            size_t p = 0;
-            while (p <= v.size()) {
-                size_t c = v.find(L',', p);
-                if (c == std::wstring::npos) c = v.size();
-                const std::wstring tok = v.substr(p, c - p);
-                const int k = studio::key_from_token(tok);
-                if (n >= kLanes || !k || !studio::key_supported(k)) {
-                    ok = false;
-                    bad = tok;
-                    break;
-                }
-                for (int j = 0; j < n; ++j)
-                    if (tmp[j] == k) { ok = false; bad = tok; break; }
-                if (!ok) break;
-                for (int idx = studio::keys::LaneCount; idx < studio::keys::Count; ++idx)
-                    if (g_keys.get(idx) == k) { ok = false; bad = tok; break; }
-                if (!ok) break;
-                tmp[n++] = k;
-                if (c >= v.size()) break;
-                p = c + 1;
-            }
-            if (ok && n == kLanes) {
-                for (int j = 0; j < kLanes; ++j) g_keys.lane[j] = tmp[j];
-            } else if (!ok) {
-                std::fwprintf(stderr,
-                              L"布谷音盒: 忽略 --keys（按键「%ls」无效、重复或与其它绑定冲突）\n",
-                              bad.c_str());
-            } else {
-                std::fwprintf(stderr, L"布谷音盒: 忽略 --keys（需要正好 7 个逗号分隔的按键）\n");
+        if (!matched) {
+            std::wstring v;
+            for (const ValOpt& o : vals) {
+                if (!opt_value(a, o.prefix, &v)) continue;
+                o.fn(cli, v);
+                matched = true;
+                break;
             }
         }
-        else if (opt_value(a, L"--key-play-pause=", &v)) {
-            cli_bind(studio::keys::PlayPause, v);
-        }
-        else if (opt_value(a, L"--key-realign=", &v)) {
-            cli_bind(studio::keys::Realign, v);
-        }
-        else if (opt_value(a, L"--key-manual-align=", &v)) {
-            cli_bind(studio::keys::ManualAlign, v);
-        }
-        else if (opt_value(a, L"--key-exit=", &v)) {
-            cli_bind(studio::keys::Exit, v);
-        }
-        else if (opt_value(a, L"--key-at=", &v)) {
-            // 调试：会话内指定时刻投递合成按键（走与钩子相同的分发），
-            // 格式 <ms>:<token>[:<hold_ms>]，如 2000:Q,2500:J:300
-            size_t p = 0;
-            while (p <= v.size()) {
-                size_t c = v.find(L',', p);
-                if (c == std::wstring::npos) c = v.size();
-                const std::wstring item = v.substr(p, c - p);
-                const size_t colon = item.find(L':');
-                if (colon != std::wstring::npos && parse_double_strict(item.substr(0, colon), &num)) {
-                    std::wstring rest = item.substr(colon + 1);
-                    i64 hold = 45;
-                    const size_t colon2 = rest.find(L':');
-                    if (colon2 != std::wstring::npos) {
-                        double hv = 0.0;
-                        const std::wstring htxt = rest.substr(colon2 + 1);
-                        if (parse_double_strict(htxt, &hv)) hold = (i64)std::min(10000.0, std::max(0.0, hv));
-                        rest = rest.substr(0, colon2);
-                    }
-                    const int vk = studio::key_from_token(rest);
-                    if (vk) {
-                        TestKey tk;
-                        tk.at_ms = (i64)std::max(0.0, num);
-                        tk.vk = vk;
-                        tk.hold_ms = hold;
-                        g_app.test_keys.push_back(tk);
-                    }
-                }
-                if (c >= v.size()) break;
-                p = c + 1;
-            }
-        }
-        else if (opt_value(a, L"--hold-cut=", &v)) {
-            if (parse_double_strict(v, &num))
-                g_app.demo_cut_us = (i64)(std::max(0.0, num) * 1000.0);
-        }
-        else if (opt_value(a, L"--demo-offset=", &v)) {
-            if (parse_double_strict(v, &num))
-                g_app.demo_off_us = (i64)(std::max(0.0, num) * 1000.0);
-        }
-        else if (opt_value(a, L"--note-speed=", &v)) {
-            const int tenths = studio::parse_note_speed_seconds(v);
-            if (tenths > 0) {
-                g_note_speed = studio::clamp_note_speed(tenths);
-                g_travel_ms = studio::note_speed_travel_ms(g_note_speed);
-            } else {
-                std::fwprintf(stderr,
-                              L"布谷音盒: 忽略 --note-speed=「%ls」（需为 0.1–5.0 的秒数，"
-                              L"最多一位小数）\n",
-                              v.c_str());
-            }
-        }
-        else if (opt_value(a, L"--judge=", &v)) {
-            for (int k = 0; k < kJudgeWindowCount; ++k)
-                if (v == from_u8(kJudgeWindows[k].key)) g_judge_mode = k;
-        }
-        else if (opt_value(a, L"--panel=", &v)) {
-            if (v == L"1") g_app.panel = true;
-            else if (v == L"0") g_app.panel = false;
-            else std::fwprintf(stderr, L"布谷音盒: 忽略 --panel=「%ls」（只接受 0 或 1）\n", v.c_str());
-        }
-        else if (opt_value(a, L"--speed=", &v)) {
-            if (parse_double_strict(v, &num)) g_app.speed = std::max(0.25, std::min(20.0, num));
-            else std::fwprintf(stderr, L"布谷音盒: 忽略 --speed=「%ls」（需为数字）\n", v.c_str());
-        }
-        else if (opt_value(a, L"--exit-after=", &v)) {
-            if (parse_double_strict(v, &num)) g_app.exit_after_ms = (i64)std::max(0.0, num);
-        }
-        else if (opt_value(a, L"--at=", &v)) {
-            if (parse_double_strict(v, &num))
-                g_app.freeze_at = (i64)std::llround(std::max(0.0, num) * 1000.0);   // ms
-        }
-        else if (!a.empty() && a[0] == L'-') {
-            // 未知选项：忽略（避免拼错的 --xxx 被当成谱面路径）
-        } else {
-            path = a;
-        }
+        // 未知选项忽略（避免拼错的 --xxx 被当成谱面路径）；其余非选项参数视为谱面路径
+        if (!matched && !a.empty() && a[0] != L'-') cli.path = a;
     }
+    probe = cli.probe;
+    no_elevate = cli.no_elevate;
+    studio_mode = cli.studio_mode;
+    studio_no_elevate = cli.studio_no_elevate;
+    studio_page = cli.studio_page;
+    studio_chart = cli.studio_chart;
+    studio_import = cli.studio_import;
+    path = cli.path;
     if (!studio::key_bindings_valid(g_keys)) g_keys = studio::KeyBindings{};   // 命令行撞键则退回默认
 
     int rc = 0;
     xg::ensure_directory(exe_dir() + L"\\charts");   // 程序目录缺少 charts 时自动创建
     if (studio_mode) {
+        // 主界面不经过跟弹层日志链路：命令行告警追加写入同一份 app-run.log，保证可见
+        if (!g_cli_warnings.empty()) {
+            if (FILE* f = _wfopen((exe_dir() + L"\\app-run.log").c_str(), L"ab")) {
+                write_cli_warnings(f);
+                fclose(f);
+            }
+        }
         // 主界面是普通桌面窗口：不需要提权，也不经过悬浮层/钩子链路
         rc = studio::run_ui(GetModuleHandleW(nullptr), studio_page, studio_chart,
                             studio_no_elevate, studio_import);

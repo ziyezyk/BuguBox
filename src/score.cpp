@@ -265,8 +265,8 @@ bool parse_number(const std::string& s, double& v) {
 
 // 时间轴上限 10 小时（毫秒）：事件时刻、按下时长、lead 与网格谱总长共用。
 // 既挡住 llround 溢出未定义行为，也限制异常巨型谱面。
-constexpr double kMaxTimeMs = 36000000.0;
-constexpr double kMaxTimeUs = kMaxTimeMs * 1000.0;
+constexpr double kMaxTimeMs = static_cast<double>(kMaxTimelineMs);
+constexpr double kMaxTimeUs = static_cast<double>(kMaxTimelineUs);
 
 // 严格整数 token：拒绝小数、nan/inf 以及远超谱面所需范围的值（先挡在强转之前）
 bool parse_integer(const std::string& tok, int64_t& out) {
@@ -375,6 +375,8 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
     int lineno = 0;
     bool seen_content = false;
     int64_t grid_index = 0;
+    bool instrument_header_seen = false;   // 头部 instrument: 是否已显式给出
+    bool difficulty_header_seen = false;   // 头部 difficulty: 是否已显式给出
     std::vector<int> note_lines;   // 每个音符所在行号，用于末尾合并组校验定位
 
     while (pos <= text.size()) {
@@ -456,6 +458,27 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
                         return r;
                     }
                     out.lead_us = static_cast<int64_t>(std::llround(v * 1000.0));
+                } else if (key == "instrument") {
+                    const std::string m = u8_lower(u8_trim(val));
+                    if (m == "recorder") out.instrument = Instrument::Recorder;
+                    else if (m == "guitar") out.instrument = Instrument::Guitar;
+                    else {
+                        r.ok = false;
+                        r.msg = "instrument 只能是 recorder 或 guitar";
+                        r.line = lineno;
+                        return r;
+                    }
+                    instrument_header_seen = true;
+                } else if (key == "difficulty") {
+                    int64_t v = 0;
+                    if (!parse_integer(val, v) || v < 0 || v > 5) {
+                        r.ok = false;
+                        r.msg = "difficulty 需为 0..5 的整数";
+                        r.line = lineno;
+                        return r;
+                    }
+                    out.difficulty = static_cast<int>(v);
+                    difficulty_header_seen = true;
                 } else if (key == "offset") {
                     double v = 0.0;
                     if (!parse_number(strip_ms(val), v)) {
@@ -564,6 +587,40 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
         if (pos > text.size()) break;
     }
 
+    // 兼容旧 JSON 导入谱：只在注释里写过「# 乐器：guitar」、没有头部 instrument 时，
+    // 按吉他音色播放（新保存的谱面会显式写入 instrument 头）。
+    if (!instrument_header_seen) {
+        static const char kTag[] = "# 乐器：";
+        const size_t tag_len = sizeof(kTag) - 1;
+        for (const std::string& pl : out.preamble) {
+            const std::string t = u8_trim(pl);
+            if (t.compare(0, tag_len, kTag) == 0 &&
+                u8_lower(u8_trim(t.substr(tag_len))) == "guitar") {
+                out.instrument = Instrument::Guitar;
+                break;
+            }
+        }
+    }
+
+    // 兼容旧 JSON 导入谱：只在注释里写过「# 难度：N」、没有头部 difficulty 时，
+    // 按注释取难度（0..5；新保存的谱面会显式写入 difficulty 头）。
+    if (!difficulty_header_seen) {
+        static const char kTag[] = "# 难度：";
+        const size_t tag_len = sizeof(kTag) - 1;
+        for (const std::string& pl : out.preamble) {
+            const std::string t = u8_trim(pl);
+            if (t.compare(0, tag_len, kTag) != 0) continue;
+            const std::string v = u8_trim(t.substr(tag_len));
+            if (v.empty()) continue;
+            char* endp = nullptr;
+            const long d = std::strtol(v.c_str(), &endp, 10);
+            if (endp && *endp == '\0' && d >= 0 && d <= 5) {
+                out.difficulty = static_cast<int>(d);
+                break;
+            }
+        }
+    }
+
     // 合并组编号合法范围：0 <= merge_group < 音符总数（防止折叠表按 id 巨量分配）
     for (size_t i = 0; i < out.notes.size(); ++i) {
         const int g = out.notes[i].merge_group;
@@ -642,6 +699,9 @@ std::string write_header(const Chart& c) {
     s += "bpm: " + fmt_double(c.bpm, 3) + "\n";
     s += "step: " + std::to_string(c.step) + "\n";
     s += "lead: " + ms_str(c.lead_us) + "ms\n";
+    if (c.instrument == Instrument::Guitar) s += "instrument: guitar\n";   // 缺省竖笛不写
+    if (c.difficulty >= 0 && c.difficulty <= 5)
+        s += "difficulty: " + std::to_string(c.difficulty) + "\n";   // 显式 0 也写，覆盖旧注释
     if (c.fold_keys >= 1 && c.fold_keys < kLaneCount)
         s += "fold: " + std::to_string(c.fold_keys) + "\n";
     if (c.fold_keys == 2 && c.fold_horizontal) s += "fold_style: horizontal\n";

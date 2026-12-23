@@ -1,7 +1,7 @@
 // studio_shell.cpp —— Studio 主界面窗口外壳、消息循环与交互分发
 //
 // 负责：普通 Win32 窗口（可缩放/可拖动）、GDI+ 双缓冲绘制、鼠标命中与悬停、
-// 双击/键盘/搜索输入、toast 与预览播放计时。页面布局全部在 studio_pages.cpp。
+// 键盘/搜索输入、toast 与预览播放计时。页面布局全部在 studio_pages.cpp。
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -21,6 +21,7 @@
 #include <cstring>
 #include <ctime>
 #include <cwchar>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -105,6 +106,25 @@ HICON make_note_icon() {
     return icon;
 }
 
+// 项目外链（欢迎弹窗 / 侧栏状态卡 / 设置页「关于」共用）
+constexpr wchar_t kUrlHome[] = L"https://github.com/ziyezyk/BuguBox";
+constexpr wchar_t kUrlReleases[] = L"https://github.com/ziyezyk/BuguBox/releases";
+constexpr wchar_t kUrlBilibili[] = L"https://space.bilibili.com/1930658819";
+constexpr wchar_t kUrlAfdian[] = L"https://afdian.com/a/ziyezyk";
+
+// 软件输入框（音符流速 / BPM / 步进）共用的编辑键操作集合
+struct TextEditOps {
+    std::function<void()> commit;
+    std::function<void()> cancel;
+    std::function<void()> caret_left;
+    std::function<void()> caret_right;
+    std::function<void()> caret_home;
+    std::function<void()> caret_end;
+    std::function<void()> erase;
+    std::function<void()> select_all;
+    std::function<std::wstring()> selection;
+};
+
 struct WaitChild {
     HANDLE proc = nullptr;
     HWND   hwnd = nullptr;
@@ -182,7 +202,7 @@ struct Shell {
 
     ULONGLONG toast_until = 0;
     ULONGLONG last_tick = 0;
-    xg::PreviewAudio preview_audio;   // 预览播放音（系统 MIDI 钢琴音色，不可用时回退内置合成器）
+    xg::PreviewAudio preview_audio;   // 预览播放音（游戏竖笛音色采样，WinMM waveOut 实时混音）
 
     // ---- 编辑器预览交互（进度条拖动 / 右侧面板分隔条 / 事件表滚动条拖动） ----
     int   drag_mode = 0;          // 0 无，1 进度条，3 面板分隔条
@@ -194,6 +214,8 @@ struct Shell {
     RectF editor_sb_track_rect;   // 事件表滚动条轨道命中矩形（绘制时由页面登记）
     bool  library_sb_drag = false;
     RectF library_sb_track_rect;  // 曲库列表滚动条轨道命中矩形（绘制时由页面登记）
+    bool  settings_sb_drag = false;
+    RectF settings_track_rect;    // 设置页正文滚动条轨道命中矩形（绘制时由页面登记）
 
     // ---- 风险告知弹窗滚动条拖动----
     bool  risk_drag = false;
@@ -249,6 +271,32 @@ struct Shell {
         RECT rc{};
         if (!hwnd || !GetClientRect(hwnd, &rc)) return 8;
         return ui::editor_rows_visible(rc.bottom - rc.top);
+    }
+
+    // 软件输入框共用的编辑键分派：Enter 提交 / Esc 取消 / 方向键与 Home/End 移光标 /
+    // Delete 删字符 / Ctrl+A 全选 / Ctrl+C 复制。调用方负责 invalidate 与返回 0。
+    void handle_text_edit_key(int vk, const TextEditOps& ops) {
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (vk == VK_RETURN) {
+            ops.commit();
+        } else if (vk == VK_ESCAPE) {
+            ops.cancel();
+        } else if (vk == VK_LEFT) {
+            ops.caret_left();
+        } else if (vk == VK_RIGHT) {
+            ops.caret_right();
+        } else if (vk == VK_HOME) {
+            ops.caret_home();
+        } else if (vk == VK_END) {
+            ops.caret_end();
+        } else if (vk == VK_DELETE) {
+            ops.erase();
+        } else if (vk == 'A' && ctrl) {
+            ops.select_all();
+        } else if (vk == 'C' && ctrl) {
+            const std::wstring sel = ops.selection();
+            if (!sel.empty()) copy_text_to_clipboard(sel);
+        }
     }
 
     bool save_editor() {
@@ -341,7 +389,7 @@ struct Shell {
         }
         std::wstring err;
         if (!preview_audio.start(xg::preview_audio_notes(ch), &err,
-                                 xg::PreviewAudioBackend::Auto, start_us)) {
+                                 xg::PreviewAudioBackend::Auto, start_us, ch.instrument)) {
             notify(L"预览音频不可用：" + err + L"（本次仅显示播放头）");
         }
         model.preview_playing = true;
@@ -531,7 +579,7 @@ struct Shell {
         drag_mode = 1;
         seek_resume_play = model.preview_playing;
         if (model.preview_playing || preview_audio.playing()) {
-            preview_audio.stop();   // 拖动过程中先停声（含刚播完的 MIDI 尾音），松手后按新位置续播
+            preview_audio.stop();   // 拖动过程中先停声（含刚播完的释放尾音），松手后按新位置续播
         }
         model.preview_playing = false;
         preview_seek_to_x(mx);
@@ -580,7 +628,8 @@ struct Shell {
     const wchar_t* cursor_for_id(const std::wstring& id) const {
         if (drag_mode == 1) return IDC_HAND;
         if (drag_mode == 3) return IDC_SIZENS;
-        if (id == ui::ids::kEditorSplit || id == ui::ids::kEditorScroll || id == ui::ids::kLibScroll) return IDC_SIZENS;
+        if (id == ui::ids::kEditorSplit || id == ui::ids::kEditorScroll ||
+            id == ui::ids::kLibScroll || id == ui::ids::kSetScroll) return IDC_SIZENS;
         return id.empty() ? IDC_ARROW : IDC_HAND;
     }
 
@@ -884,9 +933,13 @@ struct Shell {
         // 成功导入但带提示（如多段变速 MIDI）：保留提示面板，不只靠短 toast
         model.import_report = r.report.visible ? r.report : ImportOutcome::Report{};
         std::wstring msg;
-        if (r.midi)
+        if (r.midi) {
             msg = L"已导入 MIDI：" + r.rel_path + L"（" + std::to_wstring(r.note_count) +
-                  L" 个音符 · " + std::to_wstring(r.bpm) + L" BPM）";
+                  L" 个音符 · " + std::to_wstring(r.bpm) + L" BPM";
+            if (r.overlaps_trimmed > 0)
+                msg += L" · 已自动消除 " + std::to_wstring(r.overlaps_trimmed) + L" 处重叠";
+            msg += L"）";
+        }
         else if (r.json_chart) {
             msg = L"已导入 JSON 谱面：" + r.rel_path + L"（" + std::to_wstring(r.note_count) +
                   L" 个音符 · " + std::to_wstring(r.bpm) + L" BPM";
@@ -1248,6 +1301,7 @@ struct Shell {
             pending_keys_detail = false;
             model.settings_tab = SettingsTab::Keys;
             model.settings_keys_detail = true;
+            model.settings_scroll = 0.0f;
             capture_idx = -1;
         }
     }
@@ -1260,16 +1314,25 @@ struct Shell {
 
     void add_target(const studio::TargetEntry& t) {
         if (!target_entry_valid(t)) { notify(L"该窗口取不到 exe / 标题 / 类名，无法加入"); return; }
-        // 去重：exe 相同即视为同一个（其次 title 相同）
-        for (const auto& e : model.settings.targets) {
-            if (!t.exe.empty() && e.exe == t.exe) { notify(L"目标已在列表里（exe 相同）"); return; }
-            if (t.exe.empty() && !t.title.empty() && e.title == t.title) {
-                notify(L"目标已在列表里（标题相同）"); return;
-            }
+        const std::wstring name = t.name.empty() ? t.exe : t.name;
+        // 目标窗口只能绑定一个：重新选择会替换上一次绑定的程序（旧目标直接从列表移除）。
+        const bool had = !model.settings.targets.empty();
+        bool same = false;
+        if (had) {
+            const studio::TargetEntry& e = model.settings.targets.front();
+            same = (!t.exe.empty() && e.exe == t.exe) ||
+                   (t.exe.empty() && !t.title.empty() && e.title == t.title);
         }
+        if (same) {
+            model.target_picker_visible = false;
+            commit(L"目标未变化：" + name + L"（下次开始跟弹生效）");
+            return;
+        }
+        model.settings.targets.clear();
         model.settings.targets.push_back(t);
         model.target_picker_visible = false;
-        commit(L"已添加目标：" + (t.name.empty() ? t.exe : t.name) + L"（下次开始跟弹生效）");
+        commit((had ? L"已改绑目标：" : L"已绑定目标：") + name +
+               L"（已移除上一次绑定的程序，下次开始跟弹生效）");
     }
 
     // 立即重新对齐：最小化自己 → 抓目标窗口一帧实测几何 → 恢复。
@@ -1406,6 +1469,7 @@ struct Shell {
                 if (it->id == ui::ids::kRiskScroll) risk_track_rect = r;   // 拖动换算用
                 if (it->id == ui::ids::kEditorScroll) editor_sb_track_rect = r;
                 if (it->id == ui::ids::kLibScroll) library_sb_track_rect = r;
+                if (it->id == ui::ids::kSetScroll) settings_track_rect = r;
                 return it->id;
             }
         }
@@ -1419,6 +1483,27 @@ struct Shell {
         float ratio = ((float)my - risk_track_rect.Y) / h;
         ratio = std::max(0.0f, std::min(1.0f, ratio));
         model.risk_scroll = ratio * model.risk_scroll_max;
+        invalidate();
+    }
+
+    // ---- 设置页正文滚动（小窗口 / 内容超出卡片高度时） ----
+    void settings_scroll_clamp() {
+        if (model.settings_scroll < 0.0f) model.settings_scroll = 0.0f;
+        if (model.settings_scroll > model.settings_scroll_max)
+            model.settings_scroll = model.settings_scroll_max;
+        if (model.settings_scroll_max <= 0.0f) model.settings_scroll = 0.0f;
+    }
+    void settings_scroll_by(float delta) {
+        model.settings_scroll += delta;
+        settings_scroll_clamp();
+        invalidate();
+    }
+    void settings_scroll_to_y(int my) {
+        if (!settings_sb_drag) return;
+        const float h = settings_track_rect.Height > 1.0f ? settings_track_rect.Height : 1.0f;
+        float ratio = ((float)my - settings_track_rect.Y) / h;
+        ratio = std::max(0.0f, std::min(1.0f, ratio));
+        model.settings_scroll = ratio * model.settings_scroll_max;
         invalidate();
     }
 
@@ -1670,21 +1755,22 @@ struct Shell {
         } else {
             CloseHandle(proc);
             delete w;
+            // 子进程已启动且主界面已最小化：线程创建失败时无线程负责恢复主窗口
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            notify(L"跟弹层已启动，但创建等待监视线程失败；已恢复主窗口，请手动切回跟弹层");
         }
     }
 
     // ---- 动作分发 ----
-    void on_click(const std::wstring& id) {
-        static constexpr wchar_t kUrlHome[] = L"https://github.com/ziyezyk/BuguBox";
-        static constexpr wchar_t kUrlReleases[] = L"https://github.com/ziyezyk/BuguBox/releases";
-        static constexpr wchar_t kUrlBilibili[] = L"https://space.bilibili.com/1930658819";
-        static constexpr wchar_t kUrlAfdian[] = L"https://afdian.com/a/ziyezyk";
-        auto open_url = [this](const wchar_t* url) {
-            if ((INT_PTR)ShellExecuteW(nullptr, L"open", url, nullptr, nullptr,
-                                       SW_SHOWNORMAL) <= 32)
-                notify(L"打开网页失败，请手动复制网址");
-        };
+    // 分层：模态面板拦截 → 固定全局卡 → 输入态收尾 → 前缀 ID 注册表 → 固定 ID 分派（曲库 / 编辑 / 设置）。
+    void open_url(const wchar_t* url) {
+        if ((INT_PTR)ShellExecuteW(nullptr, L"open", url, nullptr, nullptr,
+                                   SW_SHOWNORMAL) <= 32)
+            notify(L"打开网页失败，请手动复制网址");
+    }
 
+    // 模态面板：命中任一可见面板即消费本次点击（面板外点击不落到下层页面）
+    bool on_click_modal(const std::wstring& id) {
         // 启动欢迎弹窗是模态面板：三个外链按钮 +「知道了」
         if (model.welcome_visible) {
             if (id == ui::ids::kWelcomeOk) {
@@ -1697,7 +1783,7 @@ struct Shell {
                 open_url(kUrlReleases);
             }
             invalidate();
-            return;
+            return true;
         }
         // 风险告知是模态面板：滚动条 / 取消 / 确认（确认需划到底且满 3s）
         if (model.risk_dialog_visible) {
@@ -1715,13 +1801,13 @@ struct Shell {
                 // （具体位移在 WM_LBUTTONDOWN 里按 y 精确处理，这里留空避免误触）
             }
             invalidate();
-            return;
+            return true;
         }
         // 导入失败清单是模态面板：只响应「复制清单 / 关闭」
         if (model.import_report.visible) {
             if (id == ui::ids::kImportCopy) copy_import_report();
             else if (id == ui::ids::kImportClose) dismiss_import_report();
-            return;
+            return true;
         }
         if (model.quantize_panel_visible) {
             if (starts_with(id, ui::ids::kQuantGridPrefix)) {
@@ -1735,7 +1821,7 @@ struct Shell {
             } else if (id == ui::ids::kQuantApply) {
                 apply_quantize();
             }
-            return;
+            return true;
         }
         // 多键折叠面板是模态的：只响应面板内的选择 / 操作。
         if (model.fold_panel_visible) {
@@ -1751,7 +1837,7 @@ struct Shell {
             } else if (id == ui::ids::kFoldApply) {
                 if (!confirm_fold_convert()) {
                     invalidate();
-                    return;
+                    return true;
                 }
                 const std::wstring msg =
                     model.editor_convert_fold(model.fold_panel_keys, model.fold_panel_horiz);
@@ -1763,48 +1849,207 @@ struct Shell {
             } else if (id == ui::ids::kFoldClose || id == ui::ids::kFoldCancel) {
                 model.fold_panel_visible = false;
             }
-            return;
+            return true;
         }
-        // 左下角版本状态卡：无论是否最新，整卡点击都跳转 Releases 下载页
-        if (id == ui::ids::kSideUpdate) {
-            open_url(kUrlReleases);
-            return;
+        return false;
+    }
+
+    // ---- 前缀 ID 处理函数（每个函数自行解析 id 尾部下标） ----
+    bool click_lib_filter(const std::wstring& id) {
+        const int f = id_number(id, ui::ids::kLibFilterPrefix);
+        model.set_filter(f <= 0 ? Filter::All : (f == 1 ? Filter::Folded : Filter::Favorite));
+        search_focus = false;
+        return true;
+    }
+    bool click_lib_foldtype(const std::wstring& id) {
+        const int n = id_number(id, ui::ids::kLibFoldtypePrefix);
+        // 再次点击已选中的类型：取消类型筛选（回到全部折叠谱）
+        if (n >= 1 && n <= 6) model.set_fold_type(model.fold_type() == n ? 0 : n);
+        search_focus = false;
+        return true;
+    }
+    bool click_chart(const std::wstring& id) {
+        search_focus = false;
+        model.select_chart(id_number(id, ui::ids::kChartPrefix));
+        return true;
+    }
+    bool click_editor_time(const std::wstring& id, const wchar_t* prefix, int field) {
+        const int idx = id_number(id, prefix);
+        pause_preview_for_seek();
+        const std::wstring msg = model.editor_input_begin(idx, field, rows_visible());
+        if (!msg.empty()) notify(msg);
+        return true;
+    }
+    bool click_editor_at(const std::wstring& id) {
+        return click_editor_time(id, ui::ids::kEditorAtPrefix, 0);
+    }
+    bool click_editor_hold(const std::wstring& id) {
+        return click_editor_time(id, ui::ids::kEditorHoldPrefix, 1);
+    }
+    bool click_editor_gap(const std::wstring& id) {
+        return click_editor_time(id, ui::ids::kEditorGapPrefix, 2);
+    }
+    bool click_editor_view(const std::wstring& id) {
+        const int idx = id_number(id, ui::ids::kEditorViewPrefix);
+        const std::wstring msg = model.editor_cycle_view(idx);
+        if (!msg.empty()) notify(msg);
+        return true;
+    }
+    bool click_editor_lane(const std::wstring& id) {
+        const int idx = id_number(id, ui::ids::kEditorLanePrefix);
+        const std::wstring msg = model.editor_cycle_lane(idx);
+        if (!msg.empty()) notify(msg);
+        return true;
+    }
+    bool click_editor_multi(const std::wstring& id) {
+        // 折叠谱：仅「间隔 ms」列及右侧区域切换多选（加入 / 取消该行）
+        const int idx = id_number(id, ui::ids::kEditorMultiPrefix);
+        pause_preview_for_seek();
+        const std::wstring msg = model.editor_toggle_select(idx);
+        if (!msg.empty()) notify(msg);
+        return true;
+    }
+    bool click_editor_note(const std::wstring& id) {
+        // 轨道预览里点音符：事件表跳到对应行（该行滚到顶部并选中），预览时间轴保持不动
+        const int note = id_number(id, ui::ids::kEditorNotePrefix);
+        const int row = model.editor_view_row_of_note(note);
+        if (row >= 0) model.editor_reveal_row(row, rows_visible());
+        return true;
+    }
+    bool click_editor_row(const std::wstring& id) {
+        // 整行其它区域：普通谱单选该行；折叠谱移动选择框并清空多选集合
+        const int idx = id_number(id, ui::ids::kEditorRowPrefix);
+        pause_preview_for_seek();
+        if (model.editor_is_folded()) model.editor_focus_row(idx);
+        else model.editor_select_row(idx);
+        return true;
+    }
+    bool click_set_tab(const std::wstring& id) {
+        const int t = id_number(id, ui::ids::kSetTabPrefix);
+        model.settings_tab =
+            (SettingsTab)std::max(0, std::min(kSettingsTabCount - 1, t));
+        model.settings_keys_detail = false;
+        model.settings_scroll = 0.0f;
+        model.settings_scroll_max = 0.0f;
+        capture_idx = -1;
+        pending_keys_detail = false;
+        return true;
+    }
+    bool click_pick_row(const std::wstring& id) {
+        const int slot = id_number(id, ui::ids::kPickRowPrefix);
+        if (slot >= 0 && slot < (int)model.window_picks.size()) {
+            const WindowPickItem& it = model.window_picks[(size_t)slot];
+            studio::TargetEntry t;
+            t.name = it.exe.empty() ? it.title : it.exe;
+            t.exe = it.exe;
+            t.title = it.title;
+            t.cls = it.cls;
+            add_target(t);
         }
-        // 设置-高级「版本与状态」卡：有新版本时跳转下载页；其余状态点击只触发一次手动检查
-        if (id == ui::ids::kSetUpdateCard) {
-            if (model.update_state == UpdateState::Available) {
-                open_url(kUrlReleases);
+        return true;
+    }
+    bool click_set_target_del(const std::wstring& id) {
+        const int idx = id_number(id, ui::ids::kSetTargetDelPrefix);
+        if (idx >= 0 && idx < (int)model.settings.targets.size()) {
+            const std::wstring nm = model.settings.targets[(size_t)idx].name;
+            model.settings.targets.erase(model.settings.targets.begin() + idx);
+            commit(L"已删除目标：" + (nm.empty() ? L"（未命名）" : nm));
+        }
+        return true;
+    }
+    bool click_key_bind(const std::wstring& id) {
+        const int idx = id_number(id, ui::ids::kKeyBindPrefix);
+        if (idx >= 0 && idx < keys::Count) {
+            capture_idx = idx;
+            model.toast.clear();
+        }
+        return true;
+    }
+    bool click_horiz_key(const std::wstring& id) {
+        // 键组：点已有键块 → 该槽位改绑
+        const int flat = id_number(id, ui::ids::kHorizKeyPrefix);
+        const int g = flat / keys::MaxGroupKeys;
+        const int slot = flat % keys::MaxGroupKeys;
+        if (flat >= 0 && g >= 0 && g < keys::GroupCount && slot >= 0 &&
+            slot < model.keys.group_count(g)) {
+            capture_idx = ui::kKeyCaptureHorizBase + flat;
+            model.toast.clear();
+        }
+        return true;
+    }
+    bool click_horiz_add(const std::wstring& id) {
+        // 键组：「＋ 添加」→ 追加槽位（满员不可再加）
+        const int g = id_number(id, ui::ids::kHorizAddPrefix);
+        if (g >= 0 && g < keys::GroupCount) {
+            const int n = model.keys.group_count(g);
+            const int maxK = model.keys.group_max_keys(g);
+            if (n >= maxK) {
+                notify(L"「" + group_binding_name(g) + L"」最多绑定 " +
+                       std::to_wstring(maxK) + L" 个按键");
             } else {
-                start_update_check(true);
+                capture_idx = ui::kKeyCaptureHorizBase + g * keys::MaxGroupKeys + n;
+                model.toast.clear();
             }
-            return;
         }
-        // 正在改键时点了别处：取消改键，再照常处理这次点击
-        // （点另一条改键项 / 横向2K 键块 / ＋ 添加 时由各自分支重新设定捕获目标）
-        if (capture_idx >= 0 && !starts_with(id, ui::ids::kKeyBindPrefix) &&
-            !starts_with(id, ui::ids::kHorizKeyPrefix) && !starts_with(id, ui::ids::kHorizAddPrefix))
-            capture_idx = -1;
-        // 按键记录中：再点记录按钮=结束；点别处先落盘这次录制，再照常分发
-        if (model.recording) {
-            rec_finish();
-            if (id == ui::ids::kEditorRecord) return;
+        return true;
+    }
+    bool click_horiz_del(const std::wstring& id) {
+        // 键组：键块右侧 × 移除该键（每组至少保留 1 个）
+        const int flat = id_number(id, ui::ids::kHorizDelPrefix);
+        const int g = flat / keys::MaxGroupKeys;
+        const int slot = flat % keys::MaxGroupKeys;
+        capture_idx = -1;
+        // 先校验动态 ID 范围再访问键组，避免异常 ID 造成数组越界读
+        const int n = (flat >= 0 && g >= 0 && g < keys::GroupCount) ? model.keys.group_count(g) : 0;
+        if (flat >= 0 && g >= 0 && g < keys::GroupCount && slot >= 0 && slot < n) {
+            const std::wstring oldKey = key_label(model.keys.group_key(g, slot));
+            std::wstring err;
+            if (!model.group_remove_key(g, slot, &err)) {
+                notify(err);
+            } else {
+                const std::wstring msg = L"「" + group_binding_name(g) + L"」已移除按键 " +
+                                         oldKey + L" · 已保存，下次开始跟弹生效";
+                if (save_settings()) notify(msg);
+                else notify(L"已移除按键，但保存 settings.ini 失败（仅本次运行有效）");
+            }
         }
-        // 行内输入中：先提交旧值（空输入视为放弃），再执行点击
-        if (model.editor_edit_active) {
-            const std::wstring msg = model.editor_input_commit(rows_visible());
-            if (!msg.empty()) notify(msg);
-        }
-        if (model.meta_edit_active) {
-            const std::wstring msg = commit_meta_input();
-            if (!msg.empty()) notify(msg);
-        }
-        if (model.speed_edit_active && id != ui::ids::kSetSpeedValue) commit_speed_edit();
-        // 离开编辑页前先处理未保存修改（保存 / 放弃 / 取消）
-        if (model.page == Page::Editor &&
-            (id == ui::ids::kNavLibrary || id == ui::ids::kNavSettings || id == ui::ids::kEditorBack)) {
-            if (!maybe_leave_editor()) return;
-            if (model.preview_playing) stop_preview_audio();
-        }
+        return true;
+    }
+
+    // 前缀 ID 注册表：prefix → 处理函数
+    bool on_click_prefix(const std::wstring& id) {
+        using PrefixFn = bool (Shell::*)(const std::wstring&);
+        struct PrefixEntry {
+            const wchar_t* prefix;
+            PrefixFn fn;
+        };
+        static constexpr PrefixEntry kTable[] = {
+            {ui::ids::kLibFilterPrefix, &Shell::click_lib_filter},
+            {ui::ids::kLibFoldtypePrefix, &Shell::click_lib_foldtype},
+            {ui::ids::kChartPrefix, &Shell::click_chart},
+            {ui::ids::kEditorAtPrefix, &Shell::click_editor_at},
+            {ui::ids::kEditorHoldPrefix, &Shell::click_editor_hold},
+            {ui::ids::kEditorGapPrefix, &Shell::click_editor_gap},
+            {ui::ids::kEditorViewPrefix, &Shell::click_editor_view},
+            {ui::ids::kEditorLanePrefix, &Shell::click_editor_lane},
+            {ui::ids::kEditorMultiPrefix, &Shell::click_editor_multi},
+            {ui::ids::kEditorNotePrefix, &Shell::click_editor_note},
+            {ui::ids::kEditorRowPrefix, &Shell::click_editor_row},
+            {ui::ids::kSetTabPrefix, &Shell::click_set_tab},
+            {ui::ids::kPickRowPrefix, &Shell::click_pick_row},
+            {ui::ids::kSetTargetDelPrefix, &Shell::click_set_target_del},
+            {ui::ids::kKeyBindPrefix, &Shell::click_key_bind},
+            {ui::ids::kHorizKeyPrefix, &Shell::click_horiz_key},
+            {ui::ids::kHorizAddPrefix, &Shell::click_horiz_add},
+            {ui::ids::kHorizDelPrefix, &Shell::click_horiz_del},
+        };
+        for (const PrefixEntry& e : kTable)
+            if (starts_with(id, e.prefix)) return (this->*e.fn)(id);
+        return false;
+    }
+
+    // 固定 ID：全局导航与曲库页
+    bool on_click_library(const std::wstring& id) {
         if (id == ui::ids::kNavLibrary) {
             search_focus = false;
             pending_keys_detail = false;
@@ -1818,10 +2063,6 @@ struct Shell {
             model.go(Page::Settings);
         } else if (id == ui::ids::kLibSearch) {
             focus_search_edit();
-        } else if (starts_with(id, ui::ids::kLibFilterPrefix)) {
-            const int f = id_number(id, ui::ids::kLibFilterPrefix);
-            model.set_filter(f <= 0 ? Filter::All : (f == 1 ? Filter::Folded : Filter::Favorite));
-            search_focus = false;
         } else if (id == ui::ids::kLibFavorite) {
             search_focus = false;
             const int idx = model.selected_chart();
@@ -1837,11 +2078,6 @@ struct Shell {
                 else
                     notify(L"收藏状态未变化");
             }
-        } else if (starts_with(id, ui::ids::kLibFoldtypePrefix)) {
-            const int n = id_number(id, ui::ids::kLibFoldtypePrefix);
-            // 再次点击已选中的类型：取消类型筛选（回到全部折叠谱）
-            if (n >= 1 && n <= 6) model.set_fold_type(model.fold_type() == n ? 0 : n);
-            search_focus = false;
         } else if (id == ui::ids::kLibNew) {
             search_focus = false;
             if (model.new_chart())
@@ -1865,10 +2101,15 @@ struct Shell {
             const int idx = model.selected_chart();
             if (idx < 0 || !model.open_editor(idx))
                 notify(model.last_error().empty() ? L"没有可编辑的谱面" : model.last_error());
-        } else if (starts_with(id, ui::ids::kChartPrefix)) {
-            search_focus = false;
-            model.select_chart(id_number(id, ui::ids::kChartPrefix));
-        } else if (id == ui::ids::kEditorBack) {
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // 固定 ID：编辑页
+    bool on_click_editor(const std::wstring& id) {
+        if (id == ui::ids::kEditorBack) {
             model.back_to_library();
         } else if (id == ui::ids::kEditorPreview) {
             toggle_preview();
@@ -1912,6 +2153,20 @@ struct Shell {
         } else if (id == ui::ids::kEditorMetaStep) {
             const std::wstring msg = model.meta_input_begin(1);
             if (!msg.empty()) notify(msg);
+        } else if (id == ui::ids::kEditorMetaDifficulty) {
+            const std::wstring msg = model.meta_input_begin(3);
+            if (!msg.empty()) notify(msg);
+        } else if (id == ui::ids::kEditorMetaInstrumentRecorder ||
+                   id == ui::ids::kEditorMetaInstrumentGuitar) {
+            if (model.editor_loaded()) {
+                if (model.preview_playing) stop_preview_audio();
+                model.preview_pos = 0.0;
+                const std::wstring msg = model.editor_set_instrument(
+                    id == ui::ids::kEditorMetaInstrumentGuitar
+                        ? xg::Instrument::Guitar
+                        : xg::Instrument::Recorder);
+                if (!msg.empty()) notify(msg);
+            }
         } else if (id == ui::ids::kEditorZoomIn) {
             model.preview_zoom_in();
         } else if (id == ui::ids::kEditorZoomOut) {
@@ -1941,54 +2196,15 @@ struct Shell {
             if (!msg.empty()) notify(msg);
         } else if (id == ui::ids::kEditorSave) {
             save_editor();
-        } else if (starts_with(id, ui::ids::kEditorAtPrefix)) {
-            const int idx = id_number(id, ui::ids::kEditorAtPrefix);
-            pause_preview_for_seek();
-            const std::wstring msg = model.editor_input_begin(idx, 0, rows_visible());
-            if (!msg.empty()) notify(msg);
-        } else if (starts_with(id, ui::ids::kEditorHoldPrefix)) {
-            const int idx = id_number(id, ui::ids::kEditorHoldPrefix);
-            pause_preview_for_seek();
-            const std::wstring msg = model.editor_input_begin(idx, 1, rows_visible());
-            if (!msg.empty()) notify(msg);
-        } else if (starts_with(id, ui::ids::kEditorGapPrefix)) {
-            const int idx = id_number(id, ui::ids::kEditorGapPrefix);
-            pause_preview_for_seek();
-            const std::wstring msg = model.editor_input_begin(idx, 2, rows_visible());
-            if (!msg.empty()) notify(msg);
-        } else if (starts_with(id, ui::ids::kEditorViewPrefix)) {
-            const int idx = id_number(id, ui::ids::kEditorViewPrefix);
-            const std::wstring msg = model.editor_cycle_view(idx);
-            if (!msg.empty()) notify(msg);
-        } else if (starts_with(id, ui::ids::kEditorLanePrefix)) {
-            const int idx = id_number(id, ui::ids::kEditorLanePrefix);
-            const std::wstring msg = model.editor_cycle_lane(idx);
-            if (!msg.empty()) notify(msg);
-        } else if (starts_with(id, ui::ids::kEditorMultiPrefix)) {
-            // 折叠谱：仅「间隔 ms」列及右侧区域切换多选（加入 / 取消该行）
-            const int idx = id_number(id, ui::ids::kEditorMultiPrefix);
-            pause_preview_for_seek();
-            const std::wstring msg = model.editor_toggle_select(idx);
-            if (!msg.empty()) notify(msg);
-        } else if (starts_with(id, ui::ids::kEditorNotePrefix)) {
-            // 轨道预览里点音符：事件表跳到对应行（该行滚到顶部并选中），预览时间轴保持不动
-            const int note = id_number(id, ui::ids::kEditorNotePrefix);
-            const int row = model.editor_view_row_of_note(note);
-            if (row >= 0) model.editor_reveal_row(row, rows_visible());
-        } else if (starts_with(id, ui::ids::kEditorRowPrefix)) {
-            // 整行其它区域：普通谱单选该行；折叠谱移动选择框并清空多选集合
-            const int idx = id_number(id, ui::ids::kEditorRowPrefix);
-            pause_preview_for_seek();
-            if (model.editor_is_folded()) model.editor_focus_row(idx);
-            else model.editor_select_row(idx);
-        } else if (starts_with(id, ui::ids::kSetTabPrefix)) {
-            const int t = id_number(id, ui::ids::kSetTabPrefix);
-            model.settings_tab =
-                (SettingsTab)std::max(0, std::min(kSettingsTabCount - 1, t));
-            model.settings_keys_detail = false;
-            capture_idx = -1;
-            pending_keys_detail = false;
-        } else if (id == ui::ids::kSetPreviewToggle) {
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // 固定 ID：设置页与目标窗口 / 授权 / 改键
+    bool on_click_settings(const std::wstring& id) {
+        if (id == ui::ids::kSetPreviewToggle) {
             model.settings.show_track_preview = !model.settings.show_track_preview;
             commit(model.settings.show_track_preview ? L"显示轨道预览：开"
                                                      : L"显示轨道预览：关");
@@ -2056,26 +2272,8 @@ struct Shell {
             std::wstring why;
             if (tf::foreground_to_entry(&t, &why, hwnd)) add_target(t);
             else notify(L"拾取失败：" + why);
-        } else if (starts_with(id, ui::ids::kPickRowPrefix)) {
-            const int slot = id_number(id, ui::ids::kPickRowPrefix);
-            if (slot >= 0 && slot < (int)model.window_picks.size()) {
-                const WindowPickItem& it = model.window_picks[(size_t)slot];
-                studio::TargetEntry t;
-                t.name = it.exe.empty() ? it.title : it.exe;
-                t.exe = it.exe;
-                t.title = it.title;
-                t.cls = it.cls;
-                add_target(t);
-            }
         } else if (id == ui::ids::kSetTargetAdd) {
             open_target_picker();
-        } else if (starts_with(id, ui::ids::kSetTargetDelPrefix)) {
-            const int idx = id_number(id, ui::ids::kSetTargetDelPrefix);
-            if (idx >= 0 && idx < (int)model.settings.targets.size()) {
-                const std::wstring nm = model.settings.targets[(size_t)idx].name;
-                model.settings.targets.erase(model.settings.targets.begin() + idx);
-                commit(L"已删除目标：" + (nm.empty() ? L"（未命名）" : nm));
-            }
         } else if (id == ui::ids::kSetAutocalToggle) {
             model.settings.auto_calibrate = !model.settings.auto_calibrate;
             commit(model.settings.auto_calibrate
@@ -2101,6 +2299,7 @@ struct Shell {
                 if (r == IDYES) {
                     pending_keys_detail = true;
                     model.settings_keys_detail = false;
+                    model.settings_scroll = 0.0f;
                     capture_idx = -1;
                     search_focus = false;
                     model.settings_tab = SettingsTab::Gameplay;
@@ -2109,61 +2308,14 @@ struct Shell {
                 }
             } else {
                 model.settings_keys_detail = true;
+                model.settings_scroll = 0.0f;
                 capture_idx = -1;
                 model.toast.clear();
             }
         } else if (id == ui::ids::kSetKeysBack) {
             model.settings_keys_detail = false;
+            model.settings_scroll = 0.0f;
             capture_idx = -1;
-        } else if (starts_with(id, ui::ids::kKeyBindPrefix)) {
-            const int idx = id_number(id, ui::ids::kKeyBindPrefix);
-            if (idx >= 0 && idx < keys::Count) {
-                capture_idx = idx;
-                model.toast.clear();
-            }
-        } else if (starts_with(id, ui::ids::kHorizKeyPrefix)) {
-            // 键组：点已有键块 → 该槽位改绑
-            const int flat = id_number(id, ui::ids::kHorizKeyPrefix);
-            const int g = flat / keys::MaxGroupKeys;
-            const int slot = flat % keys::MaxGroupKeys;
-            if (flat >= 0 && g >= 0 && g < keys::GroupCount && slot >= 0 &&
-                slot < model.keys.group_count(g)) {
-                capture_idx = ui::kKeyCaptureHorizBase + flat;
-                model.toast.clear();
-            }
-        } else if (starts_with(id, ui::ids::kHorizAddPrefix)) {
-            // 键组：「＋ 添加」→ 追加槽位（满员不可再加）
-            const int g = id_number(id, ui::ids::kHorizAddPrefix);
-            if (g >= 0 && g < keys::GroupCount) {
-                const int n = model.keys.group_count(g);
-                const int maxK = model.keys.group_max_keys(g);
-                if (n >= maxK) {
-                    notify(L"「" + group_binding_name(g) + L"」最多绑定 " +
-                           std::to_wstring(maxK) + L" 个按键");
-                } else {
-                    capture_idx = ui::kKeyCaptureHorizBase + g * keys::MaxGroupKeys + n;
-                    model.toast.clear();
-                }
-            }
-        } else if (starts_with(id, ui::ids::kHorizDelPrefix)) {
-            // 键组：键块右侧 × 移除该键（每组至少保留 1 个）
-            const int flat = id_number(id, ui::ids::kHorizDelPrefix);
-            const int g = flat / keys::MaxGroupKeys;
-            const int slot = flat % keys::MaxGroupKeys;
-            capture_idx = -1;
-            const int n = model.keys.group_count(g);
-            if (flat >= 0 && g >= 0 && g < keys::GroupCount && slot >= 0 && slot < n) {
-                const std::wstring oldKey = key_label(model.keys.group_key(g, slot));
-                std::wstring err;
-                if (!model.group_remove_key(g, slot, &err)) {
-                    notify(err);
-                } else {
-                    const std::wstring msg = L"「" + group_binding_name(g) + L"」已移除按键 " +
-                                             oldKey + L" · 已保存，下次开始跟弹生效";
-                    if (save_settings()) notify(msg);
-                    else notify(L"已移除按键，但保存 settings.ini 失败（仅本次运行有效）");
-                }
-            }
         } else if (id == ui::ids::kSetKeysReset) {
             model.reset_keys();
             capture_idx = -1;
@@ -2205,7 +2357,59 @@ struct Shell {
             model.align_profile = studio::ManualAlign{}; // 设置页展示同步清空
             capture_idx = -1;
             commit(L"已恢复默认设置、键位与手动对齐（含 settings.ini）");
+        } else {
+            return false;
         }
+        return true;
+    }
+
+    void on_click(const std::wstring& id) {
+        if (on_click_modal(id)) return;
+        // 左下角版本状态卡：无论是否最新，整卡点击都跳转 Releases 下载页
+        if (id == ui::ids::kSideUpdate) {
+            open_url(kUrlReleases);
+            return;
+        }
+        // 设置-高级「版本与状态」卡：有新版本时跳转下载页；其余状态点击只触发一次手动检查
+        if (id == ui::ids::kSetUpdateCard) {
+            if (model.update_state == UpdateState::Available) {
+                open_url(kUrlReleases);
+            } else {
+                start_update_check(true);
+            }
+            return;
+        }
+        // 正在改键时点了别处：取消改键，再照常处理这次点击
+        // （点另一条改键项 / 横向2K 键块 / ＋ 添加 时由各自分支重新设定捕获目标）
+        if (capture_idx >= 0 && !starts_with(id, ui::ids::kKeyBindPrefix) &&
+            !starts_with(id, ui::ids::kHorizKeyPrefix) && !starts_with(id, ui::ids::kHorizAddPrefix))
+            capture_idx = -1;
+        // 按键记录中：再点记录按钮=结束；点别处先落盘这次录制，再照常分发
+        if (model.recording) {
+            rec_finish();
+            if (id == ui::ids::kEditorRecord) return;
+        }
+        // 行内输入中：先提交旧值（空输入视为放弃），再执行点击
+        if (model.editor_edit_active) {
+            const std::wstring msg = model.editor_input_commit(rows_visible());
+            if (!msg.empty()) notify(msg);
+        }
+        if (model.meta_edit_active) {
+            const std::wstring msg = commit_meta_input();
+            if (!msg.empty()) notify(msg);
+        }
+        if (model.speed_edit_active && id != ui::ids::kSetSpeedValue) commit_speed_edit();
+        // 离开编辑页前先处理未保存修改（保存 / 放弃 / 取消）
+        if (model.page == Page::Editor &&
+            (id == ui::ids::kNavLibrary || id == ui::ids::kNavSettings || id == ui::ids::kEditorBack)) {
+            if (!maybe_leave_editor()) return;
+            if (model.preview_playing) stop_preview_audio();
+        }
+        if (on_click_prefix(id)) {
+            invalidate();
+            return;
+        }
+        if (!on_click_library(id) && !on_click_editor(id)) on_click_settings(id);
         invalidate();
     }
 
@@ -2268,17 +2472,6 @@ struct Shell {
         invalidate();
     }
 
-    void on_double_click(const std::wstring& id) {
-        if (starts_with(id, ui::ids::kChartPrefix)) {
-            search_focus = false;
-            const int idx = id_number(id, ui::ids::kChartPrefix);
-            model.select_chart(idx);
-            if (!model.open_editor(idx))
-                notify(model.last_error().empty() ? L"无法打开谱面" : model.last_error());
-            invalidate();
-        }
-    }
-
     void on_tick() {
         const ULONGLONG now = GetTickCount64();
         bool dirty = false;
@@ -2305,7 +2498,7 @@ struct Shell {
                 model.preview_pos += dt / total_s;
                 if (model.preview_pos >= 1.0) {
                     model.preview_pos = 1.0;
-                    // 到结尾：MIDI 让最后的释放尾音自然播完（引擎自行停下）；波形回退走淡出
+                    // 到结尾：采样引擎让最后的释放尾音自然播完（自行停下）；stop() 再释放设备
                     preview_audio.finish();
                     model.preview_playing = false;
                 } else {
@@ -2317,7 +2510,7 @@ struct Shell {
             // 离开编辑页等未显式停声的兜底；编辑页内的自然尾音留给引擎播完
             if (model.page != Page::Editor) preview_audio.stop();
         } else if (!model.preview_playing) {
-            preview_audio.stop();   // 幂等：音频已自然播完时释放设备（含 MIDI 句柄）
+            preview_audio.stop();   // 幂等：音频已自然播完时释放设备（含 waveOut 句柄）
         }
         if (model.risk_dialog_visible) {
             // 3s 冷却倒计时：按秒推进刷新一次，让按钮从灰变红
@@ -2485,6 +2678,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE:
+        sh->model.settings_scroll = 0.0f;   // 尺寸变化后正文回到顶部，避免沿用旧滚动偏移
         sh->invalidate();
         return 0;
     case WM_PAINT: {
@@ -2523,6 +2717,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (sh->risk_drag) {
             sh->risk_scroll_to_y(GET_Y_LPARAM(lp));
+            return 0;
+        }
+        if (sh->settings_sb_drag) {
+            sh->settings_scroll_to_y(GET_Y_LPARAM(lp));
             return 0;
         }
         const std::wstring id = sh->hit_at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
@@ -2565,6 +2763,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ui::ids::kRiskScroll) {
             sh->risk_drag = true;             // hit_at 已登记 risk_track_rect
             sh->risk_scroll_to_y(my);
+            SetCapture(hwnd);
+            return 0;
+        }
+        if (id == ui::ids::kSetScroll) {
+            sh->settings_sb_drag = true;      // hit_at 已登记 settings_track_rect
+            sh->settings_scroll_to_y(my);
             SetCapture(hwnd);
             return 0;
         }
@@ -2615,6 +2819,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseCapture();
             return 0;
         }
+        if (sh->settings_sb_drag) {
+            sh->settings_sb_drag = false;
+            ReleaseCapture();
+            return 0;
+        }
         if (sh->drag_mode != 0) {
             const bool seek = (sh->drag_mode == 1);
             sh->end_preview_drag(seek);
@@ -2625,13 +2834,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CAPTURECHANGED:
         sh->library_sb_drag = false;
         sh->editor_sb_drag = false;
+        sh->settings_sb_drag = false;
+        sh->risk_drag = false;
         if (sh->drag_mode != 0) sh->end_preview_drag(false);
         return 0;
-    case WM_LBUTTONDBLCLK: {
-        const std::wstring id = sh->hit_at(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
-        sh->on_double_click(id);
-        return 0;
-    }
     case WM_DROPFILES:
         sh->on_drop_files(reinterpret_cast<HDROP>(wp));
         return 0;
@@ -2719,27 +2925,17 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 设置页「音符流速」输入：Enter 提交，Esc 取消，方向键 / Home / End 移动光标，
         // Delete 删光标处字符，Ctrl+A 全选、Ctrl+C 复制（与 BPM / 步进一致）
         if (sh->model.speed_edit_active && sh->model.page == Page::Settings) {
-            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            if (vk == VK_RETURN) {
-                sh->commit_speed_edit();
-            } else if (vk == VK_ESCAPE) {
-                sh->model.speed_input_cancel();
-            } else if (vk == VK_LEFT) {
-                sh->model.speed_input_caret_left();
-            } else if (vk == VK_RIGHT) {
-                sh->model.speed_input_caret_right();
-            } else if (vk == VK_HOME) {
-                sh->model.speed_input_caret_home();
-            } else if (vk == VK_END) {
-                sh->model.speed_input_caret_end();
-            } else if (vk == VK_DELETE) {
-                sh->model.speed_input_delete();
-            } else if (vk == 'A' && ctrl) {
-                sh->model.speed_input_select_all();
-            } else if (vk == 'C' && ctrl) {
-                const std::wstring sel = sh->model.speed_input_selection();
-                if (!sel.empty()) sh->copy_text_to_clipboard(sel);
-            }
+            sh->handle_text_edit_key(vk, {
+                [sh]() { sh->commit_speed_edit(); },
+                [sh]() { sh->model.speed_input_cancel(); },
+                [sh]() { sh->model.speed_input_caret_left(); },
+                [sh]() { sh->model.speed_input_caret_right(); },
+                [sh]() { sh->model.speed_input_caret_home(); },
+                [sh]() { sh->model.speed_input_caret_end(); },
+                [sh]() { sh->model.speed_input_delete(); },
+                [sh]() { sh->model.speed_input_select_all(); },
+                [sh]() { return sh->model.speed_input_selection(); },
+            });
             sh->invalidate();
             return 0;
         }
@@ -2747,32 +2943,24 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 方向键 / Home / End 移动光标，Delete 删光标处字符，Ctrl+A 全选、Ctrl+C 复制
         if (sh->model.meta_edit_active && sh->model.page == Page::Editor &&
             sh->model.meta_edit_field != 2) {
-            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            if (vk == VK_RETURN) {
-                const std::wstring commit_msg = sh->commit_meta_input();
-                if (!commit_msg.empty()) sh->notify(commit_msg);
-            } else if (vk == VK_ESCAPE) {
-                sh->model.meta_input_cancel();
-            } else if (vk == VK_LEFT) {
-                sh->model.meta_input_caret_left();
-            } else if (vk == VK_RIGHT) {
-                sh->model.meta_input_caret_right();
-            } else if (vk == VK_HOME) {
-                sh->model.meta_input_caret_home();
-            } else if (vk == VK_END) {
-                sh->model.meta_input_caret_end();
-            } else if (vk == VK_DELETE) {
-                sh->model.meta_input_delete();
-            } else if (vk == 'A' && ctrl) {
-                sh->model.meta_input_select_all();
-            } else if (vk == 'C' && ctrl) {
-                const std::wstring sel = sh->model.meta_input_selection();
-                if (!sel.empty()) sh->copy_text_to_clipboard(sel);
-            }
+            sh->handle_text_edit_key(vk, {
+                [sh]() {
+                    const std::wstring commit_msg = sh->commit_meta_input();
+                    if (!commit_msg.empty()) sh->notify(commit_msg);
+                },
+                [sh]() { sh->model.meta_input_cancel(); },
+                [sh]() { sh->model.meta_input_caret_left(); },
+                [sh]() { sh->model.meta_input_caret_right(); },
+                [sh]() { sh->model.meta_input_caret_home(); },
+                [sh]() { sh->model.meta_input_caret_end(); },
+                [sh]() { sh->model.meta_input_delete(); },
+                [sh]() { sh->model.meta_input_select_all(); },
+                [sh]() { return sh->model.meta_input_selection(); },
+            });
             sh->invalidate();
             return 0;
         }
-        // 事件表行内输入：数字交给 WM_CHAR；这里只处理确认 / 取消 / 移格
+        // 事件表行内输入：数字交给 WM_CHAR；这里处理确认 / 取消与 +/− 微调
         if (sh->model.editor_edit_active) {
             const int rows = sh->rows_visible();
             if (vk == VK_RETURN) {
@@ -2780,15 +2968,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!commit_msg.empty()) sh->notify(commit_msg);
             } else if (vk == VK_ESCAPE) {
                 sh->model.editor_input_cancel();
-            } else if (vk == VK_LEFT || vk == VK_RIGHT) {
-                const std::wstring commit_msg = sh->model.editor_input_commit(rows);
-                if (!commit_msg.empty()) sh->notify(commit_msg);
-                sh->model.editor_set_field(sh->model.editor_field + (vk == VK_RIGHT ? 1 : -1));
-            } else if (vk == VK_UP || vk == VK_DOWN) {
-                const std::wstring commit_msg = sh->model.editor_input_commit(rows);
-                if (!commit_msg.empty()) sh->notify(commit_msg);
-                sh->pause_preview_for_seek();
-                sh->model.editor_step_row(vk == VK_UP ? -1 : 1, rows);
+            } else if (vk == VK_OEM_PLUS || vk == VK_ADD) {
+                const std::wstring msg = sh->model.editor_adjust(1, rows);
+                if (!msg.empty()) sh->notify(msg);
+            } else if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+                const std::wstring msg = sh->model.editor_adjust(-1, rows);
+                if (!msg.empty()) sh->notify(msg);
             }
             sh->invalidate();
             return 0;
@@ -2830,15 +3015,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (sh->model.page == Page::Editor) {
             if (!sh->model.editor_loaded()) return 0;
             const bool ctrl = sh->ctrl_down;
-            const bool shift = sh->shift_down;
             const int rows = sh->rows_visible();
             // 改动谱面的按键先停预览与声音，避免声音继续按旧时间轴播放
             const bool mutating =
                 (ctrl && (vk == 'Z' || vk == 'Y')) ||
                 (!ctrl && (studio::editor_key_lane(vk) >= 0 ||
-                           vk == VK_OEM_PLUS || vk == VK_ADD || vk == VK_OEM_MINUS ||
-                           vk == VK_SUBTRACT || vk == VK_DELETE || vk == 'G' || vk == 'R' ||
-                           (!ctrl && vk == 'Q')));
+                           vk == VK_DELETE ||
+                           ((vk == VK_OEM_PLUS || vk == VK_ADD || vk == VK_OEM_MINUS ||
+                             vk == VK_SUBTRACT) && sh->model.editor_edit_active)));
             if (mutating) {
                 if (sh->model.preview_playing) sh->stop_preview_audio();
                 sh->model.preview_pos = 0.0;
@@ -2853,37 +3037,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (!ctrl && studio::editor_key_lane(vk) >= 0) {
                 // 数字 1–7、小键盘 1–7 与字母 A S D F J K L 都按对应轨道插入音符
                 edit_msg = sh->model.editor_insert_lane(studio::editor_key_lane(vk), rows);
-            } else if (vk == VK_UP) {
-                sh->pause_preview_for_seek();
-                sh->model.editor_step_row(-1, rows);
-            } else if (vk == VK_DOWN) {
-                sh->pause_preview_for_seek();
-                sh->model.editor_step_row(1, rows);
-            } else if (vk == VK_LEFT || vk == VK_RIGHT) {
-                // 0 起始 / 1 按下 / 2 间隔 三列循环切换（与行内输入态一致）
-                sh->model.editor_choose_column(
-                    std::max(0, std::min(2, sh->model.editor_field + (vk == VK_RIGHT ? 1 : -1))) + 2);
-            } else if (vk == VK_OEM_PLUS || vk == VK_ADD) {
-                edit_msg = sh->model.editor_adjust(ctrl ? 100 : (shift ? 1 : 10), rows);
-            } else if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
-                edit_msg = sh->model.editor_adjust(ctrl ? -100 : (shift ? -1 : -10), rows);
+            } else if ((vk == VK_OEM_PLUS || vk == VK_ADD || vk == VK_OEM_MINUS ||
+                        vk == VK_SUBTRACT) && sh->model.editor_edit_active) {
+                // 仅明确点中数值格（输入框打开）时 +/− 才调整该格数值 1ms
+                const int delta = (vk == VK_OEM_PLUS || vk == VK_ADD) ? 1 : -1;
+                edit_msg = sh->model.editor_adjust(delta, rows);
             } else if (vk == VK_DELETE) {
                 edit_msg = sh->model.editor_delete(rows);
-            } else if (!ctrl && vk == 'G') {
-                edit_msg = sh->model.editor_quantize(rows);
-            } else if (!ctrl && vk == 'R') {
-                edit_msg = sh->model.editor_restore_raw(rows);
-            } else if (!ctrl && vk == 'Q') {
-                if (sh->model.editor_is_folded()) {
-                    edit_msg = L"折叠谱不提供量化；节奏对齐请到 7 键原谱编辑";
-                } else if (sh->model.editor_chart().multi_tempo) {
-                    edit_msg = L"多段变速谱的 BPM 只记录首段，不支持网格量化";
-                } else if (sh->model.editor_chart().notes.empty()) {
-                    edit_msg = L"还没有音符可量化";
-                } else {
-                    sh->model.quantize_grid = sh->model.editor_chart().step;
-                    sh->model.quantize_panel_visible = true;
-                }
             } else if (vk == VK_SPACE) {
                 sh->toggle_preview();
             }
@@ -2983,6 +3143,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             sh->model.editor_scroll_by(d > 0 ? -3 : 3, sh->rows_visible());
             sh->invalidate();
+            return 0;
+        }
+        // 设置页：鼠标滚轮纵向滚动正文（小窗口下内容超出卡片时可查看全部设置）
+        if (sh->model.page == Page::Settings) {
+            const int d = GET_WHEEL_DELTA_WPARAM(wp);
+            if (d != 0) sh->settings_scroll_by(-((float)d / 120.0f) * 84.0f);
             return 0;
         }
         break;

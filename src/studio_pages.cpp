@@ -260,6 +260,21 @@ void draw_chart_thumb_art(Ctx& c, const RectF& th, const ChartSummary& ch,
               icon_color, stroke);
 }
 
+// 乐器胶囊配色：竖笛蓝色 / 吉他橙色（列表行与详情卡共用）
+void instrument_pill_style(const std::wstring& raw, Color& bg, Color& fg) {
+    const std::wstring low = xg::w_lower(raw);
+    if (low == L"guitar") {
+        bg = rgb(255, 239, 214);
+        fg = rgb(155, 85, 24);
+    } else if (low == L"recorder" || low.empty()) {
+        bg = rgb(227, 242, 255);
+        fg = rgb(40, 99, 153);
+    } else {
+        bg = pal::softBg;
+        fg = pal::inkSecond;
+    }
+}
+
 void draw_chart_row(Ctx& c, const RectF& row, int global_idx, const ChartSummary& ch) {
     const std::wstring id = ids::kChartPrefix + std::to_wstring(global_idx);
     const bool selected = c.m.selected_chart() == global_idx;
@@ -283,13 +298,22 @@ void draw_chart_row(Ctx& c, const RectF& row, int global_idx, const ChartSummary
     const float chx = row.X + row.Width - 28.0f;
     draw_icon(c.g, Icon::ChevronRight, RectF(chx, row.Y + 24.0f, 16.0f, 16.0f), pal::inkDim, 1.6f);
     float tag_left = chx - 8.0f;
-    if (!ch.tags.empty()) {
+    // 右侧改为乐器胶囊（竖笛 / 吉他）：内置曲目均为竖笛，导入谱按识别出的音色显示；
+    // 草稿未入库，仍保留「草稿」标注。
+    if (ch.draft && !ch.tags.empty()) {
         const std::wstring& tag = ch.tags.front();
         const float pw = pill_w(c.g, c.family, tag, 10.5f, 500);
         const RectF pr(tag_left - pw, row.Y + (row.Height - 22.0f) * 0.5f, pw, 22.0f);
-        const bool hot = (tag == L"内置");
-        draw_pill(c.g, c.family, pr, tag, hot ? pal::accentSoft : pal::softBg,
-                  hot ? pal::accentText : pal::inkSecond, 10.5f, 500);
+        draw_pill(c.g, c.family, pr, tag, pal::softBg, pal::inkSecond, 10.5f, 500);
+        tag_left = pr.X - 8.0f;
+    } else if (!ch.draft) {
+        const bool guitar = xg::w_lower(ch.instrument) == L"guitar";
+        const std::wstring label = guitar ? L"吉他" : L"竖笛";
+        Color bg = pal::softBg, fg = pal::inkSecond;
+        instrument_pill_style(guitar ? L"guitar" : L"recorder", bg, fg);
+        const float pw = pill_w(c.g, c.family, label, 10.5f, 600);
+        const RectF pr(tag_left - pw, row.Y + (row.Height - 22.0f) * 0.5f, pw, 22.0f);
+        draw_pill(c.g, c.family, pr, label, bg, fg, 10.5f, 600);
         tag_left = pr.X - 8.0f;
     }
 
@@ -350,29 +374,50 @@ void draw_library_detail(Ctx& c, const RectF& card) {
               11.5f, 400, pal::inkDim, 0, true);
 
     // 内容区按可用高度自上而下排布（底部提示 / 按钮固定贴底）。
-    // 带外部标注的谱面（JSON 导入）依次显示：乐器 / 难度 / 谱面作者、歌曲出处、说明、统计、标签；
-    // MIDI 导入与普通 .xbgd 没有这些标注，只显示固定简介，版面与原先一致。
-    const bool has_meta = !ch.subtitle.empty() || !ch.author.empty() ||
-                          !ch.instrument.empty() || ch.difficulty > 0;
+    // 所有已入库谱面（非草稿）依次显示：乐器胶囊 + 五颗难度星（点亮数 = 难度，0 = 五颗空白星）、
+    // 谱面作者行（MIDI 导入没有元信息时在该位置提示「※ mid导入没有有效信息」）、
+    // 歌曲出处行、统计、标签、说明。草稿保持仅统计 / 标签 / 简介。
+    const bool midi_meta = ch.midi_import;
+    const bool has_meta = true;   // 所有谱面（含草稿）都显示乐器/草稿胶囊与难度星行
+    const float hintTop = card.GetBottom() - 132.0f;   // 说明区底部边界（按钮上方留白）
     float y = card.Y + 84.0f;
     if (has_meta) {
-        std::wstring line;
-        auto add_part = [&](const std::wstring& part) {
-            if (part.empty()) return;
-            if (!line.empty()) line += L"  ·  ";
-            line += part;
-        };
-        if (!ch.instrument.empty()) add_part(L"乐器：" + instrument_label(ch.instrument));
-        if (ch.difficulty > 0) {
-            std::wstring d = L"难度：" + std::to_wstring(ch.difficulty);
-            const std::wstring dl = difficulty_label(ch.difficulty);
-            if (!dl.empty()) d += L"（" + dl + L"）";
-            add_part(d);
+        {
+            // 第一行：乐器胶囊（吉他橙色 / 竖笛蓝色；MIDI、本地谱默认竖笛；草稿显示灰色「草稿」）
+            // + 五颗五角星（点亮数 = 难度 0..5，未标注 / MIDI / 草稿默认五颗空白星）
+            float x = dx;
+            const bool guitar = xg::w_lower(ch.instrument) == L"guitar";
+            const std::wstring label = ch.draft ? L"草稿" : (guitar ? L"吉他" : L"竖笛");
+            Color bg = pal::softBg, fg = pal::inkSecond;
+            if (!ch.draft)
+                instrument_pill_style(guitar ? L"guitar" : L"recorder", bg, fg);
+            const float pw = pill_w(c.g, c.family, label, 11.0f, 600);
+            draw_pill(c.g, c.family, RectF(x, y, pw, 24.0f), label, bg, fg, 11.0f, 600);
+            x += pw + 10.0f;
+            const int lit = ch.draft ? 0 : std::max(0, std::min(5, ch.difficulty));
+            for (int i = 0; i < 5; ++i) {
+                const Color col = i < lit ? rgb(255, 210, 94) : rgb(226, 232, 240);
+                PointF pts[10];
+                const float cx = x + 7.0f + (float)i * 16.0f;
+                const float cy = y + 12.0f;
+                for (int k = 0; k < 10; ++k) {
+                    const float rad = (k % 2 == 0) ? 6.5f : 2.7f;
+                    const float a = -3.14159265f / 2.0f + (float)k * 3.14159265f / 5.0f;
+                    pts[k] = PointF(cx + std::cos(a) * rad, cy + std::sin(a) * rad);
+                }
+                SolidBrush sb(col);
+                c.g.FillPolygon(&sb, pts, 10);
+            }
+            y += 24.0f + 8.0f;
         }
-        if (!ch.author.empty()) add_part(L"谱面作者：" + ch.author);
-        if (!line.empty()) {
-            draw_text(c.g, c.family, line, RectF(dx, y, dw, 18.0f), 11.5f, 500, pal::inkSecond, 0,
-                      true);
+        if (!ch.author.empty()) {
+            draw_text(c.g, c.family, L"谱面作者：" + ch.author, RectF(dx, y, dw, 18.0f), 11.5f, 400,
+                      pal::inkSecond, 0, true);
+            y += 19.0f;
+        } else if (midi_meta) {
+            // MIDI 导入没有作者 / 难度 / 出处等元信息：在谱面作者所在行给出提示
+            draw_text(c.g, c.family, L"※ mid导入没有有效信息", RectF(dx, y, dw, 18.0f),
+                      11.5f, 400, pal::inkSecond, 0, true);
             y += 19.0f;
         }
         if (!ch.subtitle.empty()) {
@@ -383,31 +428,11 @@ void draw_library_detail(Ctx& c, const RectF& card) {
                           400, pal::inkSecond, 0, false);
             y += (float)sub.size() * 17.0f;
         }
-        y += 6.0f;
+        y += 10.0f;
     }
-
-    // 说明 / 简介：普通谱固定最多两行；JSON 导入的说明按剩余高度折行（最多 6 行，超出以 … 截断）
-    const float hintTop = card.GetBottom() - 148.0f;   // 底部跟弹提示行顶部
-    const float statsH = 78.0f, tagH = 24.0f, gapS = 10.0f, gapT = 12.0f;
-    {
-        const bool labeled = !ch.notes_text.empty();
-        const std::wstring& desc = labeled ? ch.notes_text : ch.description;
-        int max_lines = 2;
-        if (labeled) {
-            const float avail = hintTop - 8.0f - y - (statsH + gapS + tagH + 14.0f);
-            max_lines = std::max(2, std::min(6, (int)std::floor(avail / 19.0f)));
-        }
-        const std::wstring text = labeled ? L"说明：" + desc : desc;
-        const std::vector<std::wstring> lines =
-            wrap_text_cached(c.g, c.family, text, 12.0f, 400, dw, max_lines);
-        for (size_t i = 0; i < lines.size(); ++i)
-            draw_text(c.g, c.family, lines[i], RectF(dx, y + (float)i * 19.0f, dw, 21.0f), 12.0f,
-                      400, pal::inkSecond, 0, false);
-        y += (float)lines.size() * 19.0f;
-    }
-    y += gapT;
 
     // 统计块
+    const float statsH = 78.0f, tagH = 24.0f, gapS = 10.0f, gapT = 12.0f;
     const RectF st(dx, y, dw, statsH);
     round_fill(c.g, st, 12.0f, pal::softBg);
     const float colW = dw / 3.0f;
@@ -432,12 +457,31 @@ void draw_library_detail(Ctx& c, const RectF& card) {
 
     // 标签（最多排满一行；JSON 导入为「导入」+ 自带标签）
     float tagX = dx;
+    bool drew_tag = false;
     for (size_t i = 0; i < ch.tags.size(); ++i) {
+        if (ch.draft && ch.tags[i] == L"草稿") continue;   // 草稿胶囊已在首行显示，避免重复
         const float pw = pill_w(c.g, c.family, ch.tags[i], 11.0f, 500);
         if (tagX + pw > dx + dw) break;
         draw_pill(c.g, c.family, RectF(tagX, y, pw, tagH), ch.tags[i],
                   pal::softBg, pal::inkSecond, 11.0f, 500);
         tagX += pw + 8.0f;
+        drew_tag = true;
+    }
+    if (drew_tag) y += tagH + gapT;
+
+    // 说明 / 简介：移至标签下方；普通谱最多两行，JSON 说明按剩余高度折行（最多 6 行，超出以 … 截断）
+    {
+        const bool labeled = !ch.notes_text.empty();
+        const std::wstring& desc = labeled ? ch.notes_text : ch.description;
+        const float avail = std::max(19.0f, hintTop - 8.0f - y);
+        const int room = std::max(1, (int)std::floor(avail / 19.0f));
+        const int max_lines = labeled ? std::min(6, room) : std::min(2, room);
+        const std::wstring text = labeled ? L"说明：" + desc : desc;
+        const std::vector<std::wstring> lines =
+            wrap_text_cached(c.g, c.family, text, 12.0f, 400, dw, max_lines);
+        for (size_t i = 0; i < lines.size(); ++i)
+            draw_text(c.g, c.family, lines[i], RectF(dx, y + (float)i * 19.0f, dw, 21.0f), 12.0f,
+                      400, pal::inkSecond, 0, false);
     }
 
     // 底部操作区（固定贴底）
@@ -447,12 +491,6 @@ void draw_library_detail(Ctx& c, const RectF& card) {
     icon_button(c, ids::kLibEdit, editR, Icon::Editor, L"进入编辑器", style_primary(), 13.0f);
     const RectF playR(btnX, editR.Y - 10.0f - 40.0f, btnW, 40.0f);
     icon_button(c, ids::kLibPlay, playR, Icon::Play, L"开始跟弹", style_secondary(), 12.5f);
-    const std::wstring play_hint =
-        ch.chart_file.empty()
-            ? std::wstring(L"草稿尚未保存 · 进入编辑器按 Ctrl+S 保存为 .xbgd 后可跟弹")
-            : (L"读取 " + ch.chart_file + L" · 先对齐，按播放键开始 · 难度 / 显示 / 键位在设置页");
-    draw_text(c.g, c.family, play_hint,
-              RectF(dx, playR.Y - 34.0f, dw, 18.0f), 10.5f, 400, pal::inkDim, 1, true);
 }
 
 } // namespace
@@ -628,9 +666,6 @@ void draw_library(Ctx& c, const RectF& a) {
                        sbHov ? pal::accent : pal::borderStrong);
             c.hits.push_back({ids::kLibScroll, RectF(trackX - 7.0f, trackTop, 18.0f, trackH)});
         }
-        draw_text(c.g, c.family, L"滚轮滑动列表 · 双击谱面或按 Enter 进入编辑 · Delete 删除选中谱面",
-                  RectF(rowX + 8.0f, listR.GetBottom() - 28.0f, rowW - 16.0f, 18.0f),
-                  10.5f, 400, pal::inkDim, 0);
     }
 
     draw_library_detail(c, detR);
@@ -755,9 +790,10 @@ void draw_editor_table(Ctx& c, const RectF& card) {
 
     const float rowStart = headY + 36.0f;
     const float rowH = 32.0f;
+    // 时间值输入框固定按 8 个数字的宽度（绘制与点击判定共用，不随窗口 / 列宽拉伸）
+    const float editBoxW8 = text_w(g, c.family, L"00000000", 12.0f, 600) + 18.0f;
     const int maxRows = std::max(1, (int)((card.GetBottom() - 14.0f - rowStart) / rowH));
     const int selRow = std::max(0, std::min(total - 1, c.m.editor_row));
-    const int field = c.m.editor_field;
     int first = std::max(0, c.m.editor_scroll);
     if (first > total - 1) first = std::max(0, total - 1);
 
@@ -831,9 +867,12 @@ void draw_editor_table(Ctx& c, const RectF& card) {
         if (editing) vals[editField] = c.m.editor_edit_buf;
 
         for (int f = 0; f < 3; ++f) {
-            if (!folded && active && field == f && !(f == 2 && gap == -1)) {
-                round_fill(g, cells[f], 6.0f, pal::white);
-                round_stroke(g, cells[f], 6.0f, pal::accent, 1.4f);
+            // 仅明确点中数值格进入行内输入时才显示输入框；点行其它区域只选中事件
+            if (editing && editField == f && !(f == 2 && gap == -1)) {
+                const RectF box(cells[f].X, cells[f].Y, std::min(cells[f].Width, editBoxW8),
+                                cells[f].Height);
+                round_fill(g, box, 6.0f, pal::white);
+                round_stroke(g, box, 6.0f, pal::accent, 1.4f);
             }
             const Color col = (f == 2 && gap < 0) ? pal::danger : ink;
             draw_text(g, c.family, vals[f], texts[f], 12.0f, f == editField ? 600 : 500,
@@ -852,7 +891,9 @@ void draw_editor_table(Ctx& c, const RectF& card) {
         if (!folded) {
             const wchar_t* cell_ids[3] = {ids::kEditorAtPrefix, ids::kEditorHoldPrefix, ids::kEditorGapPrefix};
             for (int f = 0; f < 3; ++f)
-                c.hits.push_back({std::wstring(cell_ids[f]) + std::to_wstring(i), texts[f]});
+                c.hits.push_back({std::wstring(cell_ids[f]) + std::to_wstring(i),
+                                  RectF(cells[f].X, cells[f].Y, std::min(cells[f].Width, editBoxW8),
+                                        cells[f].Height)});
         } else {
             c.hits.push_back({ids::kEditorMultiPrefix + std::to_wstring(i),
                               RectF(colX[4] - 6.0f, rr.Y, ix + iw - colX[4] + 6.0f, rowH)});
@@ -1072,21 +1113,23 @@ void draw_editor_info(Ctx& c, const RectF& card) {
 
     const float ix = card.X + 18.0f;
     const float iw = card.Width - 36.0f;
-    const float gap = 8.0f;
-    const float smallW = 66.0f;
-    const float titleW = std::max(60.0f, iw - smallW * 2.0f - gap * 2.0f);
+    const float gap = 7.0f;
+    const float smallW = 58.0f;
+    const float titleW = std::max(48.0f, iw - smallW * 3.0f - gap * 3.0f);
     const float fy = card.Y + 54.0f;
-    const RectF boxes[3] = {
+    const RectF boxes[4] = {
         RectF(ix, fy, titleW, 32.0f),
         RectF(ix + titleW + gap, fy, smallW, 32.0f),
         RectF(ix + titleW + gap + smallW + gap, fy, smallW, 32.0f),
+        RectF(ix + titleW + gap + smallW + gap + smallW + gap, fy, smallW, 32.0f),
     };
-    const wchar_t* labels[3] = {L"标题", L"BPM", L"步进"};
-    const wchar_t* hit_ids[3] = {ids::kEditorMetaTitle, ids::kEditorMetaBpm, ids::kEditorMetaStep};
-    const int hit_fields[3] = {2, 0, 1};   // 字段编号：标题 2，BPM 0，步进 1
+    const wchar_t* labels[4] = {L"标题", L"BPM", L"步进", L"难度"};
+    const wchar_t* hit_ids[4] = {ids::kEditorMetaTitle, ids::kEditorMetaBpm, ids::kEditorMetaStep,
+                                 ids::kEditorMetaDifficulty};
+    const int hit_fields[4] = {2, 0, 1, 3};   // 字段编号：标题 2，BPM 0，步进 1，难度 3
     // 折叠谱：标题与 BPM 仍可改（BPM 等比缩放整曲快慢）；步进只读，与原 7 键谱保持一致
     const bool metaFolded = c.m.editor_is_folded();
-    std::wstring values[3] = {L"—", L"—", L"—"};
+    std::wstring values[4] = {L"—", L"—", L"—", L"—"};
     if (loaded) {
         values[0] = xg::from_u8(ch.title);
         if (values[0].empty()) values[0] = L"未命名";
@@ -1095,8 +1138,11 @@ void draw_editor_info(Ctx& c, const RectF& card) {
         else swprintf(bbuf, 32, L"%.1f", ch.bpm);
         values[1] = bbuf;
         values[2] = L"1/" + std::to_wstring(ch.step);
+        int diff = ch.difficulty;
+        if (diff < 0 && ed) diff = ed->difficulty;   // 内置 / 未写 difficulty 头的谱面沿用摘要难度
+        values[3] = std::to_wstring(std::max(0, std::min(5, diff)));
     }
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         draw_text(g, c.family, labels[i], RectF(boxes[i].X, fy - 15.0f, boxes[i].Width, 13.0f),
                   10.0f, 500, pal::inkDim, 0);
         round_fill(g, boxes[i], 8.0f, pal::fieldBg);
@@ -1154,6 +1200,14 @@ void draw_editor_info(Ctx& c, const RectF& card) {
         }
     }
 
+    // 第二行：音色（竖笛 / 吉他，随谱面写入 .xbgd 的 instrument:）
+    const float row2Y = fy + 44.0f;
+    draw_text(g, c.family, L"音色", RectF(ix, row2Y - 15.0f, 80.0f, 13.0f), 10.0f, 500,
+              pal::inkDim, 0);
+    const int instSel = (loaded && ch.instrument == xg::Instrument::Guitar) ? 1 : 0;
+    segmented2(c, ids::kEditorMetaInstrumentRecorder, ids::kEditorMetaInstrumentGuitar,
+               RectF(ix, row2Y, iw, 32.0f), L"竖笛", L"吉他", instSel, 11.5f);
+
     std::wstring foot;
     if (loaded) {
         if (ed && !ed->chart_file.empty()) {
@@ -1167,8 +1221,21 @@ void draw_editor_info(Ctx& c, const RectF& card) {
     } else {
         foot = L"从谱面库打开一首谱面，或在谱面选择页点「新建谱面」";
     }
-    draw_text(g, c.family, foot, RectF(ix, fy + 42.0f, iw, 18.0f), 10.5f, 400, pal::inkDim, 0,
+    draw_text(g, c.family, foot, RectF(ix, row2Y + 42.0f, iw, 18.0f), 10.5f, 400, pal::inkDim, 0,
               true);
+}
+
+// 编辑页快捷键提示（显示在页头副标题下方一行）
+std::wstring editor_hint_text(const Ctx& c) {
+    const bool foldedEdit = c.m.editor_is_folded();
+    if (c.m.recording)
+        return L"按键记录中：按 1–7 或 A S D F J K L 录入（结束插入到选中音符之后） · Esc / F2 结束 · Ctrl+Z 撤销";
+    if (foldedEdit)
+        return L"折叠谱只调整显示轨与合并组（节奏 / 原始音级不变） · 点胶囊改显示轨 · 点间隔列及右侧多选 · "
+               L"点行移动选择框并清空多选 · 工具栏合并/拆分 · Ctrl+Z/Y 撤销重做 · Ctrl+S 保存";
+    return L"1–7 / ASDFJKL 插入 · 点数值格输入（Enter 确认 / Esc 取消） · "
+           L"输入框内 +/− 调整 1ms · Del 删除 · Ctrl+Z/Y 撤销重做 · "
+           L"Ctrl+S 保存 · F2 按键记录";
 }
 
 void draw_editor(Ctx& c, const RectF& a) {
@@ -1320,24 +1387,11 @@ void draw_editor(Ctx& c, const RectF& a) {
                2.0f, hovered(c, ids::kEditorSplit) ? pal::accent : pal::borderStrong);
     draw_editor_info(c, RectF(rightR.X, rightR.Y + prevH + kEditorRightGap, rightR.Width, infoH));
 
-    // 底部快捷键提示条 + 谱面下方小字（推荐用外部软件制作 MIDI 后一键导入）
-    const float hintY = a.GetBottom() - 36.0f;
-    const std::wstring hint =
-        c.m.recording
-            ? L"按键记录中：按 1–7 或 A S D F J K L 录入（结束插入到选中音符之后） · Esc / F2 结束 · Ctrl+Z 撤销"
-            : (foldedEdit
-                   ? L"折叠谱只调整显示轨与合并组（节奏 / 原始音级不变） · 点胶囊改显示轨 · 点间隔列及右侧多选 · "
-                     L"点行移动选择框并清空多选 · 工具栏合并/拆分 · Ctrl+Z/Y 撤销重做 · Ctrl+S 保存 · 空格 播放/暂停"
-                   : L"1–7 / ASDFJKL 插入 · ↑↓ 选行 · ←→ 换列 · 点数值格输入（Enter 确认 / Esc 取消） · "
-                     L"+/− 调整（Shift 1ms / Ctrl 100ms） · Del 删除 · Ctrl+Z/Y 撤销重做 · "
-                     L"Ctrl+S 保存 · 空格 播放/暂停 · 拖动进度条定位 · "
-                     L"点 BPM / 步进可直接修改 · Q 量化 · R 还原 · F2 按键记录");
-    draw_text(g, c.family, hint, RectF(a.X + 2.0f, hintY, a.Width - 4.0f, 18.0f),
-              10.5f, 400, pal::inkDim, 0, true);
+    // 底部仅保留小字说明（快捷键提示已移至页头副标题下方）
     const std::wstring midiTip =
         L"相较于软件自带的谱面编辑，我们更推荐您使用其他软件制作 MIDI 文件然后进行一键导入，"
         L"MIDI 文件内需只有 C4 或 C5 其中一个区域的白键才可进行导入。";
-    draw_text(g, c.family, midiTip, RectF(a.X + 2.0f, hintY + 20.0f, a.Width - 4.0f, 16.0f),
+    draw_text(g, c.family, midiTip, RectF(a.X + 2.0f, a.GetBottom() - 16.0f, a.Width - 4.0f, 16.0f),
               10.0f, 400, pal::inkDim, 0, true);
 }
 
@@ -1381,7 +1435,7 @@ void draw_about_box(Ctx& c, float ix, float y, float iw, const std::wstring& hea
     c.hits.push_back({ids::kSetUpdateCard, r});
 }
 
-void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
+float draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
     Graphics& g = c.g;
     const SettingsState& s = c.m.settings;
     setting_row(c, ix, iw, y, 70.0f, L"判定难度",
@@ -1391,7 +1445,7 @@ void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
     y += 70.0f;
 
     const std::wstring winText = (s.judge_mode == 0)
-        ? L"普通档　PERFECT ±45ms　·　GREAT ±85ms　·　GOOD ±135ms　·　长按余量 min(160ms, 40%)"
+        ? L"普通档　PERFECT ±45ms　·　GREAT ±85ms　·　GOOD ±135ms　·　长按余量 min(200ms, 40%)"
         : L"简单档　PERFECT ±90ms　·　GREAT ±160ms　·　GOOD ±240ms　·　长按余量 min(300ms, 55%)";
     round_fill(c.g, RectF(ix, y, iw, 44.0f), 10.0f, pal::accentSoft);
     draw_text(c.g, c.family, winText, RectF(ix + 16.0f, y, iw - 32.0f, 44.0f), 11.5f, 500,
@@ -1521,6 +1575,7 @@ void draw_settings_gameplay(Ctx& c, float ix, float iw, float y) {
     draw_text(c.g, c.family,
               L"改动即时写入 settings.ini，下次「开始跟弹」生效；演奏中只响应「按键绑定」里绑定的按键。",
               RectF(ix, y, iw, 18.0f), 11.0f, 400, pal::inkDim, 0, true);
+    return y + 18.0f;
 }
 
 void draw_archive_row(Ctx& c, float ix, float iw, float y, const std::wstring& name,
@@ -1535,16 +1590,16 @@ void draw_archive_row(Ctx& c, float ix, float iw, float y, const std::wstring& n
               10.5f, 600);
 }
 
-void draw_settings_target(Ctx& c, float ix, float iw, float y) {
+float draw_settings_target(Ctx& c, float ix, float iw, float y) {
     Graphics& g = c.g;
     const SettingsState& s = c.m.settings;
 
-    // ---- 目标窗口列表 ----
+    // ---- 目标窗口（单目标绑定） ----
     draw_text(g, c.family, L"目标窗口", RectF(ix, y, iw - 112.0f, 22.0f), 12.5f, 600,
               pal::ink, 0);
     draw_text(g, c.family,
               s.targets.empty() ? L"未配置（将回退自动识别 UnityWndClass）"
-                                : L"已配置 " + std::to_wstring(s.targets.size()) + L" 个 · exe 精确 → 标题 → 类名",
+                                : L"已绑定 1 个 · 重新选择将替换旧目标",
               RectF(ix, y, iw - 112.0f, 22.0f), 10.5f, 400, pal::inkDim, 2, true);
     button(c, ids::kSetTargetAdd, RectF(ix + iw - 104.0f, y - 6.0f, 104.0f, 32.0f),
            L"选择窗口…", style_secondary(), 11.5f);
@@ -1623,14 +1678,17 @@ void draw_settings_target(Ctx& c, float ix, float iw, float y) {
             std::to_wstring((long long)std::llround(mr.spacing)) + L" · 半径 " +
             std::to_wstring((long long)std::llround(mr.key_r)) + L"（" +
             (mr.by_config ? L"目标命中" : L"自动识别") + L"）";
+        // 与上方灰色提示文字一致：垂直居中于「立即重新对齐」按钮
         draw_text(g, c.family, line,
-                  RectF(ix + 158.0f, y - 8.0f, iw - 158.0f, 30.0f), 11.0f, 500, pal::success, 0, true);
+                  RectF(ix + 158.0f, y - 2.0f, iw - 158.0f, 40.0f), 11.0f, 500, pal::success, 0, true);
+        // 保存为对齐档：放在「立即重新对齐」正下方，按钮尺寸与其一致
         button(c, ids::kSetMeasureSave,
-               RectF(ix + 158.0f, y + 24.0f, 120.0f, 30.0f), L"保存为对齐档", style_primary(), 11.0f);
+               RectF(ix, y + 44.0f, 148.0f, 36.0f), L"保存为对齐档", style_primary(), 12.0f);
     }
+    return y + ((mr.done && mr.ok) ? 92.0f : 56.0f);
 }
 
-void draw_settings_advanced(Ctx& c, float ix, float iw, float y) {
+float draw_settings_advanced(Ctx& c, float ix, float iw, float y) {
     const SettingsState& s = c.m.settings;
     const std::wstring iniPath = c.m.base_dir() + L"\\settings.ini";
     const std::wstring chartDir = c.m.base_dir() + L"\\charts";
@@ -1711,10 +1769,11 @@ void draw_settings_advanced(Ctx& c, float ix, float iw, float y) {
                    L"布谷音盒（BuguBox）v" + studio::kAppVersion + L" · 告知文案 " + studio::kRiskDocHash,
                    L"自动弹奏授权：" + ack + L" · 跟弹层从 settings.ini 读取同一套设置与键位。",
                    L"配置：" + iniPath);
+    return y + 122.0f;
 }
 
 // ---------------------------------------------------------------- 设置：赞助与鸣谢
-void draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
+float draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
     Graphics& g = c.g;
 
     const RectF sponsor(ix, y, iw, 150.0f);
@@ -1752,6 +1811,7 @@ void draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
     draw_text(g, c.family,
               L"在此感谢《布谷小调》的开发者@B站翊小久，以及所有的谱面创作者们",
               RectF(ix + 4.0f, y, iw - 8.0f, 24.0f), 12.5f, 600, pal::ink, 0, true);
+    return y + 24.0f;
 }
 
 // 改键捕获目标显示名：普通绑定项用 binding_name，键组槽位（编码 >= kKeyCaptureHorizBase）用组名
@@ -1770,7 +1830,7 @@ std::wstring key_capture_name(int cap) {
 // 各 1–4 键（默认 F D S A / J K L ;），1K 单轨 1–8 键（默认 F D S A J K L ;）；
 // 折叠谱面下按组内任意键都判定为该轨。点击键块进入捕获态（外壳把下一次
 // WM_KEYDOWN 交给 bind_key / group_bind_key 校验），键块右侧 × 移除，满员后不可再添加。
-void draw_settings_keys(Ctx& c, float ix, float iw, float y) {
+float draw_settings_keys(Ctx& c, float ix, float iw, float y) {
     auto draw_row = [&](int i, float ry) {
         const float rh = 44.0f;
         const bool cap = (c.capturing == i);
@@ -1915,6 +1975,7 @@ void draw_settings_keys(Ctx& c, float ix, float iw, float y) {
     }
     button(c, ids::kSetKeysReset, RectF(ix + iw - 116.0f, y, 116.0f, 32.0f), L"恢复默认按键",
            style_secondary(), 11.5f, 8.0f);
+    return y + 32.0f;
 }
 
 void draw_settings(Ctx& c, const RectF& a) {
@@ -1963,13 +2024,62 @@ void draw_settings(Ctx& c, const RectF& a) {
               pal::inkDim, 0, true);
     divider(c, ix, ix + iw, card.Y + 78.0f);
 
+    // 正文区（裁剪 + 纵向滚动）：小窗口下内容超出卡片时可用滚轮 / 拖动滚动条查看
     const float y0 = card.Y + 90.0f;
+    const float viewTop = card.Y + 86.0f;
+    const float viewBottom = card.GetBottom() - 12.0f;
+    const float viewH = std::max(1.0f, viewBottom - viewTop);
+    const float viewX = card.X + 2.0f;
+    const float viewW = card.Width - 4.0f;
+    float scroll = std::max(0.0f, std::min(c.m.settings_scroll, c.m.settings_scroll_max));
+    if (c.m.settings_scroll_max <= 0.0f) scroll = 0.0f;
+
+    const size_t hitStart = c.hits.size();
+    GraphicsState clipState = g.Save();
+    g.SetClip(RectF(viewX, viewTop, viewW, viewH), CombineModeIntersect);
+    float bottom = y0;
     switch (c.m.settings_tab) {
-    case SettingsTab::Gameplay:   draw_settings_gameplay(c, ix, iw, y0); break;
-    case SettingsTab::Keys:       draw_settings_keys(c, ix, iw, y0); break;
-    case SettingsTab::Sponsor:    draw_settings_sponsor(c, ix, iw, y0); break;
-    case SettingsTab::Target:     draw_settings_target(c, ix, iw, y0); break;
-    case SettingsTab::Advanced:   draw_settings_advanced(c, ix, iw, y0); break;
+    case SettingsTab::Gameplay:   bottom = draw_settings_gameplay(c, ix, iw, y0 - scroll); break;
+    case SettingsTab::Keys:       bottom = draw_settings_keys(c, ix, iw, y0 - scroll); break;
+    case SettingsTab::Sponsor:    bottom = draw_settings_sponsor(c, ix, iw, y0 - scroll); break;
+    case SettingsTab::Target:     bottom = draw_settings_target(c, ix, iw, y0 - scroll); break;
+    case SettingsTab::Advanced:   bottom = draw_settings_advanced(c, ix, iw, y0 - scroll); break;
+    }
+    g.Restore(clipState);
+
+    // 可视区外的控件不保留命中区（否则滚动出屏的按钮仍可被点击到别处）
+    for (size_t i = hitStart; i < c.hits.size();) {
+        RectF& r = c.hits[i].rect;
+        const float x0 = std::max(r.X, viewX);
+        const float y0c = std::max(r.Y, viewTop);
+        const float x1 = std::min(r.X + r.Width, viewX + viewW);
+        const float y1 = std::min(r.Y + r.Height, viewBottom);
+        if (x1 <= x0 + 0.5f || y1 <= y0c + 0.5f) {
+            c.hits.erase(c.hits.begin() + (std::ptrdiff_t)i);
+        } else {
+            r = RectF(x0, y0c, x1 - x0, y1 - y0c);
+            ++i;
+        }
+    }
+
+    const float contentH = std::max(viewH, bottom - y0 + scroll);
+    const float maxScroll = std::max(0.0f, contentH - viewH);
+    c.m.settings_scroll_max = maxScroll;
+    if (c.m.settings_scroll < 0.0f) c.m.settings_scroll = 0.0f;
+    if (c.m.settings_scroll > maxScroll) c.m.settings_scroll = maxScroll;
+
+    // 滚动条：仅内容超出可视区时显示，支持拖动与滚轮；样式与谱面列表滚动条一致
+    if (maxScroll > 0.5f) {
+        const float sbX = card.GetRight() - 14.0f;
+        const float sbTop = viewTop + 2.0f;
+        const float sbH = std::max(1.0f, viewH - 4.0f);
+        round_fill(g, RectF(sbX, sbTop, 4.0f, sbH), 2.0f, pal::softBg);
+        const float thumbH = std::min(sbH, std::max(24.0f, sbH * (viewH / contentH)));
+        const float thumbY = sbTop + (sbH - thumbH) * (scroll / maxScroll);
+        const bool sbHov = hovered(c, ids::kSetScroll);
+        round_fill(g, RectF(sbX, thumbY, 4.0f, thumbH), 2.0f,
+                   sbHov ? pal::accent : pal::borderStrong);
+        c.hits.push_back({ids::kSetScroll, RectF(sbX - 7.0f, sbTop, 18.0f, sbH)});
     }
 }
 
@@ -2407,14 +2517,14 @@ void draw_risk_dialog(Ctx& c) {
     const float sbX = body.GetRight() - 10.0f;
     const float sbTop = body.Y + 4.0f;
     const float sbH = body.Height - 8.0f;
-    round_fill(g, RectF(sbX, sbTop, 6.0f, sbH), 3.0f, pal::border);
+    round_fill(g, RectF(sbX, sbTop, 4.0f, sbH), 2.0f, pal::softBg);
     if (maxScroll > 0.5f) {
         const float totalH = maxScroll + bodyH;
-        const float thumbH = std::max(28.0f, sbH * (bodyH / totalH));
+        const float thumbH = std::min(sbH, std::max(24.0f, sbH * (bodyH / totalH)));
         const float thumbY = sbTop + (sbH - thumbH) * (scroll / maxScroll);
-        round_fill(g, RectF(sbX, thumbY, 6.0f, thumbH), 3.0f,
-                   hovered(c, ids::kRiskScroll) ? pal::accentHover : pal::accent);
-        c.hits.push_back({ids::kRiskScroll, RectF(sbX - 6.0f, sbTop, 18.0f, sbH)});
+        round_fill(g, RectF(sbX, thumbY, 4.0f, thumbH), 2.0f,
+                   hovered(c, ids::kRiskScroll) ? pal::accent : pal::borderStrong);
+        c.hits.push_back({ids::kRiskScroll, RectF(sbX - 7.0f, sbTop, 18.0f, sbH)});
     }
 
     // ---- 底部：条件提示 + 按钮 ----
@@ -2540,7 +2650,7 @@ void draw_shell(Ctx& c) {
             if (c.m.editor_dirty()) st = L"  ·  未保存修改";
             else if (ed->draft) st = L"  ·  草稿";
             else if (!ed->chart_file.empty()) st = L"  ·  " + ed->chart_file;
-            sub = L"正在编辑：" + ed->title + st + L"；1–7 / ASDFJKL 录入、Ctrl+S 保存";
+            sub = L"正在编辑：" + ed->title + st;
         } else {
             sub = L"尚未选择谱面";
         }
@@ -2555,6 +2665,10 @@ void draw_shell(Ctx& c) {
               pal::ink, 0);
     draw_text(g, c.family, sub, RectF(area.X, 57.0f, area.Width - 210.0f, 20.0f), 12.0f, 400,
               pal::inkSecond, 0, true);
+    if (c.m.page == Page::Editor)
+        // 提示行位于状态胶囊下方，可使用整行宽度（不再为右上角胶囊预留 210px）
+        draw_text(g, c.family, editor_hint_text(c), RectF(area.X, 78.0f, area.Width - 4.0f, 16.0f),
+                  10.5f, 400, pal::inkDim, 0, true);
 
     // 右上角状态胶囊
     std::wstring pill = L"charts 目录 · " + std::to_wstring(c.m.charts().size()) + L" 首谱面";
