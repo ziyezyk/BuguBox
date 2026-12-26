@@ -48,6 +48,43 @@ int main() {
               "latest valid target round-trips (exe/title/name)");
     }
 
+    // [1b] 无轨接取三键（左移 / 右移 / 加速）：默认 ← → Shift；保存 / 读回；坏档（重复 / 与动作键冲突）回退默认
+    {
+        SettingsState s;
+        KeyBindings kb;
+        ManualAlign ma;
+        check(kb.brick_get(studio::keys::BrickLeft) == studio::keys::kLeft &&
+                  kb.brick_get(studio::keys::BrickRight) == studio::keys::kRight &&
+                  kb.brick_get(studio::keys::BrickBoost) == studio::keys::kShift,
+              "brick defaults are LEFT / RIGHT / SHIFT");
+        kb.brick_set(studio::keys::BrickBoost, 'V');
+        kb.brick_set(studio::keys::BrickLeft, 'Q');
+        check(studio::save_settings_ini(path, s, kb, ma), "save brick keys");
+        SettingsState r;
+        KeyBindings kb2;
+        ManualAlign ma2;
+        check(studio::load_settings_ini(path, r, kb2, ma2), "load brick keys back");
+        check(kb2.brick_get(studio::keys::BrickLeft) == 'Q' &&
+                  kb2.brick_get(studio::keys::BrickBoost) == 'V' &&
+                  kb2.brick_get(studio::keys::BrickRight) == studio::keys::kRight,
+              "brick keys round-trip through ini");
+
+        // 坏档：brick_right 写成常量键 LEFT（同时与默认左移重复）→ 三键全部回退默认
+        FILE* f = _wfopen(path.c_str(), L"wb");
+        const char* txt = "[keys]\r\nleft=Q\r\nbrick_left=LEFT\r\nbrick_right=LEFT\r\nbrick_boost=SHIFT\r\n";
+        std::fwrite(txt, 1, std::strlen(txt), f);
+        std::fclose(f);
+        SettingsState r2;
+        KeyBindings kb3;
+        ManualAlign ma3;
+        check(studio::load_settings_ini(path, r2, kb3, ma3), "load bad brick keys");
+        check(kb3.brick_get(studio::keys::BrickLeft) == studio::keys::kLeft &&
+                  kb3.brick_get(studio::keys::BrickRight) == studio::keys::kRight &&
+                  kb3.brick_get(studio::keys::BrickBoost) == studio::keys::kShift,
+              "duplicate brick keys fall back to defaults");
+        check(studio::key_bindings_valid(kb3), "bad brick ini still yields valid bindings");
+    }
+
     // [2] 手改坏档：编号跳号 / 半截项 / 非法行，坏项忽略、其余保留、不整文件失败
     {
         FILE* f = _wfopen(path.c_str(), L"wb");

@@ -611,7 +611,7 @@ MidiImport midi_import_bytes(const std::string& bytes) {
     out.notes.reserve(merged.size());
     for (const KeptNote& kn : merged) {
         Note m = kn.note;
-        m.at -= first_us;
+        m.at -= first_us_rounded;
         out.notes.push_back(m);
     }
     // ---- 自动消除相邻重叠（连奏）----

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <utility>
 
@@ -371,6 +372,8 @@ int fold_layout_notes(Note* notes, size_t count, int n) {
     if (!valid_fold_keys(n)) return -1;
     if (count == 0) return 0;
     if (!notes) return -1;   // 非空数组却给了空指针：不能当成功返回 0
+    for (size_t i = 1; i < count; ++i)
+        if (notes[i].at < notes[i - 1].at) return -1;   // 契约：notes 必须已按 at 升序
 
     // 把 7 级原始音谱看作一条按时间排列的单线按键流：同刻和弦（≤15ms）归为一个按键组。
     std::vector<Event> events;
@@ -460,10 +463,155 @@ std::vector<FoldUnit> fold_collect_units(const Note* notes, size_t count) {
         }
         u.lanes.push_back(n.lane);
         u.ats.push_back(n.at);
+        u.views.push_back(note_view(n));
         u.indices.push_back(i);
         u.end = std::max(u.end, n.at + n.hold);
     }
     return out;
+}
+
+namespace {
+
+constexpr double kBrickNormSpeed = 1000.0 / kBrickTraverseSec;   // 盘子一端到另一端约 0.7s（归一化/秒）
+
+struct BrickReflect {
+    double x = 0.0;
+    int dir = 1;
+};
+
+// 从 from 沿 dir 移动 step，越过 [0, 1000] 按边界折返（反射剩余距离）并反向
+BrickReflect brick_reflect(double from, int dir, double step) {
+    double x = from + (double)dir * step;
+    int d = dir;
+    for (int guard = 0; guard < 64; ++guard) {
+        if (x > 1000.0) {
+            x = 2000.0 - x;
+            d = -d;
+        } else if (x < 0.0) {
+            x = -x;
+            d = -d;
+        } else {
+            break;
+        }
+    }
+    if (x < 0.0) x = 0.0;
+    if (x > 1000.0) x = 1000.0;
+    return {x, d};
+}
+
+// Shift 2 倍速可达距离（归一化）：reach(dt) = 2 × v × dt秒
+double brick_reach(int64_t dt_us) {
+    if (dt_us <= 0) return 0.0;
+    return 2.0 * kBrickNormSpeed * (static_cast<double>(dt_us) / 1000000.0);
+}
+
+// 可达夹取：目标夹进 [prev - reach, prev + reach] ∩ [0, 1000]
+double brick_clamp_reach(double raw, double prev, int64_t dt_us) {
+    const double reach = brick_reach(dt_us);
+    const double lo = std::max(0.0, std::min(1000.0, prev - reach));
+    const double hi = std::max(0.0, std::min(1000.0, prev + reach));
+    if (raw < lo) return lo;
+    if (raw > hi) return hi;
+    return raw;
+}
+
+int brick_round_x(double v) {
+    if (v < 0.0) v = 0.0;
+    if (v > 1000.0) v = 1000.0;
+    int r = static_cast<int>(std::llround(v));
+    if (r < 0) r = 0;
+    if (r > 1000) r = 1000;
+    return r;
+}
+
+} // namespace
+
+int brick_auto_layout(Chart& chart) {
+    std::vector<Note>& notes = chart.notes;
+    if (notes.empty()) return 0;
+
+    bool have_prev = false;
+    bool prev_long = false;
+    double prev_x = 0.0;
+    int64_t prev_at = 0, prev_hold = 0;
+    int dir = 1;
+    std::vector<double> group_points;   // 上一组（或当前正在累积的组）的落点：长条按头、尾两点
+    bool have_group = false;
+    int group_notes = 0;                // 当前组已含音符数（含组头；达到上限后下一音强制开新组）
+
+    for (size_t i = 0; i < notes.size(); ++i) {
+        Note& n = notes[i];
+        const int lane = std::max(0, std::min(kLaneCount - 1, n.lane));
+        const bool has_prev_note = (i > 0);
+        const int64_t ioi = has_prev_note ? n.at - notes[i - 1].at : 0;
+        // 分组：首音、IOI > 300ms、或当前组已满上限（kBrickGroupMaxNotes）→ 新组头。
+        // 上限存在的意义：按键频率很高的歌 IOI 极小、步长很小，若不封顶则整首歌都会落进同一组，
+        // 只是一路小步横移撞边折返（左右折返单一形态）；封顶后每满 10 个音符按组头规则
+        // （音级映射落点 + 组头方向）重新定位，形态会随音级/上一组分布变化。
+        const bool head = !has_prev_note || ioi > kBrickGroupIoiUs || group_notes >= kBrickGroupMaxNotes;
+
+        double raw = 0.0;
+        if (head) {
+            // 组头方向：1/2 → 右；6/7 → 左；3/4/5 → 看上一组落点在中线 500 左/右数量，向少侧，相等/无上一组 → 右
+            if (lane <= 1) {
+                dir = 1;
+            } else if (lane >= 5) {
+                dir = -1;
+            } else if (has_prev_note && have_group) {
+                int left = 0, right = 0;
+                for (double px : group_points) {
+                    if (px < 500.0) ++left;
+                    else if (px > 500.0) ++right;
+                }
+                dir = (left < right) ? -1 : 1;
+            } else {
+                dir = 1;
+            }
+            group_points.clear();
+            have_group = true;
+            raw = static_cast<double>(lane) * 1000.0 / 6.0;
+            group_notes = 1;
+        } else {
+            const double step = kBrickNormKeyWidth *
+                                (static_cast<double>(ioi) / static_cast<double>(kBrickStepIoiUs));
+            const BrickReflect r = brick_reflect(prev_x, dir, step);
+            raw = r.x;
+            dir = r.dir;
+            ++group_notes;
+        }
+
+        double xh = raw;
+        if (have_prev) {
+            const int64_t dt = prev_long ? (n.at - (prev_at + prev_hold)) : (n.at - prev_at);
+            xh = brick_clamp_reach(raw, prev_x, dt < 0 ? 0 : dt);
+        }
+        if (xh < 0.0) xh = 0.0;
+        if (xh > 1000.0) xh = 1000.0;
+
+        double xt = xh;
+        if (n.hold > kLongHoldUs) {
+            const double tstep = kBrickNormKeyWidth *
+                                 (static_cast<double>(n.hold) / static_cast<double>(kBrickStepIoiUs));
+            const BrickReflect r = brick_reflect(xh, dir, tstep);
+            xt = brick_clamp_reach(r.x, xh, n.hold);
+            dir = r.dir;                       // 尾部折返后组方向同步反向
+            if (xt < 0.0) xt = 0.0;
+            if (xt > 1000.0) xt = 1000.0;
+            group_points.push_back(xh);
+            group_points.push_back(xt);
+        } else {
+            group_points.push_back(xh);
+        }
+
+        n.x_head = brick_round_x(xh);
+        n.x_tail = (n.hold > kLongHoldUs) ? brick_round_x(xt) : n.x_head;
+        prev_x = (n.hold > kLongHoldUs) ? xt : xh;
+        prev_long = n.hold > kLongHoldUs;
+        prev_at = n.at;
+        prev_hold = n.hold;
+        have_prev = true;
+    }
+    return static_cast<int>(notes.size());
 }
 
 } // namespace xg

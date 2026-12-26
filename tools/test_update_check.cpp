@@ -148,6 +148,10 @@ int main() {
         check(!r.ok, "trailing comma rejected");
         r = evaluate_latest_release_json("{\"x\": tru}", L"0.7.3");
         check(!r.ok, "malformed unknown field rejected");
+        r = evaluate_latest_release_json("{\"x\": trueX}", L"0.7.3");
+        check(!r.ok, "true with trailing word chars rejected");
+        r = evaluate_latest_release_json("{\"tag_name\":\"v0.7.4\",\"draft\":falsey}", L"0.7.3");
+        check(!r.ok, "draft false with trailing word chars rejected");
         r = evaluate_latest_release_json("{\"body\":\"\\uD800\"}", L"0.7.3");
         check(!r.ok, "lone surrogate rejected");
 

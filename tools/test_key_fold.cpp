@@ -299,6 +299,10 @@ int main() {
               "notes=null 且 count>0 返回 -1");
         check(fold_layout_notes(nullptr, 0, 4) == 0,
               "notes=null 且 count=0 返回 0");
+        std::vector<Note> unsorted = make_seq(2, 800000, 50000);
+        unsorted[0].at = 900000;
+        check(fold_layout_notes(unsorted.data(), unsorted.size(), 4) == -1,
+              "未按 at 升序返回 -1");
     }
 
     std::printf("\n[6] 编辑期转换：fold_convert_chart 只写 view + 谱头\n");
@@ -341,6 +345,21 @@ int main() {
               "组内原始音级序列");
         check(u.ats[0] == 0 && u.ats[1] == 200000 && u.end == 300000, "组内时刻与结束");
         check(u.indices.size() == 2 && u.indices[0] == 0 && u.indices[1] == 1, "成员下标");
+        check(u.views.size() == 2 && u.views[0] == 0 && u.views[1] == 0,
+              "成员显示轨（折叠谱取 view，供布谷快跑长条内小圆行位）");
+        // 糖葫芦小圆的颜色与编号取成员原始音级 lanes（0/1），不取折叠显示轨 views（同为 0）
+        check(u.lanes.size() == 2 && u.lanes[0] == 0 && u.lanes[1] == 1,
+              "成员原始音级（供糖葫芦小圆颜色与编号）");
+    }
+    {
+        // 普通 7 键谱（view=-1）：成员显示轨回退为各自原始音级，供合并长条内小音符上色/编号
+        Note a = note(5, 0, 100000);       a.merge_group = 1;
+        Note b = note(1, 200000, 100000);  b.merge_group = 1;
+        std::vector<Note> ns{a, b};
+        const std::vector<FoldUnit> units = fold_collect_units(ns.data(), ns.size());
+        check(units.size() == 2 && !units[1].empty() && units[1].view == 5, "普通谱合并组收集");
+        check(units[1].views.size() == 2 && units[1].views[0] == 5 && units[1].views[1] == 1,
+              "普通谱成员显示轨回退原始音级");
     }
     {
         // 防御：异常大的 merge_group 不按 id 分配内存，超界成员按未合并处理
@@ -404,6 +423,81 @@ int main() {
         ParseResult po = chart_parse(old, o);
         check(po.ok && o.fold_keys == 7, "老谱默认普通谱", po.msg);
         check(o.notes[0].view == -1 && o.notes[0].merge_group == -1, "老谱 view/group 默认 -1");
+    }
+
+    std::printf("\n[9] 无轨接取横向坐标自动生成\n");
+    {
+        // 间隔 250ms（≤300ms 同组，步长 = 180 × 250/500 = 90）连续阶梯，每组上限 10 个音符：
+        // 前 10 音同组：0, 90, …, 810；第 11 音组已满 → 另起新组：音级 5（lane 4）→ 4×1000/6 = 667，
+        // 上一组落点左 6（0..450）/ 右 4（540..810）→ 向少侧（右，+1）；之后组内继续 +90 → 757, 847, 937。
+        Chart c;
+        c.play_brick = true;
+        c.event_mode = true;
+        const int lanes14[14] = {0, 0, 4, 4, 5, 5, 4, 0, 0, 4, 4, 5, 5, 4};
+        for (int i = 0; i < 14; ++i) c.notes.push_back(note(lanes14[i], (int64_t)i * 250000, 200000));
+        check(brick_auto_layout(c) == 14, "brick: layout returns note count");
+        const int expect[14] = {0, 90, 180, 270, 360, 450, 540, 630, 720, 810,
+                                667, 757, 847, 937};
+        bool all_ok = true;
+        std::string got;
+        for (int i = 0; i < 14; ++i) {
+            if (i) got += ",";
+            got += std::to_string(c.notes[(size_t)i].x_head);
+            if (c.notes[(size_t)i].x_head != expect[i]) all_ok = false;
+            if (c.notes[(size_t)i].x_tail != c.notes[(size_t)i].x_head) all_ok = false;
+        }
+        check(all_ok, "brick: 250ms ladder + group cap 10", got);
+
+        // 组内折返仍生效（组内未到 10 个上限）：音级 2 → 167 向右，间隔 300ms 步长 108：
+        // 167, 275, …, 923；第 9 音 923 + 108 = 1031 越界折返 → 2000 − 1031 = 969。
+        Chart r;
+        r.play_brick = true;
+        for (int i = 0; i < 9; ++i) r.notes.push_back(note(1, (int64_t)i * 300000, 200000));
+        brick_auto_layout(r);
+        const int expect_r[9] = {167, 275, 383, 491, 599, 707, 815, 923, 969};
+        bool r_ok = true;
+        std::string got_r;
+        for (int i = 0; i < 9; ++i) {
+            if (i) got_r += ",";
+            got_r += std::to_string(r.notes[(size_t)i].x_head);
+            if (r.notes[(size_t)i].x_head != expect_r[i]) r_ok = false;
+        }
+        check(r_ok, "brick: reflect still works within group limit", got_r);
+
+        // 分组阈值 >300ms：正好 300ms 仍留组（步长 180×300/500 = 108）；>300ms 开新组按组头映射重定位
+        Chart d;
+        d.play_brick = true;
+        d.notes.push_back(note(6, 0, 200000));          // 组头 7 → 1000，向左
+        d.notes.push_back(note(6, 300000, 200000));     // 同组（=300ms）→ 1000-108 = 892
+        d.notes.push_back(note(0, 1000000, 200000));    // 新组头（间隔 700ms）1 → 0
+        brick_auto_layout(d);
+        check(d.notes[0].x_head == 1000 && d.notes[1].x_head == 892 && d.notes[2].x_head == 0,
+              "brick: 300ms stays in group, >300ms opens new group");
+
+        // 长条尾部按 hold 步进；x 始终夹在 0..1000
+        Chart e;
+        e.play_brick = true;
+        e.notes.push_back(note(0, 0, 1000000));         // 组头 1 → 0；尾步长 180×2=360
+        e.notes.push_back(note(0, 1000000 + 500000, 200000));   // 新组头（间隔 1.5s）→ 0
+        brick_auto_layout(e);
+        check(e.notes[0].x_head == 0 && e.notes[0].x_tail == 360,
+              "brick: long note tail steps by hold");
+        check(e.notes[1].x_head == 0, "brick: x clamped to 0..1000");
+        for (const Note& n : e.notes)
+            check(n.x_head >= 0 && n.x_head <= 1000 && n.x_tail >= 0 && n.x_tail <= 1000,
+                  "brick: x in range");
+
+        // 移动键按住态：注入造成的按下态不算玩家按住；物理按住与正常兜底仍生效
+        check(!brick_move_key_down(false, true, true),
+              "brick: injected key (moving key = A/D) does not move plate");
+        check(brick_move_key_down(true, true, true),
+              "brick: physical hold still moves plate while key is also injected");
+        check(brick_move_key_down(false, false, true),
+              "brick: async fallback still works for non-injected key");
+        check(brick_move_key_down(true, false, false),
+              "brick: hook hold works without async state");
+        check(!brick_move_key_down(false, false, false),
+              "brick: released key does not move plate");
     }
 
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);

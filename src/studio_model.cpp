@@ -23,6 +23,10 @@ const wchar_t* const kFoldedEditDenied =
     L"折叠谱只调整显示轨与合并组；改节奏、增删音符请先「还原普通谱」或到 7 键原谱编辑";
 const wchar_t* const kFoldedStepReadonly =
     L"折叠谱的步进为只读（保持与原谱一致）；标题与 BPM 仍可修改";
+const wchar_t* const kBrickEditDenied =
+    L"无轨接取谱只调整横向坐标 x；改节奏、增删音符请到原 7 键谱编辑";
+const wchar_t* const kBrickStepReadonly =
+    L"无轨接取谱的节奏为只读（保持与原谱一致）；横向坐标 x 可直接修改";
 
 std::wstring lower_w(std::wstring s) {
     return xg::w_lower(std::move(s));
@@ -130,7 +134,8 @@ bool chart_is_imported(const xg::Chart& c) {
     return false;
 }
 
-// 事件表显示行：普通谱一行=一个音符；折叠谱里同一 merge_group 的音符压缩为一行。
+// 事件表显示行：折叠谱同一 merge_group 的音符压缩为一行「合N」；普通 7 键谱不允许合并，
+// 每个音符独立一行（历史文件里残留的 merge_group 在解析时已清除）。
 // 合并行放在组内首音的位置，起始=首音 at，按下=末音结束−首音起始（至少 1us），
 // 间隔等派生值由调用方按相邻显示行计算。
 std::vector<StudioModel::EditorViewRow> build_editor_rows(const xg::Chart& c) {
@@ -143,13 +148,15 @@ std::vector<StudioModel::EditorViewRow> build_editor_rows(const xg::Chart& c) {
             const xg::Note& nt = c.notes[i];
             StudioModel::EditorViewRow r;
             r.note = r.last_note = (int)i;
+            r.lane = nt.lane;
+            r.view = nt.lane;   // 普通 7 键谱的显示轨即音级
+            r.at = nt.at;
             r.group = -1;
             r.members = 1;
-            r.lane = nt.lane;
-            r.view = xg::note_view(nt);
-            r.at = nt.at;
             r.hold = nt.hold;
             r.end = nt.at + nt.hold;
+            r.x_head = nt.x_head;   // 无轨接取谱行内 x 头 / x 尾（其余谱面为 -1）
+            r.x_tail = nt.x_tail;
             rows.push_back(r);
         }
         return rows;
@@ -161,7 +168,7 @@ std::vector<StudioModel::EditorViewRow> build_editor_rows(const xg::Chart& c) {
         StudioModel::EditorViewRow r;
         r.note = r.last_note = (int)i;
         r.lane = nt.lane;
-        r.view = xg::note_view(nt);
+        r.view = folded ? xg::note_view(nt) : nt.lane;   // 普通 7 键谱的显示轨即音级
         r.at = nt.at;
         if (!xg::note_merged(nt)) {
             r.group = -1;
@@ -191,18 +198,27 @@ std::vector<StudioModel::EditorViewRow> build_editor_rows(const xg::Chart& c) {
     return rows;
 }
 
-// 去掉标题/文件名末尾已有的 "-Nk" 折叠后缀（N=1..6，k 不区分大小写），避免重复叠加。
+// 去掉标题/文件名末尾已有的新/旧命名后缀，避免重复转换叠加：
+//   "-无轨接取" / "-布谷快跑"（现行命名），"-1k砖块" / "-2k横向" / "-Nk横向" / "-Nk"（旧版命名）。
 std::wstring strip_fold_suffix(const std::wstring& s) {
-    // 横向2K 后缀带「横向」：先剥 "-Nk横向"，再剥普通 "-Nk"
-    for (int n = 1; n <= 6; ++n) {
-        const std::wstring sufh = L"-" + std::to_wstring(n) + L"k横向";
-        if (s.size() > sufh.size() && lower_w(s.substr(s.size() - sufh.size())) == sufh)
-            return s.substr(0, s.size() - sufh.size());
-    }
-    for (int n = 1; n <= 6; ++n) {
-        const std::wstring suf = L"-" + std::to_wstring(n) + L"k";
+    auto strip_if = [&s](const std::wstring& suf) -> std::wstring {
         if (s.size() > suf.size() && lower_w(s.substr(s.size() - suf.size())) == suf)
             return s.substr(0, s.size() - suf.size());
+        return std::wstring();
+    };
+    for (const std::wstring& suf : {std::wstring(L"-无轨接取"), std::wstring(L"-布谷快跑"),
+                                    std::wstring(L"-1k砖块"), std::wstring(L"-2k横向")}) {
+        const std::wstring r = strip_if(suf);
+        if (!r.empty()) return r;
+    }
+    // 旧版横向 2 键后缀 "-Nk横向" 带「横向」：先剥它，再剥普通 "-Nk"
+    for (int n = 1; n <= 6; ++n) {
+        const std::wstring r = strip_if(L"-" + std::to_wstring(n) + L"k横向");
+        if (!r.empty()) return r;
+    }
+    for (int n = 1; n <= 6; ++n) {
+        const std::wstring r = strip_if(L"-" + std::to_wstring(n) + L"k");
+        if (!r.empty()) return r;
     }
     return s;
 }
@@ -212,14 +228,51 @@ bool is_folded_summary(const ChartSummary& c) {
     return c.fold_keys >= 1 && c.fold_keys < xg::kLaneCount;
 }
 
-// 折叠谱统一标注来源与标签：横向2K 单独命名，其余仍按键数。
+// 是否为无轨接取摘要（play: brick）。
+bool is_brick_summary(const ChartSummary& c) {
+    return c.play_brick;
+}
+
+// 「多键折叠库」大分类同时收录折叠谱与无轨接取谱。
+bool in_fold_library_summary(const ChartSummary& c) {
+    return is_folded_summary(c) || is_brick_summary(c);
+}
+
+// 折叠库类型筛选是否命中：0=全部；1..6=该键数（不含布谷快跑）；7=布谷快跑（2 键横移谱）；8=无轨接取。
+bool fold_type_matches_summary(int t, const ChartSummary& c) {
+    if (t == 0) return true;
+    if (t == 8) return c.play_brick;
+    if (c.play_brick) return false;
+    if (t == 7) return c.fold_keys == 2 && c.fold_horizontal;
+    // 布谷快跑虽为 2 键折叠，但只归「布谷快跑」分类，不并入 2 键集合
+    if (c.fold_keys == 2 && c.fold_horizontal) return false;
+    return c.fold_keys == t;
+}
+bool fold_type_matches_chart(int t, const xg::Chart& c) {
+    if (t == 0) return true;
+    if (t == 8) return c.play_brick;
+    if (c.play_brick) return false;
+    if (t == 7) return c.fold_keys == 2 && c.fold_horizontal;
+    if (c.fold_keys == 2 && c.fold_horizontal) return false;
+    return c.fold_keys == t;
+}
+
+// 无轨接取统一标注来源与标签（列表 / 详情显示「无轨接取」）。
+void apply_brick_meta(ChartSummary& s) {
+    if (!s.play_brick) return;
+    s.source = L"更多玩法 · 无轨接取";
+    s.description = L"由原谱转换的无轨接取谱面：玩家移动底部盘子接住下落的音符，软件自动按原音级发键。";
+    s.tags = {L"无轨接取"};
+}
+
+// 折叠谱统一标注来源与标签：布谷快跑单独命名，其余仍按键数。
 void apply_fold_meta(ChartSummary& s) {
     if (!(s.fold_keys >= 1 && s.fold_keys < 7)) return;
     if (s.fold_keys == 2 && s.fold_horizontal) {
-        s.source = L"多键折叠 · 横向2K";
-        s.description = L"由原谱转换的横向 2 键折叠谱（左侧两键竖排、音符横向滚动）；"
+        s.source = L"多键折叠 · 布谷快跑";
+        s.description = L"由原谱转换的布谷快跑谱（2 键横移折叠：左侧两键竖排、音符横向滚动）；"
                         L"显示轨与原始音级分离，可在编辑页继续改轨 / 合并长按。";
-        s.tags = {L"折叠", L"横向2K"};
+        s.tags = {L"折叠", L"布谷快跑"};
         return;
     }
     s.source = L"多键折叠 · " + std::to_wstring(s.fold_keys) + L" 键";
@@ -255,16 +308,23 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
     const std::wstring stem = file_stem(rel_path);   // 校验 .xbgd 后再去后缀，非 .xbgd 走去扩展名兜底
 
     std::wstring title = xg::from_u8(c.title);
-    // 横向2K 显示标题统一带「横向」：旧版转换出的 "-2k" 谱面也按此展示
-    if (c.fold_keys == 2 && c.fold_horizontal &&
-        (title.size() < 2 || title.compare(title.size() - 2, 2, L"横向") != 0))
-        title += L"横向";
+    // 布谷快跑显示标题统一以「-布谷快跑」结尾：旧版转换出的 "-2k横向" / "-2k" 标题也按新名称展示
+    if (c.fold_keys == 2 && c.fold_horizontal) {
+        const std::wstring suffix = L"-布谷快跑";
+        const bool has = title.size() > suffix.size() &&
+                         lower_w(title.substr(title.size() - suffix.size())) == suffix;
+        if (!has) {
+            const std::wstring base = strip_fold_suffix(title);
+            title = (base.empty() ? title : base) + suffix;
+        }
+    }
     s.chart_file = rel_path;
     s.title = title.empty() ? std::wstring(L"未命名") : title;
     s.bpm = (int)std::lround(c.bpm);
     s.note_count = (int)c.notes.size();
     s.fold_keys = c.fold_keys;
     s.fold_horizontal = (c.fold_keys == 2 && c.fold_horizontal);
+    s.play_brick = c.play_brick;
     s.duration_sec = (int)std::ceil(
         static_cast<double>(xg::effective_lead_us(c) + c.end_us()) / 1000000.0);
     if (s.duration_sec < 1 && !c.notes.empty()) s.duration_sec = 1;
@@ -365,7 +425,7 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
          6, L"儿歌"},
     };
     const BuiltinMeta* bm = nullptr;
-    if (!builtin_id.empty() && !(s.fold_keys >= 1 && s.fold_keys < 7)) {
+    if (!builtin_id.empty() && !(s.fold_keys >= 1 && s.fold_keys < 7) && !c.play_brick) {
         for (const BuiltinMeta& b : kBuiltinMeta)
             if (builtin_id == b.id) { bm = &b; break; }
     }
@@ -419,8 +479,9 @@ ChartSummary summary_from_chart(const std::wstring& rel_path, const xg::Chart& c
     else if (xg::w_lower(s.instrument) == L"guitar") s.instrument.clear();
     // 难度：头部 difficulty:（含编辑页保存的显式 0）优先于旧 JSON 注释 # 难度：
     if (c.difficulty >= 0 && c.difficulty <= 5) s.difficulty = c.difficulty;
-    // 折叠谱统一标注来源与标签，方便在「多键折叠库」筛选里识别。
+    // 折叠谱 / 无轨接取统一标注来源与标签，方便在「多键折叠库」筛选里识别。
     apply_fold_meta(s);
+    apply_brick_meta(s);
     return s;
 }
 
@@ -597,11 +658,14 @@ void StudioModel::clear_library() {
     record_notes = record_held = record_elapsed_ms = 0;
     preview_playing = false;
     preview_pos = 0.0;
-    preview_zoom = 1.0;
+    preview_zoom = 2.0;
+    preview_x_drag_cancel();
+    preview_track_drag_cancel();
     preview_panel_ratio = 0.74;
     fold_panel_visible = false;
     fold_panel_keys = 4;
     fold_panel_horiz = false;
+    fold_panel_brick = false;
     quantize_panel_visible = false;
     quantize_grid = 8;
     quantize_strength = 100;
@@ -715,6 +779,7 @@ void StudioModel::go(Page p) {
     if (p != Page::Settings) {
         speed_input_cancel();
         settings_keys_detail = false;
+        settings_more_keys_detail = false;
         settings_scroll = 0.0f;
         settings_scroll_max = 0.0f;
     }
@@ -741,7 +806,9 @@ void StudioModel::clear_editor_session() {
     record_notes = record_held = record_elapsed_ms = 0;
     preview_playing = false;
     preview_pos = 0.0;
-    preview_zoom = 1.0;
+    preview_zoom = 2.0;
+    preview_x_drag_cancel();
+    preview_track_drag_cancel();
     undo_.clear();
     redo_.clear();
     imported_raw_.clear();
@@ -758,21 +825,25 @@ void StudioModel::save_import_snapshot() {
 }
 
 // ---- 轨道预览缩放（判定线固定底部，谱面从上往下落） ----
+namespace {
+constexpr double kPreviewZooms[] = {1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 18.0, 20.0};
+constexpr double kPreviewZoomMax = 20.0;
+constexpr double kPreviewZoomDefault = 2.0;   // 默认倍率，也是「适应」回到的倍率
+}  // namespace
+
 void StudioModel::preview_zoom_in() {
-    static const double kZooms[] = {1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0};
-    for (double z : kZooms) {
+    for (double z : kPreviewZooms) {
         if (z > preview_zoom + 1e-6) {
             preview_zoom = z;
             return;
         }
     }
-    preview_zoom = 16.0;
+    preview_zoom = kPreviewZoomMax;
 }
 
 void StudioModel::preview_zoom_out() {
-    static const double kZooms[] = {1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0};
     double prev = 1.0;
-    for (double z : kZooms) {
+    for (double z : kPreviewZooms) {
         if (z >= preview_zoom - 1e-6) break;
         prev = z;
     }
@@ -780,7 +851,7 @@ void StudioModel::preview_zoom_out() {
 }
 
 void StudioModel::preview_zoom_fit() {
-    preview_zoom = 1.0;
+    preview_zoom = kPreviewZoomDefault;
 }
 
 void StudioModel::preview_scroll_win(double delta_win) {
@@ -826,9 +897,9 @@ bool StudioModel::open_editor(int chart_index) {
     // 折叠谱只归「多键折叠库」：从其它入口（--start-chart 等）打开时同步筛选，
     // 保证返回曲库后它仍在列表里；从折叠库打开普通谱则切回「全部」。
     // 类型筛选与谱面键数不一致时复位为「全部」，避免返回曲库后看不到刚打开的谱面。
-    if (is_folded_summary(sm)) {
+    if (in_fold_library_summary(sm)) {
         filter_ = Filter::Folded;
-        if (fold_type_ != 0 && fold_type_ != sm.fold_keys) fold_type_ = 0;
+        if (fold_type_ != 0 && !fold_type_matches_summary(fold_type_, sm)) fold_type_ = 0;
     } else {
         if (filter_ == Filter::Folded) filter_ = Filter::All;
         fold_type_ = 0;
@@ -889,7 +960,7 @@ void StudioModel::set_filter(Filter f) {
 
 void StudioModel::set_fold_type(int n) {
     if (n < 0) n = 0;
-    if (n > 6) n = 6;
+    if (n > 8) n = 8;   // 1..6 键数 / 7 = 布谷快跑 / 8 = 无轨接取
     fold_type_ = n;
     library_scroll = 0.0;
     rebuild_visible();
@@ -905,11 +976,11 @@ namespace {
 // q_lower 为已小写的查询串（空 = 不按关键词过滤）；标题/来源/描述逐字符忽略大小写匹配，不再反复拷贝小写串。
 bool matches_chart(const ChartSummary& c, Filter f, int fold_type, const std::wstring& q_lower,
                    bool has_query) {
-    // 「全部」排除折叠谱（折叠谱只在「多键折叠库」）；「收藏」列出所有已收藏谱面（含折叠谱）。
-    const bool folded = is_folded_summary(c);
+    // 「全部」排除折叠谱与无轨接取（它们只在「多键折叠库」）；「收藏」列出所有已收藏谱面（含折叠谱 / 无轨接取）。
+    const bool folded = in_fold_library_summary(c);
     if (f == Filter::Folded) {
         if (!folded) return false;
-        if (fold_type != 0 && c.fold_keys != fold_type) return false;   // 按折叠键数分类
+        if (!fold_type_matches_summary(fold_type, c)) return false;   // 按键数 / 布谷快跑 / 无轨接取分类
     } else if (f == Filter::Favorite) {
         if (!c.favorite) return false;                                  // 收藏页列出已收藏的普通谱与折叠谱
     } else {
@@ -1023,15 +1094,23 @@ void StudioModel::apply_edit(const EditorEdit& e, bool forward) {
     case EditorEdit::SetDifficulty:
         editor_chart_.difficulty = forward ? e.difficulty_after : e.difficulty_before;
         break;
+    case EditorEdit::SetX:
+        if (e.idx < notes.size()) {
+            notes[e.idx].x_head = forward ? e.x_head_after : e.x_head_before;
+            notes[e.idx].x_tail = forward ? e.x_tail_after : e.x_tail_before;
+        }
+        break;
     case EditorEdit::Load: {
-        const bool was_folded = editor_is_folded();
+        const bool was_in_fold = editor_is_folded() || editor_is_brick();
         editor_chart_ = forward ? e.after : e.before;
-        if (editor_is_folded() != was_folded) {
-            // 折叠谱 ↔ 普通谱（还原普通谱 / 撤销重做）：曲库筛选与折叠状态同步归位，
+        const bool now_in_fold = editor_is_folded() || editor_is_brick();
+        if (now_in_fold != was_in_fold) {
+            // 折叠谱 / 无轨接取 ↔ 普通谱：曲库筛选与折叠状态同步归位，
             // 避免还原后仍停在折叠库，或撤销回折叠态却留在「全部」。
-            if (editor_is_folded()) {
+            if (now_in_fold) {
                 filter_ = Filter::Folded;
-                if (fold_type_ != 0 && fold_type_ != editor_chart_.fold_keys) fold_type_ = 0;
+                if (fold_type_ != 0 && !fold_type_matches_chart(fold_type_, editor_chart_))
+                    fold_type_ = 0;
             } else {
                 filter_ = Filter::All;
                 fold_type_ = 0;
@@ -1063,7 +1142,6 @@ int StudioModel::editor_view_row_of_note(int note_idx) const {
     const int n = (int)editor_chart_.notes.size();
     if (note_idx < 0 || note_idx >= n) return -1;
     const auto rows = editor_view_rows();
-    if (!editor_is_folded()) return note_idx < (int)rows.size() ? note_idx : -1;
     const int g = editor_chart_.notes[(size_t)note_idx].merge_group;
     for (int r = 0; r < (int)rows.size(); ++r) {
         if (rows[(size_t)r].note == note_idx) return r;
@@ -1173,6 +1251,7 @@ void StudioModel::editor_reveal_row(int row, int rows_visible) {
 
 std::wstring StudioModel::editor_toggle_select(int row) {
     if (!editor_loaded_) return L"请先打开谱面";
+    if (!editor_is_folded()) return L"普通 7 键谱为单选，仅折叠谱支持多选合并";
     const int nr = (int)editor_view_rows().size();
     if (nr <= 0) return L"谱面还没有音符";
     if (row < 0 || row >= nr) return L"没有选中的音符";
@@ -1221,6 +1300,7 @@ void StudioModel::editor_scroll_by(int delta_rows, int rows_visible) {
 std::wstring StudioModel::editor_insert_lane(int lane, int rows_visible) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded()) return kFoldedEditDenied;
+    if (editor_is_brick()) return kBrickEditDenied;
     if (lane < 0 || lane >= xg::kLaneCount) return std::wstring();
     xg::Note n;
     n.lane = lane;
@@ -1262,6 +1342,7 @@ std::wstring StudioModel::editor_insert_lane(int lane, int rows_visible) {
 std::wstring StudioModel::editor_delete(int rows_visible) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded()) return kFoldedEditDenied;
+    if (editor_is_brick()) return kBrickEditDenied;
     const auto rows = editor_view_rows();
     if (rows.empty()) return L"没有可删除的音符";
     const int cur = std::max(0, std::min((int)rows.size() - 1, editor_row));
@@ -1283,6 +1364,7 @@ std::wstring StudioModel::editor_delete(int rows_visible) {
 std::wstring StudioModel::editor_set_value_us(int row, int field, int64_t us, int rows_visible) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded()) return kFoldedEditDenied;
+    if (editor_is_brick()) return kBrickEditDenied;
     const auto rows = editor_view_rows();
     if (rows.empty()) return L"没有可调整的音符";
     const int ridx = std::max(0, std::min((int)rows.size() - 1, row));
@@ -1371,15 +1453,192 @@ std::wstring StudioModel::editor_set_value_ms(int row, int field, int64_t ms, in
     return editor_set_value_us(row, field, ms * 1000, rows_visible);
 }
 
+std::wstring StudioModel::editor_set_x_value(int row, int which, int x, int rows_visible) {
+    if (!editor_loaded_) return std::wstring();
+    if (!editor_is_brick()) return L"当前不是无轨接取谱";
+    const auto rows = editor_view_rows();
+    if (rows.empty()) return L"谱面还没有音符";
+    const int ridx = std::max(0, std::min((int)rows.size() - 1, row));
+    const size_t i = (size_t)rows[(size_t)ridx].note;
+    if (i >= editor_chart_.notes.size()) return L"没有选中的音符";
+    const xg::Note& note = editor_chart_.notes[i];
+    const bool longNote = note.hold > xg::kLongHoldUs;
+    if (which != 0 && which != 1) return std::wstring();
+    if (which == 1 && !longNote) return L"短音只有单点 x（x头即 x尾）";
+    if (x < 0) x = 0;
+    if (x > 1000) x = 1000;
+    const int oldH = note.x_head, oldT = note.x_tail;
+    int newH = oldH, newT = oldT;
+    if (which == 0) {
+        newH = x;
+        if (!longNote) newT = x;
+    } else {
+        newT = x;
+    }
+    if (newH == oldH && newT == oldT) return L"x 已到边界";
+    EditorEdit e;
+    e.kind = EditorEdit::SetX;
+    e.idx = i;
+    e.x_head_before = oldH;
+    e.x_tail_before = oldT;
+    e.x_head_after = newH;
+    e.x_tail_after = newT;
+    commit_edit(e);
+    editor_ensure_visible(rows_visible);
+    std::wstring msg = std::wstring(which == 0 ? L"x头 " : L"x尾 ") + std::to_wstring(ridx + 1) +
+                       L" → " + std::to_wstring(which == 0 ? newH : newT);
+    if (which == 1 && newT == 0) msg += L"（已到边界）";
+    return msg;
+}
+
+std::wstring StudioModel::editor_set_x(int row, int which, int x, int rows_visible) {
+    return editor_set_x_value(row, which, x, rows_visible);
+}
+
+// ---- 无轨接取轨道预览：选中音符横向拖动 ----
+// 拖动中只更新 preview_x_drag_head/tail（预览绘制覆盖用），不改 editor_chart_，
+// 所以左侧事件表数值保持原值；松手 commit 才写回（整条音符同步平移，长音头尾相对形状不变）。
+bool StudioModel::preview_x_drag_begin(int note_idx) {
+    if (!editor_loaded_ || !editor_is_brick()) return false;
+    if (note_idx < 0 || note_idx >= (int)editor_chart_.notes.size()) return false;
+    const int row = editor_view_row_of_note(note_idx);
+    if (row < 0 || !editor_is_selected(row)) return false;
+    const xg::Note& n = editor_chart_.notes[(size_t)note_idx];
+    int h = n.x_head < 0 ? (n.x_tail < 0 ? 500 : (int)n.x_tail) : (int)n.x_head;
+    const bool longNote = n.hold > xg::kLongHoldUs;
+    int t = longNote ? (n.x_tail < 0 ? h : (int)n.x_tail) : h;
+    h = std::max(0, std::min(1000, h));
+    t = std::max(0, std::min(1000, t));
+    preview_x_drag = true;
+    preview_x_drag_note = note_idx;
+    preview_x_drag_head = preview_x_drag_head0 = h;
+    preview_x_drag_tail = preview_x_drag_tail0 = t;
+    return true;
+}
+
+void StudioModel::preview_x_drag_set(double delta) {
+    if (!preview_x_drag) return;
+    // 头尾整体平移，夹到 0..1000（长条不压缩、不出界）
+    const double lo = -(double)std::min(preview_x_drag_head0, preview_x_drag_tail0);
+    const double hi = 1000.0 - (double)std::max(preview_x_drag_head0, preview_x_drag_tail0);
+    delta = std::max(lo, std::min(hi, delta));
+    preview_x_drag_head = (double)preview_x_drag_head0 + delta;
+    preview_x_drag_tail = (double)preview_x_drag_tail0 + delta;
+}
+
+void StudioModel::preview_x_drag_cancel() {
+    preview_x_drag = false;
+    preview_x_drag_note = -1;
+    preview_x_drag_head = preview_x_drag_tail = 0.0;
+    preview_x_drag_head0 = preview_x_drag_tail0 = 0;
+}
+
+std::wstring StudioModel::preview_x_drag_commit(int rows_visible) {
+    if (!preview_x_drag) return std::wstring();
+    const int ni = preview_x_drag_note;
+    const int oh = preview_x_drag_head0, ot = preview_x_drag_tail0;
+    const int nh = std::max(0, std::min(1000, (int)std::llround(preview_x_drag_head)));
+    const int nt = std::max(0, std::min(1000, (int)std::llround(preview_x_drag_tail)));
+    preview_x_drag_cancel();
+    if (ni < 0 || ni >= (int)editor_chart_.notes.size()) return std::wstring();
+    if (nh == oh && nt == ot) return std::wstring();   // 未移动（纯点击）：不产生编辑记录
+    const xg::Note& note = editor_chart_.notes[(size_t)ni];
+    const bool longNote = note.hold > xg::kLongHoldUs;
+    EditorEdit e;
+    e.kind = EditorEdit::SetX;
+    e.idx = ni;
+    e.x_head_before = note.x_head;
+    e.x_tail_before = note.x_tail;
+    e.x_head_after = nh;
+    e.x_tail_after = longNote ? nt : nh;
+    commit_edit(e);
+    editor_ensure_visible(rows_visible);
+    if (!longNote) return L"x " + std::to_wstring(oh) + L" → " + std::to_wstring(nh);
+    return L"x头 " + std::to_wstring(oh) + L" → " + std::to_wstring(nh) +
+           L" / x尾 " + std::to_wstring(ot) + L" → " + std::to_wstring(longNote ? nt : nh);
+}
+
+// ---- 普通谱 / 折叠谱轨道预览：选中音符横向拖动改轨道 ----
+// 拖动中只更新 preview_track_drag_col（预览绘制覆盖用），不改 editor_chart_，
+// 所以左侧事件表保持原值；松手 commit 才写回（普通谱改 lane；折叠谱改 view，合并组整组）。
+bool StudioModel::preview_track_drag_begin(int note_idx) {
+    if (!editor_loaded_ || editor_is_brick()) return false;
+    if (note_idx < 0 || note_idx >= (int)editor_chart_.notes.size()) return false;
+    const int row = editor_view_row_of_note(note_idx);
+    if (row < 0 || !editor_preview_selected(row)) return false;
+    const bool folded = editor_is_folded();
+    const int cols = folded ? std::max(1, std::min(6, editor_fold_keys())) : 7;
+    const xg::Note& n = editor_chart_.notes[(size_t)note_idx];
+    int cur = folded ? xg::note_view(n) : n.lane;
+    cur = std::max(0, std::min(cols - 1, cur));
+    preview_track_drag = true;
+    preview_track_drag_note = note_idx;
+    preview_track_drag_col = preview_track_drag_col0 = cur;
+    preview_track_drag_cols = cols;
+    preview_track_drag_view = folded;
+    return true;
+}
+
+void StudioModel::preview_track_drag_set_col(int col) {
+    if (!preview_track_drag) return;
+    preview_track_drag_col = std::max(0, std::min(preview_track_drag_cols - 1, col));
+}
+
+void StudioModel::preview_track_drag_cancel() {
+    preview_track_drag = false;
+    preview_track_drag_note = -1;
+    preview_track_drag_col = preview_track_drag_col0 = 0;
+    preview_track_drag_cols = 7;
+    preview_track_drag_view = false;
+}
+
+std::wstring StudioModel::preview_track_drag_commit(int rows_visible) {
+    if (!preview_track_drag) return std::wstring();
+    const int ni = preview_track_drag_note;
+    const int oldc = preview_track_drag_col0;
+    const int newc = preview_track_drag_col;
+    const bool isView = preview_track_drag_view;
+    preview_track_drag_cancel();
+    if (ni < 0 || ni >= (int)editor_chart_.notes.size()) return std::wstring();
+    if (newc == oldc) return std::wstring();   // 未换轨（纯点击）：不产生编辑记录
+    if (isView != editor_is_folded()) return std::wstring();   // 途中谱面状态已变，放弃
+    const xg::Chart before = editor_chart_;
+    xg::Chart after = before;
+    if (isView) {
+        if (newc < 0 || newc >= editor_fold_keys()) return std::wstring();
+        const int g = after.notes[(size_t)ni].merge_group;
+        if (g >= 0) {
+            for (xg::Note& n : after.notes)
+                if (n.merge_group == g) n.view = newc;
+        } else {
+            after.notes[(size_t)ni].view = newc;
+        }
+    } else {
+        const int lane = std::max(0, std::min(6, newc));
+        after.notes[(size_t)ni].lane = lane;
+        after.notes[(size_t)ni].view = -1;   // 普通谱没有独立显示轨，清掉可能残留的旧 view
+    }
+    EditorEdit e;
+    e.kind = EditorEdit::Load;
+    e.before = before;
+    e.after = after;
+    commit_edit(e);
+    editor_ensure_visible(rows_visible);
+    if (isView) return L"显示轨已改为 " + std::to_wstring(newc + 1) + L"（原始音级不变）";
+    return L"键位已改为 " + std::to_wstring(newc + 1) + L"（" + lane_key_w(newc) + L"）";
+}
+
 // ---- 多键折叠（编辑期）：所有批量改动用整谱 Load edit 包装，可撤销 ----
 std::wstring StudioModel::editor_convert_fold(int n, bool horizontal) {
     if (!editor_loaded_) return L"请先打开谱面";
+    if (editor_is_brick()) return L"无轨接取谱不能再转换为折叠谱；请对原 7 键谱转换";
     if (!xg::valid_fold_keys(n) || n >= 7) return L"折叠键数需在 1..6 之间";
-    if (horizontal && n != 2) return L"横向2K 仅支持 2 键";
+    if (horizontal && n != 2) return L"布谷快跑仅支持 2 键";
     if (editor_chart_.notes.empty()) return L"谱面还没有音符";
 
     // 复制一份再转换：原谱（内存谱面 + 磁盘文件 + 曲库条目）完全不动。
     xg::Chart fold = editor_chart_;
+    fold.play_brick = false;
     // 折叠副本不是随包内置谱：去掉 builtin 标识，避免副本被当成内置曲目
     fold.meta_extra.erase(
         std::remove_if(fold.meta_extra.begin(), fold.meta_extra.end(),
@@ -1391,9 +1650,9 @@ std::wstring StudioModel::editor_convert_fold(int n, bool horizontal) {
     fold.fold_horizontal = horizontal && n == 2;
 
     // 新谱命名「原谱面名-Nk」：标题与文件名都加后缀，避免重复转换叠加；
-    // 横向2K 用「-2k横向」与普通 2 键折叠谱区分。
+    // 布谷快跑用「-布谷快跑」与普通 2 键折叠谱区分。
     const std::wstring suffix = (horizontal && n == 2)
-        ? std::wstring(L"-2k横向")
+        ? std::wstring(L"-布谷快跑")
         : (L"-" + std::to_wstring(n) + L"k");
     const std::wstring oldTitle = xg::from_u8(fold.title);
     fold.title = xg::to_u8(strip_fold_suffix(oldTitle) + suffix);
@@ -1425,7 +1684,7 @@ std::wstring StudioModel::editor_convert_fold(int n, bool horizontal) {
     editing_ = newIndex;
     selected_ = newIndex;
     filter_ = Filter::Folded;   // 折叠谱归「多键折叠库」：转换后切到折叠库，返回时仍可见
-    if (fold_type_ != 0 && fold_type_ != fold.fold_keys) fold_type_ = 0;
+    if (fold_type_ != 0 && !fold_type_matches_chart(fold_type_, fold)) fold_type_ = 0;
     editor_chart_ = fold;
     invalidate_editor_rows();
     editor_path_ = abs;
@@ -1437,6 +1696,77 @@ std::wstring StudioModel::editor_convert_fold(int n, bool horizontal) {
 
     return L"已复制为「" + xg::from_u8(fold.title) + L"」并保存（" + rel +
            L"）；原谱未改动，正在编辑副本（收藏与评分不随副本继承）";
+}
+
+std::wstring StudioModel::editor_convert_brick() {
+    if (!editor_loaded_) return L"请先打开谱面";
+    if (editor_chart_.play_brick) return L"当前已是无轨接取谱";
+    if (editor_chart_.notes.empty()) return L"谱面还没有音符";
+
+    // 复制一份再转换：原谱（内存谱面 + 磁盘文件 + 曲库条目）完全不动。
+    xg::Chart b = editor_chart_;
+    // 副本不是随包内置谱
+    b.meta_extra.erase(
+        std::remove_if(b.meta_extra.begin(), b.meta_extra.end(),
+                       [](const std::string& l) {
+                           return xg::u8_lower(xg::u8_trim(l)).rfind("builtin:", 0) == 0;
+                       }),
+        b.meta_extra.end());
+    // 独立玩法：去除折叠字段与显示轨 / 合并组，保留原始音级、节奏与时长
+    b.fold_keys = 7;
+    b.fold_horizontal = false;
+    for (xg::Note& n : b.notes) {
+        n.view = -1;
+        n.merge_group = -1;
+        n.x_head = -1;
+        n.x_tail = -1;
+    }
+    b.play_brick = true;
+    b.event_mode = true;
+    xg::brick_auto_layout(b);
+
+    // 新谱命名「原谱面名-无轨接取」：标题与文件名都加后缀，避免重复转换叠加。
+    const std::wstring suffix = L"-无轨接取";
+    const std::wstring oldTitle = xg::from_u8(b.title);
+    const std::wstring stripped = strip_fold_suffix(oldTitle);
+    b.title = xg::to_u8(stripped + suffix);
+
+    std::wstring stem = editor_path_.empty()
+        ? sanitize_stem(stripped)
+        : strip_fold_suffix(file_stem(editor_path_));
+    if (stem.empty()) stem = L"未命名";
+    const std::wstring base = stem + suffix;
+    std::wstring rel = L"charts\\" + base + L".xbgd";
+    int serial = 2;
+    while (rel_exists(base_dir_, rel)) {
+        rel = L"charts\\" + base + L"-" + std::to_wstring(serial) + L".xbgd";
+        ++serial;
+    }
+    const std::wstring abs = base_dir_ + L"\\" + rel;
+
+    ensure_charts_dir(base_dir_);
+    const std::string text = xg::chart_serialize(b);
+    if (!xg::file_write_all(abs, text)) return L"写入无轨接取谱副本失败：" + rel;
+
+    ChartSummary brick_summary = summary_from_chart(rel, b);
+    brick_summary.id = unique_chart_id(charts_, brick_summary.id);
+    charts_.push_back(brick_summary);
+    const int newIndex = (int)charts_.size() - 1;
+    editing_ = newIndex;
+    selected_ = newIndex;
+    filter_ = Filter::Folded;   // 归「多键折叠库」
+    if (fold_type_ != 0 && !fold_type_matches_chart(fold_type_, b)) fold_type_ = 0;
+    editor_chart_ = b;
+    invalidate_editor_rows();
+    editor_path_ = abs;
+    editor_loaded_ = true;
+    editor_dirty_ = false;
+    clear_editor_session();
+    rebuild_visible();
+    page = Page::Editor;
+
+    return L"已复制为「" + xg::from_u8(b.title) + L"」并保存（" + rel +
+           L"）；原谱未改动，已自动生成横向坐标，正在编辑副本（收藏与评分不随副本继承）";
 }
 
 std::wstring StudioModel::editor_unfold() {
@@ -1491,7 +1821,7 @@ std::wstring StudioModel::editor_cycle_view(int row) {
 
 StudioModel::FoldOpState StudioModel::editor_fold_op_state() const {
     FoldOpState st;
-    if (!editor_loaded_ || !editor_is_folded()) return st;
+    if (!editor_loaded_ || editor_is_brick() || !editor_is_folded()) return st;
     const auto& rows = editor_view_rows();
     if (rows.empty()) return st;
     std::vector<int> sel;
@@ -1522,25 +1852,30 @@ std::wstring StudioModel::editor_cycle_lane(int row) {
     if (!editor_loaded_) return L"请先打开谱面";
     if (editor_is_folded())
         return L"折叠谱原始键位固定，不能改键位；请用「改显示轨」或先「还原普通谱」";
+    if (editor_is_brick()) return L"无轨接取谱的原始音级固定，不能改音级";
     const auto rows = editor_view_rows();
     if (row < 0 || row >= (int)rows.size()) return L"没有选中的音符";
     const size_t i = (size_t)rows[(size_t)row].note;
     const xg::Chart before = editor_chart_;
     xg::Chart after = before;
-    after.notes[i].lane = (after.notes[i].lane + 1) % 7;
+    const int lane = (before.notes[i].lane + 1) % 7;
+    after.notes[i].lane = lane;
+    after.notes[i].view = -1;   // 普通谱显示轨=音级，清掉可能残留的旧 view
     EditorEdit e;
     e.kind = EditorEdit::Load;
     e.before = before;
     e.after = after;
     commit_edit(e);
-    const int lane = after.notes[i].lane;
     return L"键位已改为 " + std::to_wstring(lane + 1) + L"（" + lane_key_w(lane) + L"）";
 }
 
-// 合并选中行（未全为合并行时）：严格要求同一显示轨且行号连续；合并后压缩成一行「合N」。
+// 合并选中行（仅折叠谱；普通 7 键谱不允许合并长按）：严格要求同一显示轨且行号连续；
+// 合并后压缩成一行「合N」。
 // 选中里已有合并单元时连同其整组音符一起并入新组（合N + 单音 → 更大的合N）。
 std::wstring StudioModel::editor_merge_selected(int rows_visible) {
-    if (!editor_loaded_ || !editor_is_folded()) return L"当前不是折叠谱";
+    if (!editor_loaded_) return L"请先打开谱面";
+    if (editor_is_brick()) return L"无轨接取谱不支持合并长按";
+    if (!editor_is_folded()) return L"普通 7 键谱不支持合并长按；请先转换为折叠谱";
     const auto rows = editor_view_rows();
     if (rows.empty()) return L"谱面还没有音符";
     std::vector<int> sel;
@@ -1548,9 +1883,11 @@ std::wstring StudioModel::editor_merge_selected(int rows_visible) {
         if (r >= 0 && r < (int)rows.size()) sel.push_back(r);
     std::sort(sel.begin(), sel.end());
     sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
-    if (sel.size() < 2) return L"请先在「间隔 ms」列及其右侧区域点选至少两个连续且同一显示轨的胶囊";
+    if (sel.size() < 2)
+        return L"请先在「间隔 ms」列及其右侧区域点选至少两个连续且同一显示轨的胶囊";
     for (size_t k = 1; k < sel.size(); ++k) {
-        if (sel[k] != sel[k - 1] + 1 || rows[(size_t)sel[k]].view != rows[(size_t)sel[0]].view)
+        if (sel[k] != sel[k - 1] + 1 ||
+            rows[(size_t)sel[k]].view != rows[(size_t)sel[0]].view)
             return L"所选胶囊不一致：只能合并同一显示轨上的连续行";
     }
 
@@ -1591,6 +1928,7 @@ std::wstring StudioModel::editor_merge_selected(int rows_visible) {
 // 拆分选中的「合N」行：组内全部音符恢复独立行，选中集合回到拆分后的各行。
 std::wstring StudioModel::editor_unmerge_selected(int rows_visible) {
     if (!editor_loaded_) return L"请先打开谱面";
+    if (!editor_is_folded()) return L"普通 7 键谱不支持合并长按";
     const auto rows = editor_view_rows();
     if (rows.empty()) return L"谱面还没有音符";
     std::vector<int> groups;
@@ -1635,6 +1973,31 @@ std::wstring StudioModel::editor_adjust(int delta_ms, int rows_visible) {
     if (editor_is_folded()) return kFoldedEditDenied;
     const auto rows = editor_view_rows();
     if (rows.empty()) return L"没有可调整的音符";
+    // 无轨接取：+/− 同样调整打开中的 x 输入框（x头 / x尾），步进 10 / 次；节奏列仍拒绝
+    if (editor_is_brick()) {
+        if (editor_field < 3) return kBrickEditDenied;
+        const int ridx = std::max(0, std::min((int)rows.size() - 1, editor_row));
+        const size_t ni = (size_t)rows[(size_t)ridx].note;
+        if (ni >= editor_chart_.notes.size()) return std::wstring();
+        const xg::Note& nt = editor_chart_.notes[ni];
+        int cur = (editor_field == 4) ? nt.x_tail : nt.x_head;
+        // 输入框打开且用户已改写数字时，以框内数值为基准调整（与普通谱一致）
+        if (editor_edit_active && !editor_edit_fresh && !editor_edit_buf.empty())
+            cur = (int)_wtoi64(editor_edit_buf.c_str());
+        const int step = delta_ms * 10;   // x 归一化步进 10 / 次（± 键）
+        const std::wstring msg =
+            editor_set_x_value(ridx, editor_field == 4 ? 1 : 0, cur + step, rows_visible);
+        if (editor_edit_active) {
+            const auto nr = editor_view_rows();
+            if (ridx >= 0 && ridx < (int)nr.size() &&
+                nr[(size_t)ridx].note < (int)editor_chart_.notes.size()) {
+                const xg::Note& nt2 = editor_chart_.notes[(size_t)nr[(size_t)ridx].note];
+                editor_edit_buf = std::to_wstring(editor_field == 4 ? nt2.x_tail : nt2.x_head);
+                editor_edit_fresh = true;
+            }
+        }
+        return msg;
+    }
     const int ridx = std::max(0, std::min((int)rows.size() - 1, editor_row));
     if (rows[(size_t)ridx].group >= 0) return L"合并单元请先「拆分单元」再调整时值";
     const EditorViewRow& vr = rows[(size_t)ridx];
@@ -1675,6 +2038,16 @@ std::wstring StudioModel::editor_input_begin(int row, int field, int rows_visibl
         editor_edit_active = false;
         return kFoldedEditDenied;
     }
+    const bool brick = editor_is_brick();
+    // 无轨接取：起始 / 按下 / 间隔锁定只读，只允许行内输入 x头(3) / x尾(4)
+    if (brick && field < 3) {
+        editor_edit_active = false;
+        return kBrickEditDenied;
+    }
+    if (!brick && field >= 3) {
+        editor_edit_active = false;
+        return std::wstring();
+    }
     const auto rows = editor_view_rows();
     if (rows.empty()) return L"没有可编辑的音符";
     const int ridx = std::max(0, std::min((int)rows.size() - 1, row));
@@ -1684,10 +2057,29 @@ std::wstring StudioModel::editor_input_begin(int row, int field, int rows_visibl
     }
     editor_row = ridx;
     editor_selected.assign(1, ridx);
-    editor_field = std::max(0, std::min(2, field));
+    editor_field = brick ? field : std::max(0, std::min(2, field));
     editor_ensure_visible(rows_visible);
     preview_seek_to_row(ridx);
     const EditorViewRow& vr = rows[(size_t)ridx];
+    if (brick) {
+        const size_t ni = (size_t)vr.note;
+        if (ni >= editor_chart_.notes.size()) {
+            editor_edit_active = false;
+            return std::wstring();
+        }
+        const xg::Note& nt = editor_chart_.notes[ni];
+        if (editor_field == 4 && !(nt.hold > xg::kLongHoldUs)) {
+            editor_edit_active = false;
+            return L"短音只有单点 x（x头即 x尾）";
+        }
+        const int cur = editor_field == 4 ? nt.x_tail : nt.x_head;
+        wchar_t buf[32] = {};
+        swprintf(buf, 32, L"%d", cur < 0 ? 0 : cur);
+        editor_edit_buf = buf;
+        editor_edit_active = true;
+        editor_edit_fresh = true;
+        return std::wstring();
+    }
     int64_t us = 0;
     if (editor_field == 0) us = vr.at;
     else if (editor_field == 1) us = vr.hold;
@@ -1712,7 +2104,8 @@ void StudioModel::editor_input_digit(wchar_t ch) {
         editor_edit_buf.clear();
         editor_edit_fresh = false;
     }
-    if (editor_edit_buf.size() < 7) editor_edit_buf.push_back(ch);
+    const size_t maxLen = editor_field >= 3 ? 4u : 7u;   // x 为 0..1000 最多 4 位
+    if (editor_edit_buf.size() < maxLen) editor_edit_buf.push_back(ch);
 }
 
 void StudioModel::editor_input_backspace() {
@@ -1738,7 +2131,13 @@ std::wstring StudioModel::editor_input_commit(int rows_visible) {
     const int row = editor_row, field = editor_field;
     editor_input_cancel();
     if (untouched || buf.empty()) return std::wstring();     // 空输入 / 未改 = 放弃本次编辑
+    if (field >= 3) return editor_set_x_value(row, field - 3, (int)_wtoi64(buf.c_str()), rows_visible);
     return editor_set_value_ms(row, field, _wtoi64(buf.c_str()), rows_visible);
+}
+
+// 无轨接取谱的行内 x 输入入口（外壳点击 x 格时调用：field 3 = x头，4 = x尾）
+std::wstring StudioModel::editor_input_begin_x(int row, int which, int rows_visible) {
+    return editor_input_begin(row, which == 1 ? 4 : 3, rows_visible);
 }
 
 // ---------------------------------------------------------------- 谱面信息卡：BPM / 步进
@@ -1758,6 +2157,7 @@ std::wstring meta_number_text(double v) {
 std::wstring StudioModel::meta_input_begin(int field) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded() && field == 1) return kFoldedStepReadonly;
+    if (editor_is_brick() && (field == 0 || field == 1)) return kBrickStepReadonly;
     editor_edit_active = false;
     editor_edit_buf.clear();
     meta_edit_field = (field == 1) ? 1 : (field == 2 ? 2 : (field == 3 ? 3 : 0));
@@ -2178,6 +2578,7 @@ std::wstring StudioModel::editor_set_meta(double bpm, int step, int rows_visible
     if (!(bpm >= 20.0 && bpm <= 400.0)) return L"BPM 需在 20..400 之间（未改动）";
     if (step != 4 && step != 8 && step != 16 && step != 32)
         return L"步进只能是 4 / 8 / 16 / 32（未改动）";
+    if (editor_is_brick()) return kBrickStepReadonly;
     if (editor_is_folded() && step != editor_chart_.step) return kFoldedStepReadonly;
     if (bpm == editor_chart_.bpm && step == editor_chart_.step)
         return L"BPM 与步进没有变化";
@@ -2229,6 +2630,7 @@ std::wstring StudioModel::editor_apply_recording(const std::vector<xg::Note>& no
                                                  int rows_visible) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded()) return kFoldedEditDenied;
+    if (editor_is_brick()) return kBrickEditDenied;
     if (notes.empty()) return L"没有录到按键，谱面保持不变";
 
     // 插入锚点：当前选中的那一个音节（显示行）之后；空谱从 0 开始。
@@ -2301,6 +2703,7 @@ std::wstring StudioModel::editor_apply_recording(const std::vector<xg::Note>& no
 std::wstring StudioModel::editor_clear_all(int rows_visible) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded()) return kFoldedEditDenied;
+    if (editor_is_brick()) return kBrickEditDenied;
     if (editor_chart_.notes.empty()) return L"谱面没有音符可清空";
     EditorEdit e;
     e.kind = EditorEdit::Load;
@@ -2346,6 +2749,7 @@ std::wstring StudioModel::editor_redo(int rows_visible) {
 std::wstring StudioModel::editor_quantize(int rows_visible) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded()) return kFoldedEditDenied;
+    if (editor_is_brick()) return kBrickEditDenied;
     if (editor_chart_.multi_tempo)
         return L"多段变速谱的 BPM 只记录首段，不能按单一网格量化";
     if (editor_chart_.notes.empty()) return L"还没有音符可吸附";
@@ -2367,6 +2771,7 @@ std::wstring StudioModel::editor_quantize(int rows_visible) {
 std::wstring StudioModel::editor_quantize_ex(int grid, int strength, int rows_visible) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded()) return kFoldedEditDenied;
+    if (editor_is_brick()) return kBrickEditDenied;
     if (editor_chart_.multi_tempo)
         return L"多段变速谱的 BPM 只记录首段，不能按单一网格量化";
     if (editor_chart_.notes.empty()) return L"还没有音符可量化";
@@ -2417,6 +2822,7 @@ std::wstring StudioModel::editor_quantize_ex(int grid, int strength, int rows_vi
 std::wstring StudioModel::editor_restore_raw(int rows_visible) {
     if (!editor_loaded_) return std::wstring();
     if (editor_is_folded()) return kFoldedEditDenied;
+    if (editor_is_brick()) return kBrickEditDenied;
     if (!has_raw_) return L"没有可还原的原始导入数据";
     xg::Chart tmp = editor_chart_;
     tmp.notes = imported_raw_;
@@ -2488,7 +2894,7 @@ bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
 
     // 同步曲库摘要
     const bool was_draft = sm.draft;
-    const bool was_folded = is_folded_summary(sm);
+    const bool was_special = is_folded_summary(sm) || is_brick_summary(sm);
     sm.title = xg::from_u8(editor_chart_.title);
     sm.bpm = (int)std::lround(editor_chart_.bpm);
     if (editor_chart_.instrument == xg::Instrument::Guitar) sm.instrument = L"guitar";
@@ -2497,19 +2903,25 @@ bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
         sm.difficulty = editor_chart_.difficulty;
     sm.fold_keys = editor_chart_.fold_keys;
     sm.fold_horizontal = (editor_chart_.fold_keys == 2 && editor_chart_.fold_horizontal);
+    sm.play_brick = editor_chart_.play_brick;
     sm.note_count = (int)editor_chart_.notes.size();
     sm.duration_sec = (int)std::ceil(static_cast<double>(
         xg::effective_lead_us(editor_chart_) + editor_chart_.end_us()) / 1000000.0);
     if (sm.duration_sec < 1) sm.duration_sec = 1;
     sm.chart_file = rel;
     sm.preview_notes = preview_notes_from(editor_chart_);
-    // 折叠状态随保存同步：折叠谱只归「多键折叠库」，拆回普通谱后归回「全部」。
+    // 折叠 / 无轨接取状态随保存同步：归「多键折叠库」，拆回普通谱后归回「全部」。
     const bool now_folded = is_folded_summary(sm);
-    if (now_folded) {
+    const bool now_special = is_brick_summary(sm) || now_folded;
+    if (is_brick_summary(sm)) {
+        apply_brick_meta(sm);
+        sm.accent = accent_for_title(sm.title);
+        if (fold_type_ != 0 && !fold_type_matches_summary(fold_type_, sm)) fold_type_ = 0;
+    } else if (now_folded) {
         apply_fold_meta(sm);
         sm.accent = accent_for_title(sm.title);
-        if (fold_type_ != 0 && fold_type_ != sm.fold_keys) fold_type_ = 0;
-    } else if (was_folded) {
+        if (fold_type_ != 0 && !fold_type_matches_summary(fold_type_, sm)) fold_type_ = 0;
+    } else if (was_special) {
         sm.source = L"本地谱面 · charts 目录";
         sm.description = L"来自 charts 目录的本地谱面，可在编辑页继续打磨；保存后自动更新音符数与时长。";
         sm.tags = {L"本地"};
@@ -2520,7 +2932,7 @@ bool StudioModel::editor_save(std::wstring* msg, std::wstring* err) {
     if (was_draft) {
         sm.draft = false;
         sm.id = unique_chart_id(charts_, file_stem(rel), editing_);
-        if (!now_folded) {
+        if (!now_special) {
             sm.source = L"本地谱面 · charts 目录";
             sm.description = L"来自 charts 目录的本地谱面，可在编辑页继续打磨；保存后自动更新音符数与时长。";
             sm.tags = {L"本地"};
@@ -2558,10 +2970,10 @@ bool StudioModel::editor_reload() {
     editor_dirty_ = false;
     clear_editor_session();
     if (chart_is_imported(editor_chart_)) save_import_snapshot();   // 与 open_editor 一致：重载后仍可 R 还原
-    // 放弃未保存修改回到磁盘版本：曲库筛选按磁盘谱面的折叠状态重新对齐（与 open_editor 一致）
-    if (is_folded_summary(sm)) {
+    // 放弃未保存修改回到磁盘版本：曲库筛选按磁盘谱面的折叠 / 无轨接取状态重新对齐（与 open_editor 一致）
+    if (in_fold_library_summary(sm)) {
         filter_ = Filter::Folded;
-        if (fold_type_ != 0 && fold_type_ != sm.fold_keys) fold_type_ = 0;
+        if (fold_type_ != 0 && !fold_type_matches_summary(fold_type_, sm)) fold_type_ = 0;
     } else if (filter_ == Filter::Folded) {
         filter_ = Filter::All;
         fold_type_ = 0;
@@ -2777,10 +3189,10 @@ ImportOutcome StudioModel::import_chart_file(const std::wstring& abs_path) {
             if (lower_w(charts_[i].chart_file) == lower_w(rel)) { idx = i; break; }
     }
     if (idx < 0) return fail(L"无法导入谱面", L"谱面无法入库：" + rel, L"");
-    // 导入的折叠谱自动切到「多键折叠库」，普通谱切回「全部」，导入完即可看到并选中。
-    if (is_folded_summary(charts_[idx])) {
+    // 导入的折叠谱 / 无轨接取谱自动切到「多键折叠库」，普通谱切回「全部」，导入完即可看到并选中。
+    if (in_fold_library_summary(charts_[idx])) {
         filter_ = Filter::Folded;
-        if (fold_type_ != 0 && fold_type_ != charts_[idx].fold_keys) fold_type_ = 0;
+        if (fold_type_ != 0 && !fold_type_matches_summary(fold_type_, charts_[idx])) fold_type_ = 0;
     } else {
         filter_ = Filter::All;
         fold_type_ = 0;
@@ -2822,6 +3234,13 @@ bool StudioModel::bind_key(int idx, int vk, std::wstring* err) {
     }
     // 动作键（播放/暂停、重新对齐、手动对齐、退出）不能占用键组（2K F/J 轨与 1K）里的键；
     // 7 个轨道键与键组重叠是允许的（折叠谱只按显示轨判定）。
+    // 无轨接取键不得与 7 轨演奏键或动作键重叠（动作键不可抢占；轨道键与无轨键同按会歧义）
+    for (int b = 0; b < keys::BrickKeyCount; ++b) {
+        if (keys.brick_get(b) == vk) {
+            if (err) *err = L"「" + key_label(vk) + L"」已用于「" + brick_binding_name(b) + L"」";
+            return false;
+        }
+    }
     if (idx >= keys::LaneCount) {
         const int hg = group_find_key(keys, vk);
         if (hg >= 0) {
@@ -2830,6 +3249,29 @@ bool StudioModel::bind_key(int idx, int vk, std::wstring* err) {
         }
     }
     keys.set(idx, vk);
+    return true;
+}
+
+bool StudioModel::brick_bind_key(int which, int vk, std::wstring* err) {
+    if (which < 0 || which >= keys::BrickKeyCount) return false;
+    if (!key_supported_brick(vk)) {
+        if (err) *err = L"该键不支持改绑（支持 A–Z、0–9、空格、方向键、F1–F12、Shift 与符号键 ; = , - . / ` [ \\ ] '）";
+        return false;
+    }
+    if (keys.brick_get(which) == vk) return true;
+    for (int b = 0; b < keys::BrickKeyCount; ++b) {
+        if (b != which && keys.brick_get(b) == vk) {
+            if (err) *err = L"「" + key_label(vk) + L"」已绑定给「" + brick_binding_name(b) + L"」";
+            return false;
+        }
+    }
+    for (int i = 0; i < keys::Count; ++i) {
+        if (keys.get(i) == vk) {
+            if (err) *err = L"「" + key_label(vk) + L"」已绑定给「" + binding_name(i) + L"」";
+            return false;
+        }
+    }
+    keys.brick_set(which, vk);
     return true;
 }
 
@@ -2876,6 +3318,7 @@ bool StudioModel::group_bind_key(int group, int slot, int vk, std::wstring* err)
             return false;
         }
     }
+    // 无轨接取键组互不重复即可，不与 1K/2K 键组冲突（不同玩法各自生效）
     keys.group_set(group, appending ? n : slot, vk);
     return true;
 }
@@ -2904,6 +3347,7 @@ int KeyBindings::get(int idx) const {
     if (idx >= 0 && idx < keys::LaneCount) return lane[idx];
     switch (idx) {
     case keys::PlayPause:   return play_pause;
+    case keys::Restart:     return restart;
     case keys::Realign:     return realign;
     case keys::ManualAlign: return manual_align;
     case keys::Exit:        return exit;
@@ -2914,9 +3358,25 @@ int KeyBindings::get(int idx) const {
 void KeyBindings::set(int idx, int vk) {
     if (idx >= 0 && idx < keys::LaneCount) lane[idx] = vk;
     else if (idx == keys::PlayPause) play_pause = vk;
+    else if (idx == keys::Restart) restart = vk;
     else if (idx == keys::Realign) realign = vk;
     else if (idx == keys::ManualAlign) manual_align = vk;
     else if (idx == keys::Exit) exit = vk;
+}
+
+int KeyBindings::brick_get(int which) const {
+    return (which >= 0 && which < keys::BrickKeyCount) ? brick[which] : 0;
+}
+
+void KeyBindings::brick_set(int which, int vk) {
+    if (which >= 0 && which < keys::BrickKeyCount) brick[which] = vk;
+}
+
+int normalize_key_vk(int vk) {
+    if (vk == 0xA0 || vk == 0xA1) return keys::kShift;   // VK_LSHIFT / VK_RSHIFT
+    if (vk == 0xA2 || vk == 0xA3) return 0x11;           // VK_LCONTROL / VK_RCONTROL
+    if (vk == 0xA4 || vk == 0xA5) return 0x12;           // VK_LMENU / VK_RMENU
+    return vk;
 }
 
 namespace {
@@ -2960,10 +3420,17 @@ bool key_supported(int vk) {
     return false;
 }
 
+// 无轨接取三键额外允许 Shift（按住加速）；Shift 不属于动作键 / 键组可改绑范围
+// （动作键与键组按物理 vk 精确匹配，Shift 的左右键码不同，绑了也收不到）。
+bool key_supported_brick(int vk) {
+    return vk == keys::kShift || key_supported(vk);
+}
+
 std::wstring key_token(int vk) {
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'))
         return std::wstring(1, (wchar_t)vk);
     if (vk == keys::kSpace) return L"SPACE";
+    if (vk == keys::kShift) return L"SHIFT";
     if (const PunctKeyDef* p = find_punct_vk(vk)) {
         std::wstring t(p->token);
         for (wchar_t& ch : t) ch = (wchar_t)std::towupper(ch);
@@ -2988,6 +3455,7 @@ int key_from_token(const std::wstring& token) {
         return 0;
     }
     if (t == L"space") return keys::kSpace;
+    if (t == L"shift") return keys::kShift;
     for (const PunctKeyDef& p : kPunctKeys)
         if (t == p.token || (p.alias && t == p.alias)) return p.vk;
     if (t == L"left")  return keys::kLeft;
@@ -3009,6 +3477,7 @@ int key_from_token(const std::wstring& token) {
 
 std::wstring key_label(int vk) {
     if (vk == keys::kSpace) return L"空格";
+    if (vk == keys::kShift) return L"Shift";
     if (const PunctKeyDef* p = find_punct_vk(vk)) return std::wstring(1, p->label);
     if (vk == keys::kLeft)  return L"←";
     if (vk == keys::kUp)    return L"↑";
@@ -3037,6 +3506,13 @@ std::wstring group_binding_name(int group) {
     if (group == keys::Group2KF) return L"2K 按键绑定 F";
     if (group == keys::Group2KJ) return L"2K 按键绑定 J";
     return L"1K 按键绑定";
+}
+
+std::wstring brick_binding_name(int which) {
+    if (which == keys::BrickLeft) return L"无轨接取 · 左移";
+    if (which == keys::BrickRight) return L"无轨接取 · 右移";
+    if (which == keys::BrickBoost) return L"无轨接取 · 加速";
+    return std::wstring();
 }
 
 int KeyBindings::horiz_count(int group) const {
@@ -3099,6 +3575,7 @@ std::wstring binding_name(int idx) {
         return L"轨道 " + std::to_wstring(idx + 1) + L" · " + lane_solfege_w(idx);
     switch (idx) {
     case keys::PlayPause:   return L"播放 / 暂停";
+    case keys::Restart:     return L"重新开始";
     case keys::Realign:     return L"重新对齐";
     case keys::ManualAlign: return L"手动对齐";
     case keys::Exit:        return L"退出跟弹层";
@@ -3134,6 +3611,15 @@ bool key_bindings_valid(const KeyBindings& kb) {
                     if (kb.group_key(other, s2) == v) return false;
             }
         }
+    }
+    // 无轨接取键组：三键受支持、互不重复、不与 7 轨键 / 动作键冲突（可与 1K/2K 键组重叠，不同玩法各自生效）
+    for (int b = 0; b < keys::BrickKeyCount; ++b) {
+        const int v = kb.brick_get(b);
+        if (!key_supported_brick(v)) return false;
+        for (int a = 0; a < keys::Count; ++a)
+            if (kb.get(a) == v) return false;
+        for (int b2 = b + 1; b2 < keys::BrickKeyCount; ++b2)
+            if (kb.brick_get(b2) == v) return false;
     }
     return true;
 }

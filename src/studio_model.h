@@ -20,11 +20,11 @@ constexpr int kSettingsTabCount = 5;
 constexpr int kJudgeModeCount = 2;   // 0 普通 / 1 简单（与播放层 JudgeWindow 表同序）
 
 // 音符流速：以秒为单位的音符下落时长（从进场顶端落到判定点），内部用十分之一秒
-// 整数保存，保证精度恰好到小数点后一位（0.1–5.0 秒，默认 2.4 秒与原默认观感一致）。
+// 整数保存，保证精度恰好到小数点后一位（0.1–5.0 秒，默认 1.0 秒）。
 // 数值越大下落越慢、音符纵向间距越大；只改下落视觉，不影响判定时刻与曲速。
 constexpr int kNoteSpeedMin = 1;        // 0.1 秒
 constexpr int kNoteSpeedMax = 50;       // 5.0 秒
-constexpr int kNoteSpeedDefault = 24;   // 2.4 秒
+constexpr int kNoteSpeedDefault = 10;   // 1.0 秒
 inline int clamp_note_speed(int tenths) {
     return tenths < kNoteSpeedMin ? kNoteSpeedMin
          : (tenths > kNoteSpeedMax ? kNoteSpeedMax : tenths);
@@ -110,7 +110,8 @@ struct ChartSummary {
     int  duration_sec = 0;   // ceil((lead + 最后一个音结束) / 1s)
     int  note_count  = 0;
     int  fold_keys   = 7;     // 7 = 普通谱；1..6 = 多键折叠谱
-    bool fold_horizontal = false;  // 仅 fold_keys==2：横向2K（左侧两键竖排、音符横向滚动）
+    bool fold_horizontal = false;  // 仅 fold_keys==2：布谷快跑（左侧两键竖排、音符横向滚动）
+    bool play_brick  = false;      // 无轨接取（play: brick，独立玩法；与折叠谱互斥，fold_keys 保持 7）
     bool builtin     = false;
     bool favorite    = false;   // 已收藏（持久化到程序目录 favorites.txt，普通谱与折叠谱均可）
     chart_rating::Grade rating = chart_rating::Grade::None;   // 最佳评分（ratings.txt，按文件主干记）
@@ -139,7 +140,9 @@ bool load_chart_with_summary(const std::wstring& abs_path, xg::Chart& chart, Cha
 
 // 编谱器的一次可撤销操作（差分，不存全量快照；Load/SetMeta 存操作前后的整谱）
 struct EditorEdit {
-    enum Kind { Insert, Remove, SetHold, SetAt, ShiftTail, SetMeta, SetTitle, SetInstrument, SetDifficulty, Load } kind = Insert;
+    enum Kind { Insert, Remove, SetHold, SetAt, ShiftTail, SetMeta, SetTitle, SetInstrument, SetDifficulty, SetX, Load } kind = Insert;
+    int x_head_before = -1, x_head_after = -1;   // SetX：改动前后的 x 头
+    int x_tail_before = -1, x_tail_after = -1;   // SetX：改动前后的 x 尾
     size_t   idx = 0;
     xg::Note note{};          // Insert/Remove：被插/删的音；SetHold/SetAt：改动前的值在此
     int64_t  hold_after = 0;  // SetHold：改动后的按下时长（微秒）
@@ -217,12 +220,13 @@ struct SettingsState {
 // 数值与 Win32 虚拟键码一致（字母/数字用大写 ASCII）；模型层不 include windows.h。
 // 0..6 = 轨道 1..7 的演奏键；7 播放/暂停；8 重新对齐；9 手动对齐；10 退出跟弹层。
 namespace keys {
-constexpr int Count       = 11;
+constexpr int Count       = 12;
 constexpr int LaneCount   = 7;
 constexpr int PlayPause   = 7;
-constexpr int Realign     = 8;
-constexpr int ManualAlign = 9;    // 识别失败时进入手动兜底（键帽大小/位置/间距）
-constexpr int Exit        = 10;
+constexpr int Restart     = 8;     // 暂停 / 待开始 / 曲终时重开本局（默认 F2）
+constexpr int Realign     = 9;
+constexpr int ManualAlign = 10;    // 识别失败时进入手动兜底（键帽大小/位置/间距）
+constexpr int Exit        = 11;
 constexpr int HorizLaneCount = 2; // 2K 两条显示轨（0 = F 轨，1 = J 轨），横向 / 竖向 2K 通用
 constexpr int HorizMaxKeys   = 4; // 2K 每条显示轨最多绑定 4 个按键（含主键）
 constexpr int OneMaxKeys     = 8; // 1K 单轨按键组最多绑定 8 个按键
@@ -231,6 +235,12 @@ constexpr int Group2KF       = 0;
 constexpr int Group2KJ       = 1;
 constexpr int Group1K        = 2;
 constexpr int MaxGroupKeys   = 8; // 键组最大槽位数（= OneMaxKeys）
+// 无轨接取键组：左移 / 右移 / 加速（独立于 2K / 1K 键组，只在无轨接取玩法中轮询）
+constexpr int BrickKeyCount  = 3;
+constexpr int BrickLeft      = 0;
+constexpr int BrickRight     = 1;
+constexpr int BrickBoost     = 2;
+constexpr int kShift         = 0x10;   // VK_SHIFT（左右 Shift 统一归一化为它）
 constexpr int kEsc   = 0x1B;
 constexpr int kSpace = 0x20;
 constexpr int kLeft  = 0x25, kUp = 0x26, kRight = 0x27, kDown = 0x28;
@@ -246,7 +256,7 @@ constexpr int kNumpad1 = 0x61, kNumpad7 = 0x67;  // 小键盘 1..7（谱面编�
 constexpr int kGameLaneKeys[LaneCount] = {'A', 'S', 'D', 'F', 'J', 'K', 'L'};
 // 常见符号键（US 101 键盘 OEM 键，VK 码随键盘布局定义但键位物理位置一致）。
 // 口令（ini / 命令行 token）用大写英文名，界面显示用符号本身；key_from_token 同时接受符号字符与英文名。
-constexpr int kSemicolon = 0xBA;  // ;:  —— 横向2K J 轨默认第 4 键
+constexpr int kSemicolon = 0xBA;  // ;:  —— 布谷快跑 J 轨默认第 4 键
 constexpr int kEquals    = 0xBB;  // =+
 constexpr int kComma     = 0xBC;  // ,<
 constexpr int kMinus     = 0xBD;  // -_
@@ -262,6 +272,7 @@ constexpr int kQuote     = 0xDE;  // '"
 struct KeyBindings {
     int lane[keys::LaneCount] = {'A', 'S', 'D', 'F', 'J', 'K', 'L'};
     int play_pause   = keys::kSpace;   // 播放 / 暂停（对齐后按它开始滚动；结算后按它再来一次）
+    int restart      = keys::kF2;      // 重开本局：暂停 / 待开始 / 曲终时清空进度从头开始
     int realign      = keys::kF5;      // 重新对齐
     int manual_align = keys::kF6;      // 手动对齐（失败兜底：调按键大小 / 位置 / 间距并保存）
     int exit         = keys::kF9;      // 退出（Esc 仍只在对齐前退出，且不可改绑）
@@ -275,9 +286,13 @@ struct KeyBindings {
         {'J', 'K', 'L', keys::kSemicolon},
     };
     int one[keys::OneMaxKeys] = {'F', 'D', 'S', 'A', 'J', 'K', 'L', keys::kSemicolon};
+    // 无轨接取三键：左移 / 右移 / 加速（默认 ← / → / Shift）；不参与 2K/1K 键组互斥
+    int brick[keys::BrickKeyCount] = {keys::kLeft, keys::kRight, keys::kShift};
 
     int  get(int idx) const;
     void set(int idx, int vk);
+    int  brick_get(int which) const;
+    void brick_set(int which, int vk);
     int  horiz_count(int group) const;    // 2K 组 0/1 已绑按键数（1..4；越界返回 0）
     int  group_max_keys(int group) const; // 该组上限：2K 为 4，1K 为 8；越界返回 0
     int  group_count(int group) const;    // 键组 g 已绑按键数（1..max；越界返回 0）
@@ -285,7 +300,8 @@ struct KeyBindings {
     void group_set(int group, int slot, int vk); // 写槽位（slot < group_max_keys）
 };
 
-bool key_supported(int vk);                     // 允许改绑：A–Z / 0–9 / 空格 / 方向键 / F1–F12 / 符号键 ; = , - . / ` [ \ ] '
+bool key_supported(int vk);                     // 允许改绑：A–Z / 0–9 / 空格 / 方向键 / F1–F12 / 符号键
+bool key_supported_brick(int vk);               // 无轨接取三键额外允许 Shift（动作键 / 键组仍不接受 Shift）
 std::wstring key_token(int vk);                 // ini 与命令行 token：A / SPACE / SEMICOLON / COMMA / UP / F5
 int key_from_token(const std::wstring& token);  // 反解（符号字符或英文名均可）；0 = 不认识
 std::wstring key_label(int vk);                 // 界面显示：A / ; / , / 空格 / ↑ / F5
@@ -294,6 +310,10 @@ int editor_key_lane(int vk);
 std::wstring binding_name(int idx);             // 「轨道 1 · do」「播放 / 暂停」…
 // 键组名：0「2K 按键绑定 F」/ 1「2K 按键绑定 J」/ 2「1K 按键绑定」
 std::wstring group_binding_name(int group);
+// 无轨接取按键名：0「无轨接取 · 左移」/ 1「无轨接取 · 右移」/ 2「无轨接取 · 加速」
+std::wstring brick_binding_name(int which);
+// 归一化虚拟键：左右 Shift → VK_SHIFT（其余原样返回）
+int normalize_key_vk(int vk);
 // 在三个键组里查 vk：返回组下标（0/1/2），*slot 写槽位；不在任何组里返回 -1
 int group_find_key(const KeyBindings& kb, int vk, int* slot = nullptr);
 bool key_bindings_valid(const KeyBindings& kb); // 全部受支持且无冲突（含三个键组）
@@ -387,7 +407,7 @@ public:
     void select_next(int delta);
     Filter filter() const { return filter_; }
     void set_filter(Filter f);
-    int  fold_type() const { return fold_type_; }   // 「多键折叠库」类型：0=全部；1..6=只看该键数
+    int  fold_type() const { return fold_type_; }   // 「多键折叠库」类型：0=全部；1..6=只看该键数；7=布谷快跑（2 键横移折叠）；8=无轨接取
     void set_fold_type(int n);
     const std::wstring& search() const { return search_; }
     void set_search(const std::wstring& q);
@@ -428,7 +448,8 @@ public:
 
     bool   fold_panel_visible = false;      // 转折叠谱选项面板
     int    fold_panel_keys = 4;             // 待转换的键数 1..6
-    bool   fold_panel_horiz = false;        // true = 选中「横向2K」（仅搭配 2 键）
+    bool   fold_panel_horiz = false;        // true = 选中「布谷快跑」（仅搭配 2 键）
+    bool   fold_panel_brick = false;        // true = 选中「无轨接取」（独立于键数选择）
 
     bool   recording = false;     // 按键记录中（真实按键时刻由外壳采集）
     int    record_notes = 0;      // 已完成的按键记录数（显示用）
@@ -437,7 +458,7 @@ public:
 
     bool   preview_playing = false;
     double preview_pos = 0.0;     // 预览播放头 0..1（含前置 lead），固定在判定线对应的当前时刻
-    double preview_zoom = 1.0;    // 轨道预览纵向缩放：1.0=整曲铺满（看全曲），放大=判定线上方窗口变短（音符更快下落）
+    double preview_zoom = 2.0;    // 轨道预览纵向缩放：默认 2.0×（1.0=整曲铺满，放大=判定线上方窗口变短、音符更快下落）
     double preview_panel_ratio = 0.74;  // 编辑页右栏轨道预览卡占工作区高度比例（可拖分隔条）
     void preview_zoom_in();
     void preview_zoom_out();
@@ -456,6 +477,11 @@ public:
     void editor_step_row(int delta, int rows_visible);
     std::wstring editor_toggle_select(int row);   // 折叠谱点击「间隔 ms」列及右侧区域：切换该行是否在多选集合中（可为空）
     bool editor_is_selected(int row) const;       // 显示行是否在多选选中集合里
+    // 轨道预览的“已选中”判定：普通谱/无轨接取=多选集合；折叠谱另含当前选择框行
+    // （折叠谱点预览音符只移动选择框 editor_row 并清空多选，不会写入多选集合）。
+    bool editor_preview_selected(int row) const {
+        return editor_is_selected(row) || (editor_is_folded() && editor_row == row);
+    }
     void editor_normalize_selection();            // 夹取/去重选中集合；普通谱保证包含当前行，折叠谱不自动加入
     void editor_reset_selection_to_active();      // 普通谱仅保留当前行；折叠谱清空多选集合
     void editor_set_field(int field);     // 0 起始 / 1 按下 / 2 间隔
@@ -476,20 +502,53 @@ public:
     void editor_input_backspace();
     void editor_input_cancel();
     std::wstring editor_input_commit(int rows_visible);
+    std::wstring editor_input_begin_x(int row, int which, int rows_visible);   // 无轨接取 x 行内输入（0 头 / 1 尾）
     // 直接把第 row 行的某一列设为毫秒值（夹到合法范围）；返回提示文案
     std::wstring editor_set_value_ms(int row, int field, int64_t ms, int rows_visible);
 
     // ---- 多键折叠（编辑期）----
     bool editor_is_folded() const { return editor_chart_.fold_keys >= 1 && editor_chart_.fold_keys < 7; }
+    // 无轨接取谱（play: brick）：只允许改横向坐标 x，节奏 / 音级 / 时值只读、禁止增删
+    bool editor_is_brick() const { return editor_chart_.play_brick; }
     int  editor_fold_keys() const { return editor_chart_.fold_keys; }
     bool editor_fold_horizontal() const {
         return editor_chart_.fold_keys == 2 && editor_chart_.fold_horizontal;
     }
     std::wstring editor_convert_fold(int n, bool horizontal = false);   // 普通谱 → n 键折叠谱（写 view，不动 lane）
+    std::wstring editor_convert_brick();       // 普通谱 → 无轨接取副本（写 play: brick + 自动生成 x，原谱不动）
     std::wstring editor_unfold();              // 折叠谱 → 普通谱（清除 view/group）
     std::wstring editor_set_view(int row, int view);          // 只改显示轨，不改原始音级
     std::wstring editor_cycle_view(int row);                   // 循环切换指定行的显示轨（点胶囊；合并行整组）
     std::wstring editor_cycle_lane(int row);                   // 仅普通谱循环改键位（折叠谱只读，拒绝改键位）
+    // 无轨接取：设置某行横向坐标（which: 0 = x头，1 = x尾；短音只能改 x头，x尾自动同步）。
+    // 值夹到 0..1000 整数，可撤销 / 重做。
+    std::wstring editor_set_x_value(int row, int which, int x, int rows_visible);
+    std::wstring editor_set_x(int row, int which, int x, int rows_visible);
+    // 无轨接取轨道预览：选中音符横向拖动（拖动期间仅改预览位置、左侧表格数值不变；
+    // 松手 preview_x_drag_commit 时一次性写回谱面并生成新值，可撤销/重做）。
+    bool preview_x_drag_begin(int note_idx);
+    void preview_x_drag_set(double delta);
+    void preview_x_drag_cancel();
+    std::wstring preview_x_drag_commit(int rows_visible);
+    bool   preview_x_drag = false;        // 正在拖动（绘制预览时覆盖该音符 x）
+    int    preview_x_drag_note = -1;      // 被拖动的音符下标（notes 下标）
+    double preview_x_drag_head = 0.0;     // 拖动中 x头（0..1000，浮点）
+    double preview_x_drag_tail = 0.0;     // 拖动中 x尾（短音与头相同）
+    int    preview_x_drag_head0 = 0;      // 拖动起点 x头（整数，提交文案用）
+    int    preview_x_drag_tail0 = 0;      // 拖动起点 x尾
+    // 普通谱 / 折叠谱轨道预览：选中音符横向拖动改轨道（拖动期间仅预览位置变化，左侧表格不变；
+    // 松手 preview_track_drag_commit 一次性写回谱面，可撤销/重做。普通谱改键位 lane，
+    // 折叠谱改显示轨 view（合并组整组一起改），原始音级不变）。
+    bool preview_track_drag_begin(int note_idx);
+    void preview_track_drag_set_col(int col);
+    void preview_track_drag_cancel();
+    std::wstring preview_track_drag_commit(int rows_visible);
+    bool   preview_track_drag = false;        // 正在拖动轨道
+    int    preview_track_drag_note = -1;      // 被拖动的音符下标（notes 下标）
+    int    preview_track_drag_col = 0;        // 拖动中的目标轨道列
+    int    preview_track_drag_col0 = 0;       // 起始轨道列
+    int    preview_track_drag_cols = 7;       // 可选轨道列数（普通谱 7；折叠谱 fold_keys）
+    bool   preview_track_drag_view = false;   // true=折叠谱改显示轨 view；false=普通谱改键位 lane
     std::wstring editor_merge_selected(int rows_visible);      // 合并选中的连续同轨行 → 一行「合N」
     std::wstring editor_unmerge_selected(int rows_visible);    // 拆分选中的「合N」→ 恢复独立行
     // 工具栏「合并长按 / 拆分单元」单按钮状态：
@@ -512,6 +571,8 @@ public:
         int64_t at = 0;          // 行起始（合并行=首音 at）
         int64_t hold = 0;        // 单音=原 hold；合并行=末音结束 − 首音起始
         int64_t end = 0;         // at + hold（合并行=组内最大 at+hold）
+        int     x_head = -1;     // 仅无轨接取谱有效（0..1000）；其余为 -1
+        int     x_tail = -1;
     };
     // 返回缓存引用：editor_chart_ 变化处必须调用 invalidate_editor_rows()。
     // 调用方若需跨修改持有数组，请拷贝（const auto rows = editor_view_rows()）。
@@ -580,6 +641,7 @@ public:
     // ---- 设置 ----
     SettingsTab settings_tab = SettingsTab::Gameplay;
     bool        settings_keys_detail = false;   // 按键绑定页：已点开「游戏键位设置」详情
+    bool        settings_more_keys_detail = false; // 按键绑定页：已点开「更多玩法键位设置」详情
     float       settings_scroll = 0.0f;         // 设置页正文纵向滚动像素（0 = 顶部；小窗口滚动）
     float       settings_scroll_max = 0.0f;     // 绘制时算出的最大滚动像素
     SettingsState settings;
@@ -620,6 +682,8 @@ public:
     // 失败原因写进 err（状态不变）
     bool group_bind_key(int group, int slot, int vk, std::wstring* err = nullptr);
     bool group_remove_key(int group, int slot, std::wstring* err = nullptr);
+    // 无轨接取键位改绑（which: 0 左移 / 1 右移 / 2 加速）：三键互不重复、不与动作键冲突
+    bool brick_bind_key(int which, int vk, std::wstring* err = nullptr);
 
     // ---- 一次性轻提示 ----
     std::wstring toast;

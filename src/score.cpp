@@ -302,9 +302,10 @@ std::string strip_ms(std::string s) {
 }
 
 // "@1234.5 5 100" 或折叠谱 "@1234.5 5 100 4 0" → 事件行
-// 第 4 段为可选显示轨 view（1..fold_keys），第 5 段为可选 merge_group（0..N）。
-// 老谱只有三段：view / merge_group 保持默认（-1），行为与折叠前完全一致。
-bool parse_event_line(const std::string& body, Note& n, std::string& why) {
+// 折叠谱：第 4 段为可选显示轨 view（1..fold_keys），第 5 段为可选 merge_group（0..N）。
+// 无轨接取谱（play: brick）：第 4 段为 x头（0..1000），第 5 段为可选 x尾（缺省 = x头）。
+// 老谱只有三段：view / merge_group / x 保持默认（-1），行为与折叠前完全一致。
+bool parse_event_line(const std::string& body, Note& n, bool brick, std::string& why) {
     std::vector<std::string> tok;
     split_tokens(body, tok);
     if (tok.size() < 3) {
@@ -312,7 +313,8 @@ bool parse_event_line(const std::string& body, Note& n, std::string& why) {
         return false;
     }
     if (tok.size() > 5) {
-        why = "事件行字段过多（最多 5 项：@时刻 音级 按下 [显示轨] [合并组]）";
+        why = brick ? "事件行字段过多（最多 5 项：@时刻 音级 按下 x头 [x尾]）"
+                    : "事件行字段过多（最多 5 项：@时刻 音级 按下 [显示轨] [合并组]）";
         return false;
     }
     double at_ms = 0.0;
@@ -339,6 +341,30 @@ bool parse_event_line(const std::string& body, Note& n, std::string& why) {
     n.hold = static_cast<int64_t>(std::llround(hold_ms * 1000.0));
     n.view = -1;
     n.merge_group = -1;
+    n.x_head = -1;
+    n.x_tail = -1;
+    if (brick) {
+        if (tok.size() < 4) {
+            why = "无轨接取谱的事件行需要 x头：@时刻(ms) 音级 按下(ms) x头(0-1000) [x尾(0-1000)]";
+            return false;
+        }
+        int64_t xh = 0;
+        if (!parse_integer(tok[3], xh) || xh < 0 || xh > 1000) {
+            why = "x头必须为 0..1000 的整数";
+            return false;
+        }
+        n.x_head = static_cast<int>(xh);
+        n.x_tail = n.x_head;
+        if (tok.size() >= 5) {
+            int64_t xt = 0;
+            if (!parse_integer(tok[4], xt) || xt < 0 || xt > 1000) {
+                why = "x尾必须为 0..1000 的整数";
+                return false;
+            }
+            n.x_tail = static_cast<int>(xt);
+        }
+        return true;
+    }
     if (tok.size() >= 4) {
         int64_t view = 0;
         if (!parse_integer(tok[3], view) || view < 1 || view > kLaneCount) {
@@ -355,8 +381,8 @@ bool parse_event_line(const std::string& body, Note& n, std::string& why) {
             why = "合并组必须为整数";
             return false;
         }
-        if (group > 2147483647LL) {
-            why = "合并组编号过大";
+        if (group < -2147483648LL || group > 2147483647LL) {
+            why = "合并组编号越界";
             return false;
         }
         if (group >= 0) n.merge_group = static_cast<int>(group);
@@ -403,7 +429,7 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
         if (line[0] == '@') {
             Note n;
             std::string why;
-            if (!parse_event_line(u8_trim(line.substr(1)), n, why)) {
+            if (!parse_event_line(u8_trim(line.substr(1)), n, out.play_brick, why)) {
                 r.ok = false;
                 r.msg = why;
                 r.line = lineno;
@@ -511,6 +537,15 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
                         r.line = lineno;
                         return r;
                     }
+                } else if (key == "play") {
+                    const std::string m = u8_lower(u8_trim(val));
+                    if (m == "brick") out.play_brick = true;
+                    else {
+                        r.ok = false;
+                        r.msg = "play 只能是 brick（无轨接取玩法）";
+                        r.line = lineno;
+                        return r;
+                    }
                 } else if (key == "tempo") {
                     // tempo: multi 表示导入的多段变速谱（bpm 仅记录首段）；
                     // single / fixed 显式写单段；其余值按未识别头原样保留（兼容旧自定义头）
@@ -557,13 +592,15 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
                     r.line = lineno;
                     return r;
                 }
-                slots = (tok.size() == 2) ? 2 : std::atoi(tok.c_str() + 2);
-                if (slots < 2 || slots > 16) {
+                int64_t slots64 = 2;
+                if (tok.size() > 2 &&
+                    (!parse_integer(tok.substr(2), slots64) || slots64 < 2 || slots64 > 16)) {
                     r.ok = false;
                     r.msg = "按住格数需在 2..16 之间";
                     r.line = lineno;
                     return r;
                 }
+                slots = static_cast<int>(slots64);
             }
             const double at_us = static_cast<double>(grid_index) * grid;
             const double hold_us = (slots == 1) ? static_cast<double>(kTapHoldUs)
@@ -633,10 +670,34 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
         }
     }
 
-    // 横向2K 仅适用于 fold: 2；其它键数无横向布局含义，视为错误而非静默忽略
+    // 无轨接取（play: brick）：与多键折叠互斥；每个音符都必须带合法横向坐标 x 头/尾
+    if (out.play_brick) {
+        if (out.fold_keys >= 1 && out.fold_keys < kLaneCount) {
+            r.ok = false;
+            r.msg = "play: brick 不能与 fold: 1..6 同时出现（无轨接取与折叠谱互斥）";
+            r.line = 0;
+            return r;
+        }
+        if (out.fold_horizontal) {
+            r.ok = false;
+            r.msg = "play: brick 不能与 fold_style: horizontal 同时出现";
+            r.line = 0;
+            return r;
+        }
+        for (size_t i = 0; i < out.notes.size(); ++i) {
+            if (!note_has_x(out.notes[i])) {
+                r.ok = false;
+                r.msg = "无轨接取谱的每个音符都需要 x头/x尾（0..1000 整数）";
+                r.line = i < note_lines.size() ? note_lines[i] : 0;
+                return r;
+            }
+        }
+    }
+
+    // 布谷快跑仅适用于 fold: 2；其它键数无横向布局含义，视为错误而非静默忽略
     if (out.fold_horizontal && out.fold_keys != 2) {
         r.ok = false;
-        r.msg = "fold_style: horizontal 只能与 fold: 2 搭配（横向2K）";
+        r.msg = "fold_style: horizontal 只能与 fold: 2 搭配（布谷快跑）";
         r.line = 0;
         return r;
     }
@@ -654,6 +715,14 @@ ParseResult chart_parse(const std::string& text, Chart& out) {
                 r.line = i < note_lines.size() ? note_lines[i] : 0;
                 return r;
             }
+        }
+    } else if (!out.play_brick && out.fold_keys == kLaneCount) {
+        // 普通 7 键谱（含显式 fold: 7）不支持显示轨与合并长按：事件行第 4/5 段即使出现也忽略，
+        // 统一把 view / merge_group 归一为 -1（显示轨回退 lane，音符保持独立）。
+        // 这样旧版写出的残留 view 或普通谱合并组不会遮蔽改键位 / 影响跟弹。
+        for (Note& n : out.notes) {
+            n.view = -1;
+            n.merge_group = -1;
         }
     }
 
@@ -702,6 +771,7 @@ std::string write_header(const Chart& c) {
     if (c.instrument == Instrument::Guitar) s += "instrument: guitar\n";   // 缺省竖笛不写
     if (c.difficulty >= 0 && c.difficulty <= 5)
         s += "difficulty: " + std::to_string(c.difficulty) + "\n";   // 显式 0 也写，覆盖旧注释
+    if (c.play_brick) s += "play: brick\n";
     if (c.fold_keys >= 1 && c.fold_keys < kLaneCount)
         s += "fold: " + std::to_string(c.fold_keys) + "\n";
     if (c.fold_keys == 2 && c.fold_horizontal) s += "fold_style: horizontal\n";
@@ -724,8 +794,16 @@ std::string write_event(const Chart& c) {
         s += std::to_string(n.lane + 1);
         s += " ";
         s += ms_str(n.hold);
-        if (folded) {
-            // 折叠谱：写 view(1..N) 与 merge_group(-1 写为空占位 0 之外的负值不写)
+        if (c.play_brick) {
+            // 无轨接取：写 x头；x尾与 x头相同（短音 / 竖直长条）时省略，长条横移时写 x尾
+            s += " ";
+            s += std::to_string(n.x_head);
+            if (n.x_tail != n.x_head) {
+                s += " ";
+                s += std::to_string(n.x_tail);
+            }
+        } else if (folded) {
+            // 仅折叠谱写 view(1..N) 与 merge_group(-1 表示未合并)；普通 7 键谱只写前三段
             s += " ";
             s += std::to_string((n.view >= 0 ? n.view : n.lane) + 1);
             s += " ";
@@ -903,8 +981,8 @@ int64_t chart_quantize_to_grid(Chart& chart, int step, int64_t tol_us) {
 }
 
 bool chart_uses_event_format(const Chart& c) {
-    // 折叠谱（或带 view / 合并组的谱）必须走事件格式，网格格式表达不了这些字段。
-    if (c.event_mode || (c.fold_keys >= 1 && c.fold_keys < kLaneCount)) return true;
+    // 折叠谱（或带 view / 合并组的谱；仅折叠谱拥有这两个字段）必须走事件格式，网格格式表达不了。
+    if (c.play_brick || c.event_mode || (c.fold_keys >= 1 && c.fold_keys < kLaneCount)) return true;
     return !chart_fits_grid(c, nullptr);
 }
 

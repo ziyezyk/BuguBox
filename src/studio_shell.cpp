@@ -16,6 +16,7 @@
 #include "update_check.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -130,12 +131,24 @@ struct WaitChild {
     HWND   hwnd = nullptr;
 };
 
+// 主窗口存活标记：WM_CREATE 置位、WM_DESTROY 清空；后台线程投递消息前同时核对
+// 该标记与进程 / 窗口有效性，避免窗口销毁后 HWND 被系统复用导致误投递。
+std::atomic<HWND> g_live_main_hwnd{nullptr};
+
+void post_to_main_if_alive(HWND hwnd, UINT msg, WPARAM wp) {
+    if (!hwnd || g_live_main_hwnd.load(std::memory_order_acquire) != hwnd) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindow(hwnd)) return;
+    PostMessageW(hwnd, msg, wp, 0);
+}
+
 // 跟弹层退出后通知主窗口恢复（用户自己提前恢复的不抢焦点）
 DWORD WINAPI wait_child_thread(LPVOID param) {
     WaitChild* w = reinterpret_cast<WaitChild*>(param);
     WaitForSingleObject(w->proc, INFINITE);
     CloseHandle(w->proc);
-    if (IsWindow(w->hwnd)) PostMessageW(w->hwnd, WM_APP + 1, 0, 0);
+    post_to_main_if_alive(w->hwnd, WM_APP + 1, 0);
     delete w;
     return 0;
 }
@@ -146,7 +159,7 @@ DWORD WINAPI update_check_thread(LPVOID param) {
     const HWND hwnd = reinterpret_cast<HWND>(param);
     const UpdateCheckResult r = check_latest_release(kAppVersion);
     const WPARAM result = !r.ok ? 2u : (r.has_update ? 1u : 0u);
-    if (IsWindow(hwnd)) PostMessageW(hwnd, WM_APP + 2, result, 0);
+    post_to_main_if_alive(hwnd, WM_APP + 2, result);
     return 0;
 }
 
@@ -205,9 +218,14 @@ struct Shell {
     xg::PreviewAudio preview_audio;   // 预览播放音（游戏竖笛音色采样，WinMM waveOut 实时混音）
 
     // ---- 编辑器预览交互（进度条拖动 / 右侧面板分隔条 / 事件表滚动条拖动） ----
-    int   drag_mode = 0;          // 0 无，1 进度条，3 面板分隔条
+    int   drag_mode = 0;          // 0 无，1 进度条，3 面板分隔条，4 无轨接取预览横向拖动音符
     bool  seek_resume_play = false;
     RectF seek_rect;
+    int   preview_x_drag_mx = 0;      // 拖动起点鼠标 x
+    float preview_x_drag_span = 1.0f; // 预览画布 x 轴可用宽度（px，对应 0..1000）
+    float preview_track_x0 = 0.0f;    // 普通谱/折叠谱：轨道区左缘 x（px）
+    float preview_track_w = 1.0f;     // 普通谱/折叠谱：轨道区总宽（px）
+    int   preview_track_cols = 7;     // 普通谱/折叠谱：轨道列数（7 或 fold_keys）
     float split_work_y = 0.0f;
     float split_work_h = 1.0f;
     bool  editor_sb_drag = false;
@@ -535,15 +553,17 @@ struct Shell {
         // .xbgd 事件序列是单线的：同时 / 重叠按住要截到下一音前，保证保存通过校验
         int trimmed = 0;
         constexpr int64_t kMinStepUs = 20000;
+        // 先全量右推 at，保证所有相邻间隔都 >= kMinStepUs，再统一截断 hold；
+        // 否则先推后的 at 仍用未推后的下一音 at 计算 room，密集输入会产生负时值。
         for (size_t i = 0; i < notes.size(); ++i) {
             if (i > 0 && notes[i].at < notes[i - 1].at + kMinStepUs)
                 notes[i].at = notes[i - 1].at + kMinStepUs;
-            if (i + 1 < notes.size()) {
-                const int64_t room = notes[i + 1].at - notes[i].at;
-                if (notes[i].hold > room) {
-                    notes[i].hold = room;
-                    ++trimmed;
-                }
+        }
+        for (size_t i = 0; i + 1 < notes.size(); ++i) {
+            const int64_t room = notes[i + 1].at - notes[i].at;
+            if (notes[i].hold > room) {
+                notes[i].hold = room;
+                ++trimmed;
             }
         }
         rec_clear_runtime();
@@ -611,9 +631,78 @@ struct Shell {
         invalidate();
     }
 
+    // ---- 轨道预览：选中音符横向拖动（无轨接取改 x；普通谱改键位 lane；折叠谱改显示轨 view）
+    // 拖动中只改预览，松手才写回左侧事件表 ----
+    bool preview_x_drag_begin_at(int note_idx, int mx) {
+        const RectF tr = find_hit_rect(ui::ids::kEditorTrack);
+        preview_x_drag_mx = mx;
+        if (model.editor_is_brick()) {
+            if (!model.preview_x_drag_begin(note_idx)) return false;
+            if (tr.Width <= 14.0f) {
+                model.preview_x_drag_cancel();
+                return false;
+            }
+            preview_x_drag_span = tr.Width - 14.0f;   // 去掉预览画布左右各 7px 留边
+        } else {
+            if (!model.preview_track_drag_begin(note_idx)) return false;
+            const int cols = model.preview_track_drag_cols;
+            if (tr.Width <= 1.0f || cols <= 0) {
+                model.preview_track_drag_cancel();
+                return false;
+            }
+            preview_track_x0 = tr.X;
+            preview_track_w = tr.Width;
+            preview_track_cols = cols;
+        }
+        drag_mode = 4;
+        hover.clear();
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+        invalidate();
+        return true;
+    }
+
+    void preview_x_drag_to(int mx) {
+        if (drag_mode != 4) return;
+        if (model.preview_x_drag) {
+            if (preview_x_drag_span <= 0.0f) return;
+            const double delta = ((double)mx - (double)preview_x_drag_mx) * 1000.0 /
+                                 (double)preview_x_drag_span;
+            model.preview_x_drag_set(delta);
+        } else if (model.preview_track_drag) {
+            if (preview_track_cols <= 0 || preview_track_w <= 1.0f) return;
+            // 音符直接跳到鼠标所在轨道列（按列宽取整，夹到首尾列）
+            const double u = ((double)mx - (double)preview_track_x0) / (double)preview_track_w;
+            int col = (int)std::floor(u * (double)preview_track_cols);
+            col = std::max(0, std::min(preview_track_cols - 1, col));
+            model.preview_track_drag_set_col(col);
+        } else {
+            return;
+        }
+        invalidate();
+    }
+
+    void preview_x_drag_finish(bool commit) {
+        if (drag_mode != 4) return;
+        drag_mode = 0;
+        if (commit) {
+            const std::wstring msg = model.preview_x_drag
+                                         ? model.preview_x_drag_commit(rows_visible())
+                                         : model.preview_track_drag_commit(rows_visible());
+            if (!msg.empty()) notify(msg);
+        } else {
+            model.preview_x_drag_cancel();
+            model.preview_track_drag_cancel();
+        }
+        invalidate();
+    }
+
     void end_preview_drag(bool resume_seek) {
         const int mode = drag_mode;
         drag_mode = 0;
+        if (mode == 4) {
+            model.preview_x_drag_cancel();
+            model.preview_track_drag_cancel();
+        }
         if (mode == 1) {
             const bool was = seek_resume_play;
             seek_resume_play = false;
@@ -628,8 +717,15 @@ struct Shell {
     const wchar_t* cursor_for_id(const std::wstring& id) const {
         if (drag_mode == 1) return IDC_HAND;
         if (drag_mode == 3) return IDC_SIZENS;
+        if (drag_mode == 4) return IDC_SIZEWE;
         if (id == ui::ids::kEditorSplit || id == ui::ids::kEditorScroll ||
             id == ui::ids::kLibScroll || id == ui::ids::kSetScroll) return IDC_SIZENS;
+        // 轨道预览：悬停已选中音符提示可横向拖动（无轨接取改 x / 普通谱改键位 / 折叠谱改显示轨）
+        if (starts_with(id, ui::ids::kEditorNotePrefix)) {
+            const int note = id_number(id, ui::ids::kEditorNotePrefix);
+            const int row = model.editor_view_row_of_note(note);
+            if (row >= 0 && model.editor_preview_selected(row)) return IDC_SIZEWE;
+        }
         return id.empty() ? IDC_ARROW : IDC_HAND;
     }
 
@@ -1630,7 +1726,7 @@ struct Shell {
         const bool folded_chart = cs->fold_keys >= 1 && cs->fold_keys < keys::LaneCount;
         if (folded_chart && !studio::consent_valid(s.consent)) {
             const std::wstring kind = (cs->fold_keys == 2 && cs->fold_horizontal)
-                ? std::wstring(L"横向2K 折叠谱")
+                ? std::wstring(L"布谷快跑折叠谱")
                 : (std::to_wstring(cs->fold_keys) + L" 键折叠谱");
             const std::wstring msg =
                 L"这条谱面是 " + kind + L"。\n\n"
@@ -1638,6 +1734,24 @@ struct Shell {
                 L"只能在本机判定，无法正常跟弹。\n\n"
                 L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
             const int r = MessageBoxW(hwnd, msg.c_str(), L"折叠谱面需要授权",
+                                      MB_YESNO | MB_ICONWARNING);
+            if (r == IDYES) {
+                search_focus = false;
+                model.settings_tab = SettingsTab::Gameplay;
+                model.go(Page::Settings);
+                invalidate();
+            }
+            return;
+        }
+
+        // 无轨接取谱：软件自动把原始音级键发给游戏，未授权不注入按键，先提示授权。
+        if (cs->play_brick && !studio::consent_valid(s.consent)) {
+            const std::wstring msg =
+                L"这条谱面是无轨接取谱。\n\n"
+                L"尚未完成风险告知授权：此时软件不会把原始音级键发送给游戏，"
+                L"只能在本机判定与计分，无法让游戏端参与判定。\n\n"
+                L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
+            const int r = MessageBoxW(hwnd, msg.c_str(), L"无轨接取谱面需要授权",
                                       MB_YESNO | MB_ICONWARNING);
             if (r == IDYES) {
                 search_focus = false;
@@ -1692,9 +1806,13 @@ struct Shell {
         }
         args += L" --keys=" + lane_tokens;
         args += L" --key-play-pause=" + key_token(model.keys.play_pause);
+        args += L" --key-restart=" + key_token(model.keys.restart);
         args += L" --key-realign=" + key_token(model.keys.realign);
         args += L" --key-manual-align=" + key_token(model.keys.manual_align);
         args += L" --key-exit=" + key_token(model.keys.exit);
+        args += L" --key-brick-left=" + key_token(model.keys.brick_get(keys::BrickLeft));
+        args += L" --key-brick-right=" + key_token(model.keys.brick_get(keys::BrickRight));
+        args += L" --key-brick-boost=" + key_token(model.keys.brick_get(keys::BrickBoost));
         if (no_elevate_overlay) args += L" --no-elevate";
 
         // 跟弹层要靠抓屏识别键帽，主界面留在屏幕上会挡住游戏：先最小化自己。
@@ -1828,19 +1946,31 @@ struct Shell {
             if (id == ui::ids::kFoldHoriz2K) {
                 model.fold_panel_keys = 2;
                 model.fold_panel_horiz = true;
+                model.fold_panel_brick = false;
             } else if (starts_with(id, ui::ids::kFoldKeysPrefix)) {
                 const int n = id_number(id, ui::ids::kFoldKeysPrefix);
                 if (n >= 1 && n <= 6) {
                     model.fold_panel_keys = n;
                     model.fold_panel_horiz = false;
+                    model.fold_panel_brick = false;
+                }
+            } else if (starts_with(id, ui::ids::kFoldModePrefix)) {
+                const int n = id_number(id, ui::ids::kFoldModePrefix);
+                if (n == 1) {
+                    // 无轨接取：独立玩法（不并入折叠键数），选中后点转换生成无轨接取副本
+                    model.fold_panel_brick = true;
+                } else if (n == 3 || n == 4) {
+                    const wchar_t* nm = n == 3 ? L"3k舞台" : L"4k防御";
+                    notify(std::wstring(L"「") + nm + L"」玩法开发中，敬请期待");
                 }
             } else if (id == ui::ids::kFoldApply) {
                 if (!confirm_fold_convert()) {
                     invalidate();
                     return true;
                 }
-                const std::wstring msg =
-                    model.editor_convert_fold(model.fold_panel_keys, model.fold_panel_horiz);
+                const std::wstring msg = model.fold_panel_brick
+                    ? model.editor_convert_brick()
+                    : model.editor_convert_fold(model.fold_panel_keys, model.fold_panel_horiz);
                 if (!msg.empty()) notify(msg);
                 model.fold_panel_visible = false;
             } else if (id == ui::ids::kFoldUnfold) {
@@ -1868,6 +1998,21 @@ struct Shell {
         search_focus = false;
         return true;
     }
+    bool click_lib_mode(const std::wstring& id) {
+        // 折叠库玩法模式按钮：布谷快跑 = 2 键横移折叠（已实现，筛选布谷快跑谱面）；
+        // 无轨接取 / 3k舞台 / 4k防御 先占位，点击仅提示开发中。
+        const int n = id_number(id, ui::ids::kLibModePrefix);
+        search_focus = false;
+        if (n == 2) {
+            model.set_fold_type(model.fold_type() == 7 ? 0 : 7);
+        } else if (n == 1) {
+            model.set_fold_type(model.fold_type() == 8 ? 0 : 8);
+        } else if (n == 3 || n == 4) {
+            const wchar_t* nm = n == 3 ? L"3k舞台" : L"4k防御";
+            notify(std::wstring(L"「") + nm + L"」玩法开发中，敬请期待");
+        }
+        return true;
+    }
     bool click_chart(const std::wstring& id) {
         search_focus = false;
         model.select_chart(id_number(id, ui::ids::kChartPrefix));
@@ -1888,6 +2033,19 @@ struct Shell {
     }
     bool click_editor_gap(const std::wstring& id) {
         return click_editor_time(id, ui::ids::kEditorGapPrefix, 2);
+    }
+    bool click_editor_x(const std::wstring& id, const wchar_t* prefix, int which) {
+        const int idx = id_number(id, prefix);
+        pause_preview_for_seek();
+        const std::wstring msg = model.editor_input_begin_x(idx, which, rows_visible());
+        if (!msg.empty()) notify(msg);
+        return true;
+    }
+    bool click_editor_xhead(const std::wstring& id) {
+        return click_editor_x(id, ui::ids::kEditorXHeadPrefix, 0);
+    }
+    bool click_editor_xtail(const std::wstring& id) {
+        return click_editor_x(id, ui::ids::kEditorXTailPrefix, 1);
     }
     bool click_editor_view(const std::wstring& id) {
         const int idx = id_number(id, ui::ids::kEditorViewPrefix);
@@ -1929,6 +2087,7 @@ struct Shell {
         model.settings_tab =
             (SettingsTab)std::max(0, std::min(kSettingsTabCount - 1, t));
         model.settings_keys_detail = false;
+        model.settings_more_keys_detail = false;
         model.settings_scroll = 0.0f;
         model.settings_scroll_max = 0.0f;
         capture_idx = -1;
@@ -1973,6 +2132,15 @@ struct Shell {
         if (flat >= 0 && g >= 0 && g < keys::GroupCount && slot >= 0 &&
             slot < model.keys.group_count(g)) {
             capture_idx = ui::kKeyCaptureHorizBase + flat;
+            model.toast.clear();
+        }
+        return true;
+    }
+    bool click_brick_key(const std::wstring& id) {
+        // 无轨接取键组：点键块 → 捕获新按键
+        const int b = id_number(id, ui::ids::kBrickKeyPrefix);
+        if (b >= 0 && b < keys::BrickKeyCount) {
+            capture_idx = ui::kKeyCaptureBrickBase + b;
             model.toast.clear();
         }
         return true;
@@ -2026,6 +2194,7 @@ struct Shell {
         static constexpr PrefixEntry kTable[] = {
             {ui::ids::kLibFilterPrefix, &Shell::click_lib_filter},
             {ui::ids::kLibFoldtypePrefix, &Shell::click_lib_foldtype},
+            {ui::ids::kLibModePrefix, &Shell::click_lib_mode},
             {ui::ids::kChartPrefix, &Shell::click_chart},
             {ui::ids::kEditorAtPrefix, &Shell::click_editor_at},
             {ui::ids::kEditorHoldPrefix, &Shell::click_editor_hold},
@@ -2042,6 +2211,9 @@ struct Shell {
             {ui::ids::kHorizKeyPrefix, &Shell::click_horiz_key},
             {ui::ids::kHorizAddPrefix, &Shell::click_horiz_add},
             {ui::ids::kHorizDelPrefix, &Shell::click_horiz_del},
+            {ui::ids::kBrickKeyPrefix, &Shell::click_brick_key},
+            {ui::ids::kEditorXHeadPrefix, &Shell::click_editor_xhead},
+            {ui::ids::kEditorXTailPrefix, &Shell::click_editor_xtail},
         };
         for (const PrefixEntry& e : kTable)
             if (starts_with(id, e.prefix)) return (this->*e.fn)(id);
@@ -2123,6 +2295,7 @@ struct Shell {
                     model.fold_panel_keys = model.editor_fold_keys();
                     model.fold_panel_horiz = model.editor_fold_horizontal();
                 }
+                model.fold_panel_brick = model.editor_is_brick();
                 model.fold_panel_visible = true;
             }
         } else if (id == ui::ids::kEditorFoldAction) {
@@ -2133,6 +2306,8 @@ struct Shell {
         } else if (id == ui::ids::kEditorQuantize) {
             if (model.editor_is_folded()) {
                 notify(L"折叠谱不提供量化；节奏对齐请到 7 键原谱编辑");
+            } else if (model.editor_is_brick()) {
+                notify(L"无轨接取谱不提供量化；节奏在转换时已由原 7 键谱确定");
             } else if (model.editor_chart().multi_tempo) {
                 notify(L"多段变速谱的 BPM 只记录首段，不支持网格量化");
             } else if (!model.editor_loaded() || model.editor_chart().notes.empty()) {
@@ -2176,6 +2351,8 @@ struct Shell {
         } else if (id == ui::ids::kEditorClear) {
             if (model.editor_is_folded()) {
                 notify(L"折叠谱不能清空音符；请先「还原普通谱」或到 7 键原谱编辑");
+            } else if (model.editor_is_brick()) {
+                notify(L"无轨接取谱不能清空音符；请到原 7 键谱编辑后重新转换");
             } else if (model.recording) {
                 notify(L"正在按键记录，请先按 Esc / F2 结束记录");
             } else {
@@ -2286,8 +2463,7 @@ struct Shell {
                        : L"演奏时点击穿透：关 · 悬浮层会接收鼠标（下次开始跟弹生效）");
         } else if (id == ui::ids::kSetKeysCard) {
             // 改绑轨道键 = 截获按键输入（默认键位直接透传不拦截），须先完成风险告知授权
-            if (!studio::consent_valid(model.settings.consent)) {
-                const std::wstring msg =
+            if (!studio::consent_valid(model.settings.consent)) {                const std::wstring msg =
                     L"「游戏键位设置」内改 7 个轨道键属于截获按键输入：\n"
                     L"游戏内轨道键固定为 A S D F J K L，改绑后按自定义键时由本软件拦截，"
                     L"并向游戏发送该轨固定键（如轨道 1 改 Z → 按 Z 游戏收到 A）。\n"
@@ -2316,10 +2492,20 @@ struct Shell {
             model.settings_keys_detail = false;
             model.settings_scroll = 0.0f;
             capture_idx = -1;
+        } else if (id == ui::ids::kSetMoreKeysCard) {
+            model.settings_more_keys_detail = true;
+            model.settings_scroll = 0.0f;
+            capture_idx = -1;
+            model.toast.clear();
+        } else if (id == ui::ids::kSetMoreKeysBack) {
+            model.settings_more_keys_detail = false;
+            model.settings_scroll = 0.0f;
+            capture_idx = -1;
         } else if (id == ui::ids::kSetKeysReset) {
             model.reset_keys();
             capture_idx = -1;
-            commit(L"键位已恢复默认（含 2K 键组：F D S A / J K L ;；1K 键组：F D S A J K L ;）");
+            commit(L"键位已恢复默认（含 2K 键组：F D S A / J K L ;；1K 键组：F D S A J K L ;；"
+                   L"无轨接取：左移 ← / 右移 → / 加速 Shift）");
         } else if (id == ui::ids::kSetRealign) {
             do_measure();
         } else if (id == ui::ids::kSetMeasureSave) {
@@ -2365,13 +2551,9 @@ struct Shell {
 
     void on_click(const std::wstring& id) {
         if (on_click_modal(id)) return;
-        // 左下角版本状态卡：无论是否最新，整卡点击都跳转 Releases 下载页
-        if (id == ui::ids::kSideUpdate) {
-            open_url(kUrlReleases);
-            return;
-        }
-        // 设置-高级「版本与状态」卡：有新版本时跳转下载页；其余状态点击只触发一次手动检查
-        if (id == ui::ids::kSetUpdateCard) {
+        // 左下角版本状态卡 / 设置-高级「版本与状态」卡：功能一致——
+        // 有新版本时点击跳转下载页；其余状态（已是最新 / 失败 / 未检查）点击只触发一次手动检查
+        if (id == ui::ids::kSideUpdate || id == ui::ids::kSetUpdateCard) {
             if (model.update_state == UpdateState::Available) {
                 open_url(kUrlReleases);
             } else {
@@ -2380,9 +2562,10 @@ struct Shell {
             return;
         }
         // 正在改键时点了别处：取消改键，再照常处理这次点击
-        // （点另一条改键项 / 横向2K 键块 / ＋ 添加 时由各自分支重新设定捕获目标）
+        // （点另一条改键项 / 布谷快跑键块 / ＋ 添加 时由各自分支重新设定捕获目标）
         if (capture_idx >= 0 && !starts_with(id, ui::ids::kKeyBindPrefix) &&
-            !starts_with(id, ui::ids::kHorizKeyPrefix) && !starts_with(id, ui::ids::kHorizAddPrefix))
+            !starts_with(id, ui::ids::kHorizKeyPrefix) && !starts_with(id, ui::ids::kHorizAddPrefix) &&
+            !starts_with(id, ui::ids::kBrickKeyPrefix))
             capture_idx = -1;
         // 按键记录中：再点记录按钮=结束；点别处先落盘这次录制，再照常分发
         if (model.recording) {
@@ -2417,8 +2600,35 @@ struct Shell {
     void on_capture_key(int vk) {
         const int idx = capture_idx;
         capture_idx = -1;
+        vk = normalize_key_vk(vk);
         if (vk == keys::kEsc) {
             notify(L"已取消改键");
+            invalidate();
+            return;
+        }
+        if (idx >= ui::kKeyCaptureBrickBase) {
+            // 无轨接取三键（左移 / 右移 / 加速）
+            const int b = idx - ui::kKeyCaptureBrickBase;
+            if (b < 0 || b >= keys::BrickKeyCount) { invalidate(); return; }
+            const int before = model.keys.brick_get(b);
+            std::wstring err;
+            if (!model.brick_bind_key(b, vk, &err)) {
+                notify(err);
+                invalidate();
+                return;
+            }
+            const std::wstring nm = brick_binding_name(b);
+            const std::wstring keyTxt = key_label(vk);
+            if (before == vk) {
+                notify(L"「" + nm + L"」保持 " + keyTxt);
+                invalidate();
+                return;
+            }
+            const std::wstring msg =
+                L"「" + nm + L"」" + key_label(before) + L" → " + keyTxt +
+                L" · 已保存，下次开始跟弹生效";
+            if (save_settings()) notify(msg);
+            else notify(L"已改键，但保存 settings.ini 失败（仅本次运行有效）");
             invalidate();
             return;
         }
@@ -2632,6 +2842,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_CREATE:
+        g_live_main_hwnd.store(hwnd, std::memory_order_release);
         SetTimer(hwnd, kTimerId, kTimerMs, nullptr);
         DragAcceptFiles(hwnd, TRUE);
         sh->create_field_edits();
@@ -2707,6 +2918,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             sh->editor_scroll_to_y(GET_Y_LPARAM(lp));
             return 0;
         }
+        if (sh->drag_mode == 4) {
+            sh->preview_x_drag_to(GET_X_LPARAM(lp));
+            return 0;
+        }
         if (sh->drag_mode == 1) {
             sh->preview_seek_to_x(GET_X_LPARAM(lp));
             return 0;
@@ -2777,6 +2992,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetCapture(hwnd);
             return 0;
         }
+        // 轨道预览：按住已选中音符 → 开始横向拖动（无轨接取改 x / 普通谱改键位 / 折叠谱改显示轨；
+        // 未换轨则松手按纯点击处理，不写谱面）
+        if (starts_with(id, ui::ids::kEditorNotePrefix) &&
+            sh->preview_x_drag_begin_at(id_number(id, ui::ids::kEditorNotePrefix), mx)) {
+            SetCapture(hwnd);
+            return 0;
+        }
         if (id == ui::ids::kEditorTrack) return 0;   // 判定线固定，轨道区响应滚轮滚动谱面 / Ctrl+滚轮缩放
         if (id == ui::ids::kEditorSplit) {
             sh->split_begin(my);
@@ -2821,6 +3043,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (sh->settings_sb_drag) {
             sh->settings_sb_drag = false;
+            ReleaseCapture();
+            return 0;
+        }
+        if (sh->drag_mode == 4) {
+            sh->preview_x_drag_finish(true);
             ReleaseCapture();
             return 0;
         }
@@ -3169,6 +3396,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        g_live_main_hwnd.store(nullptr, std::memory_order_release);
         KillTimer(hwnd, kTimerId);
         sh->preview_audio.stop();
         sh->destroy_field_edits();

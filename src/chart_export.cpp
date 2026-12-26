@@ -210,10 +210,17 @@ ChartExportResult chart_export_midi_bytes(const Chart& c, const ExportMeta& meta
         return a.order < b.order;
     });
 
-    std::string trk;
-
     // FF 03 轨名
     std::string title = single_line(meta.title.empty() ? c.title : meta.title);
+    // 4GB 上限先按事件数估算：每事件最坏 4 字节 VLQ 冗余 + 3 字节消息；
+    // 提前拒绝，避免构造巨型 trk 后才失败（保留尾部精确校验）。
+    const unsigned long long worst =
+        16ull + static_cast<unsigned long long>(title.size()) + 4ull +
+        static_cast<unsigned long long>(evs.size()) * 7ull + 4ull;
+    if (worst > 0xFFFFFFFFull)
+        return fail("E_RANGE", "MIDI 轨道数据超过 4GB 上限，无法导出");
+    std::string trk;
+    trk.reserve(static_cast<size_t>(worst));
     if (!title.empty()) {
         trk.push_back('\0');
         trk.push_back(static_cast<char>(0xFF));

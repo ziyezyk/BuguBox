@@ -64,7 +64,7 @@ const char* fold_pattern_name(FoldPattern p);
 // 不改 Note.lane 等其它字段，也不改 chart.fold_keys / event_mode）。
 // 要求 notes 已按 at 升序；同刻和弦（≤15ms）整组落在同一显示轨。
 // 每轨负载尽量均衡（雨露均沾），确定性地只依赖节奏，不随机（散键的并列打破用固定散列）。
-// 返回音符数；n 非法返回 -1。
+// 返回音符数；n 非法或 notes 未按 at 升序返回 -1（不修改数组）。
 int fold_layout_notes(Note* notes, size_t count, int n);
 
 // 编辑期一次性转换：把普通谱变成 n 键折叠谱（复制/落盘由调用方负责）。
@@ -87,6 +87,7 @@ struct FoldUnit {
     int64_t end = 0;                // 单元结束（最后一个成员 at + hold）
     std::vector<int> lanes;         // 原始音级，按 at 升序
     std::vector<int64_t> ats;       // 与 lanes 对应
+    std::vector<int> views;         // 每个成员合并前的显示轨（note_view）；与 ats/lanes 对齐，供跟弹层画“糖葫芦”小音符
     std::vector<size_t> indices;    // 成员在 notes 里的下标（合并视图用）
     bool empty() const { return lanes.empty(); }
 };
@@ -97,5 +98,28 @@ std::vector<FoldUnit> fold_collect_units(const Note* notes, size_t count);
 
 // 下一个未被占用的 merge_group id（用于编辑页"合并为长按"分配组号）。
 int fold_next_group(const Note* notes, size_t count);
+
+// ---- 无轨接取横向坐标自动生成（见 docs/无轨接取玩法设计方案.md 第 4 节） ----
+// 按相邻起点间隔（IOI，>300ms 切组、≤300ms 留组，且每组最多 10 个音符）分组：组头按原始音级线性映射到 0..1000，
+// 组内按阶梯累加（方向由组头决定：1/2 向右、6/7 向左、3/4/5 参考上一组少侧、相等/无上一组向右；
+// 步长 = 归一化按键宽度 × IOI/500ms；长条尾部用 hold 替 IOI），越界按边界折返并反向，
+// 最后按 Shift 两倍速可达距离夹取（reach = 2 × 1000/0.7 × dt）。结果写回每个 Note 的 x_head/x_tail
+// （0..1000 整数；短音 x_tail = x_head）。要求 notes 已按 at 升序。
+// 返回处理的音符数。
+int brick_auto_layout(Chart& chart);
+constexpr double kBrickNormKeyWidth = 180.0;   // 归一化按键宽度默认示意值（生成算法用）
+constexpr int64_t kBrickGroupIoiUs = 300000;   // 起点间隔分组阈值：>300ms 开新组
+constexpr int kBrickGroupMaxNotes = 10;        // 每组音符数上限（含组头）：满后下一音即使 IOI≤300ms 也另起新组
+constexpr int64_t kBrickStepIoiUs = 500000;    // 步长归一化参考间隔：正好 500ms 时步长 = 一个按键宽度
+constexpr double kBrickTraverseSec = 0.7;      // 盘子从活动区一端匀速到另一端的常速耗时（秒）
+
+// 无轨接取移动键是否视为玩家按住：钩子层记录的物理按住态优先；异步键态兜底只在
+// “该键当前不是本软件自动注入的按下态”时采信，避免移动键与注入的游戏原键重合
+// （如移动键 = A/D、游戏原键也是 A/D）时，自动发键被误当成玩家在按移动键。
+// hook_held = 钩子记录的物理按住态；injected_down = 该 vk 当前处于本软件注入按下态；
+// async_down = GetAsyncKeyState 的全局按下态（已排除注入态后的兜底值也可直接传入）。
+inline bool brick_move_key_down(bool hook_held, bool injected_down, bool async_down) {
+    return hook_held || (!injected_down && async_down);
+}
 
 } // namespace xg

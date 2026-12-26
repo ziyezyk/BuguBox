@@ -111,16 +111,13 @@ std::vector<std::pair<std::wstring, Grade>> load(const std::wstring& base_dir) {
     if (base_dir.empty()) return out;
     std::string text;
     if (!xg::file_read_all(ratings_path(base_dir), text)) return out;
-    if (text.size() >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB &&
-        (unsigned char)text[2] == 0xBF)
-        text.erase(0, 3);   // 跳过 UTF-8 BOM
     size_t pos = 0;
     while (pos < text.size()) {
         size_t eol = text.find('\n', pos);
         if (eol == std::string::npos) eol = text.size();
         const std::string line = text.substr(pos, eol - pos);
         pos = eol < text.size() ? eol + 1 : text.size();
-        const size_t tab = line.rfind('\t');
+        const size_t tab = line.find('\t');
         if (tab == std::string::npos) continue;
         const std::wstring key = trim_ws(xg::from_u8(line.substr(0, tab)));
         const std::string tok = xg::u8_trim(line.substr(tab + 1));

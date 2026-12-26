@@ -12,6 +12,7 @@
 #include <direct.h>   // _wmkdir / _wrmdir / _wunlink：建/清隔离临时目录
 
 #include "studio_model.h"
+#include "key_fold.h"
 
 using studio::StudioModel;
 
@@ -158,6 +159,21 @@ int main() {
         check(m.preview_pos == 1.0, "preview scroll clamps at end");
         m.preview_zoom = 1.0;
         m.preview_pos = 0.0;
+        // 轨道缩放档位：默认/适应 2×，最高 20×，新增 18×/20× 两档
+        m.preview_zoom_fit();
+        check(std::fabs(m.preview_zoom - 2.0) < 1e-9, "zoom fit returns to default 2x");
+        m.preview_zoom = 2.0;
+        for (int i = 0; i < 12; ++i) m.preview_zoom_in();
+        check(std::fabs(m.preview_zoom - 20.0) < 1e-9, "zoom in caps at 20x");
+        m.preview_zoom_out();
+        check(std::fabs(m.preview_zoom - 18.0) < 1e-9, "zoom out step 18x");
+        m.preview_zoom_in();
+        check(std::fabs(m.preview_zoom - 20.0) < 1e-9, "zoom in 18x -> 20x");
+        m.preview_zoom_fit();
+        m.preview_zoom_out();
+        check(std::fabs(m.preview_zoom - 1.5) < 1e-9, "zoom out from 2x -> 1.5x");
+        m.preview_zoom_in();
+        check(std::fabs(m.preview_zoom - 2.0) < 1e-9, "zoom in 1.5x -> 2x");
     }
     // 点击轨道预览音符：对应事件表行滚到顶部并选中，预览时间轴不变
     {
@@ -522,7 +538,7 @@ int main() {
         _wrmdir(dir.c_str());
     }
     {
-        // 横向2K：fold: 2 + fold_style: horizontal；摘要标签、头部写回、还原后清除
+        // 布谷快跑：fold: 2 + fold_style: horizontal；摘要标签、头部写回、还原后清除
         const std::wstring dir = L".\\test_fold_h2k_tmp";
         const std::wstring chartsDir = dir + L"\\charts";
         _wmkdir(dir.c_str());
@@ -538,15 +554,15 @@ int main() {
         check(f.add_chart_from_text(origRel, origText) && f.open_editor(0),
               "h2k: original chart opened");
         const std::wstring bad = f.editor_convert_fold(4, true);
-        check(bad.find(L"横向2K 仅支持 2 键") != std::wstring::npos && !f.editor_is_folded(),
+        check(bad.find(L"布谷快跑仅支持 2 键") != std::wstring::npos && !f.editor_is_folded(),
               "h2k: horizontal rejected for non-2 keys");
         const std::wstring msg = f.editor_convert_fold(2, true);
         check(f.editor_is_folded() && f.editor_fold_keys() == 2 && f.editor_fold_horizontal(),
               "h2k: editor switched to horizontal 2k",
               std::string(msg.begin(), msg.end()));
         check(f.editor_chart().fold_horizontal, "h2k: chart flag set");
-        const std::wstring copyAbs = dir + L"\\charts\\横向测试-2k横向.xbgd";
-        check(f.editor_path() == copyAbs, "h2k: copy path is -2k横向");
+        const std::wstring copyAbs = dir + L"\\charts\\横向测试-布谷快跑.xbgd";
+        check(f.editor_path() == copyAbs, "h2k: copy path is -布谷快跑");
         std::string copyText;
         check(xg::file_read_all(copyAbs, copyText) &&
                   copyText.find("fold: 2") != std::string::npos &&
@@ -554,9 +570,9 @@ int main() {
               "h2k: copy file carries fold + fold_style headers");
         const auto& cs = f.charts().back();
         check(cs.fold_keys == 2 && cs.fold_horizontal &&
-                  cs.title == L"横向测试-2k横向" &&
-                  cs.source.find(L"横向2K") != std::wstring::npos,
-              "h2k: summary marks horizontal 2k and title ends with 横向");
+                  cs.title == L"横向测试-布谷快跑" &&
+                  cs.source.find(L"布谷快跑") != std::wstring::npos,
+              "h2k: summary marks 布谷快跑 and title ends with -布谷快跑");
         const std::wstring un = f.editor_unfold();
         check(!f.editor_is_folded() && !f.editor_chart().fold_horizontal,
               "h2k: unfold clears horizontal flag", std::string(un.begin(), un.end()));
@@ -1181,14 +1197,17 @@ int main() {
         const std::string f2 = "title: 两键谱\nbpm: 120\nstep: 8\nmode: event\nfold: 2\n\n@0 1 280 2 -1\n";
         const std::string f5 = "title: 五键谱\nbpm: 120\nstep: 8\nmode: event\nfold: 5\n\n@0 1 280 2 -1\n";
         const std::string f5b = "title: 另一首五键谱\nbpm: 120\nstep: 8\nmode: event\nfold: 5\n\n@0 2 280 3 -1\n";
+        const std::string fh = "title: 横向两键谱\nbpm: 120\nstep: 8\nmode: event\nfold: 2\nfold_style: horizontal\n\n@0 1 280 1 -1\n";
         const std::string normal = "title: 普通谱\nbpm: 120\nstep: 4\nmode: event\n\n@0 1 280\n";
         const std::wstring r2 = L"charts\\两键谱.xbgd";
         const std::wstring r5 = L"charts\\五键谱.xbgd";
         const std::wstring r5b = L"charts\\另一首五键谱.xbgd";
+        const std::wstring rh = L"charts\\横向两键谱.xbgd";
         const std::wstring rn = L"charts\\普通谱.xbgd";
         xg::file_write_all(dir + L"\\" + r2, f2);
         xg::file_write_all(dir + L"\\" + r5, f5);
         xg::file_write_all(dir + L"\\" + r5b, f5b);
+        xg::file_write_all(dir + L"\\" + rh, fh);
         xg::file_write_all(dir + L"\\" + rn, normal);
 
         StudioModel fm;
@@ -1196,6 +1215,7 @@ int main() {
         fm.add_chart_from_text(r2, f2);
         fm.add_chart_from_text(r5, f5);
         fm.add_chart_from_text(r5b, f5b);
+        fm.add_chart_from_text(rh, fh);
         fm.add_chart_from_text(rn, normal);
         auto has_title = [](const StudioModel& m, const wchar_t* t) {
             for (int i : m.visible())
@@ -1209,9 +1229,10 @@ int main() {
         };
 
         fm.set_filter(studio::Filter::Folded);
-        check(fm.fold_type() == 0 && fm.visible().size() == 3,
+        check(fm.fold_type() == 0 && fm.visible().size() == 4,
               "fold type: Folded library defaults to all folded charts");
-        check(has_title(fm, L"五键谱") && has_title(fm, L"两键谱") && !has_title(fm, L"普通谱"),
+        check(has_title(fm, L"五键谱") && has_title(fm, L"两键谱") &&
+                  has_title(fm, L"横向两键谱-布谷快跑") && !has_title(fm, L"普通谱"),
               "fold type: all folded charts listed, normal chart excluded");
 
         fm.set_fold_type(5);
@@ -1219,14 +1240,18 @@ int main() {
                   !has_title(fm, L"两键谱"),
               "fold type: 5-key filter shows only 5-key folded charts");
         fm.set_fold_type(2);
-        check(fm.visible().size() == 1 && has_title(fm, L"两键谱"),
-              "fold type: 2-key filter shows only 2-key folded chart");
+        check(fm.visible().size() == 1 && has_title(fm, L"两键谱") &&
+                  !has_title(fm, L"横向两键谱-布谷快跑"),
+              "fold type: 2-key filter shows only 2-key folded chart, not 布谷快跑");
+        fm.set_fold_type(7);
+        check(fm.visible().size() == 1 && has_title(fm, L"横向两键谱-布谷快跑"),
+              "fold type: 布谷快跑 filter shows only horizontal 2-key chart");
         fm.set_fold_type(3);
         check(fm.visible().empty(), "fold type: empty type shows no chart");
         fm.set_fold_type(99);
-        check(fm.fold_type() == 6 && fm.visible().empty(), "fold type: out-of-range clamps to 6");
+        check(fm.fold_type() == 8 && fm.visible().empty(), "fold type: out-of-range clamps to 8");
         fm.set_fold_type(-1);
-        check(fm.fold_type() == 0 && fm.visible().size() == 3, "fold type: 0 restores all folded charts");
+        check(fm.fold_type() == 0 && fm.visible().size() == 4, "fold type: 0 restores all folded charts");
 
         // 类型筛选与搜索叠加
         fm.set_fold_type(5);
@@ -1267,7 +1292,7 @@ int main() {
         fm.set_filter(studio::Filter::All);
         check(fm.fold_type() == 0, "fold type: switching filter out of Folded clears type");
         fm.set_filter(studio::Filter::Folded);
-        check(fm.fold_type() == 0 && fm.visible().size() == 3,
+        check(fm.fold_type() == 0 && fm.visible().size() == 4,
               "fold type: re-entering Folded starts from all charts");
 
         for (int i = (int)fm.charts().size() - 1; i >= 0; --i)
@@ -1726,6 +1751,387 @@ int main() {
         _wunlink((dir + L"\\" + legacyRel2).c_str());
         _wrmdir(chartsDir.c_str());
         _wrmdir(dir.c_str());
+    }
+
+    {
+        // 无轨接取：复制转换、x 自动生成、只改 x（撤销/重做/回写）、曲库筛选
+        const std::wstring dir = L".\\test_brick_tmp";
+        const std::wstring chartsDir = dir + L"\\charts";
+        _wmkdir(dir.c_str());
+        _wmkdir(chartsDir.c_str());
+        const std::string origText =
+            "title: 无轨原谱\nbpm: 120\nstep: 8\nlead: 2000ms\nmode: event\n\n"
+            "@0 1 100\n@500 1 100\n@1000 5 400\n";
+        const std::wstring origRel = L"charts\\无轨原谱.xbgd";
+        const std::wstring origAbs = dir + L"\\" + origRel;
+        xg::file_write_all(origAbs, origText);
+
+        StudioModel bm;
+        bm.set_base_dir(dir);
+        check(bm.add_chart_from_text(origRel, origText) && bm.open_editor(0),
+              "brick: original chart opened");
+        const std::wstring msg = bm.editor_convert_brick();
+        check(bm.editor_is_brick() && bm.editor_chart().play_brick,
+              "brick: editor switched to brick copy", std::string(msg.begin(), msg.end()));
+        check(bm.editor_chart().notes.size() == 3 &&
+                  bm.editor_chart().notes[0].x_head >= 0 &&
+                  bm.editor_chart().notes[2].x_head >= 0 &&
+                  bm.editor_chart().notes[2].x_tail >= 0,
+              "brick: auto layout generated x for all notes");
+        const auto& brows = bm.editor_view_rows();
+        check(brows.size() == 3 &&
+                  brows[0].x_head == bm.editor_chart().notes[0].x_head &&
+                  brows[2].x_head == bm.editor_chart().notes[2].x_head &&
+                  brows[2].x_tail == bm.editor_chart().notes[2].x_tail,
+              "brick: view rows carry x_head/x_tail for table display");
+        const std::wstring copyAbs = dir + L"\\charts\\无轨原谱-无轨接取.xbgd";
+        check(bm.editor_path() == copyAbs, "brick: copy path ends with -无轨接取");
+        std::string origAfter, copyText;
+        xg::file_read_all(origAbs, origAfter);
+        check(origAfter == origText, "brick: original file bytes unchanged");
+        check(xg::file_read_all(copyAbs, copyText) &&
+                  copyText.find("play: brick") != std::string::npos &&
+                  copyText.find("mode: event") != std::string::npos,
+              "brick: copy file carries play: brick + event mode");
+        const auto& bs = bm.charts().back();
+        check(bs.play_brick && bs.title == L"无轨原谱-无轨接取" &&
+                  bs.source.find(L"无轨接取") != std::wstring::npos,
+              "brick: summary carries play_brick flag and label");
+        // 已是无轨接取谱：再次转换被拒绝（不能把无轨接取谱再套一层副本）
+        const std::wstring msg2 = bm.editor_convert_brick();
+        check(msg2.find(L"已是无轨接取谱") != std::wstring::npos,
+              "brick: converting a brick chart is rejected", std::string(msg2.begin(), msg2.end()));
+
+        // 曲库筛选：玩法筛选 8 只含无轨接取；1 键筛选不含无轨接取；全部不混入
+        bm.set_filter(studio::Filter::Folded);
+        bm.set_search(L"");
+        bm.set_fold_type(8);
+        bool has_brick = false, non_brick_in_8 = false;
+        for (int idx : bm.visible()) {
+            if (bm.charts()[(size_t)idx].play_brick) has_brick = true;
+            else non_brick_in_8 = true;
+        }
+        check(has_brick && !non_brick_in_8, "brick: filter type 8 lists only brick charts");
+        bm.set_fold_type(1);
+        bool any_brick_in_1 = false;
+        for (int idx : bm.visible())
+            if (bm.charts()[(size_t)idx].play_brick) any_brick_in_1 = true;
+        check(!any_brick_in_1, "brick: 1-key filter excludes brick charts");
+        bm.set_fold_type(0);
+        bool brick_in_folded = false;
+        for (int idx : bm.visible())
+            if (bm.charts()[(size_t)idx].play_brick) brick_in_folded = true;
+        check(brick_in_folded, "brick: folded library includes brick charts");
+        bm.set_filter(studio::Filter::All);
+        bool brick_in_all = false;
+        for (int idx : bm.visible())
+            if (bm.charts()[(size_t)idx].play_brick) brick_in_all = true;
+        check(!brick_in_all, "brick: 全部 does not mix brick charts");
+
+        // 编辑页：只允许改 x，节奏 / 音级 / 时值锁定
+        check(!bm.editor_cycle_lane(0).empty() &&
+                  bm.editor_chart().notes[0].lane == 0,
+              "brick: lane edit rejected");
+        check(!bm.editor_insert_lane(1, 20).empty() && bm.editor_chart().notes.size() == 3,
+              "brick: insert rejected");
+        check(bm.editor_input_begin(0, 0, 20).find(L"无轨接取") != std::wstring::npos,
+              "brick: at/hold inline edit rejected");
+        const int x0 = bm.editor_chart().notes[0].x_head;
+        check(bm.editor_input_begin(0, 3, 20).empty() && bm.editor_edit_active,
+              "brick: x头 inline edit begins");
+        bm.editor_input_digit(L'4');
+        bm.editor_input_digit(L'2');
+        const std::wstring setmsg = bm.editor_input_commit(20);
+        check(bm.editor_chart().notes[0].x_head == 42 &&
+                  bm.editor_chart().notes[0].x_tail == 42 && bm.editor_chart().notes[0].at == 0,
+              "brick: short note x_head/x_tail updated, timing untouched");
+        check(bm.editor_undo(20).find(L"撤销") != std::wstring::npos &&
+                  bm.editor_chart().notes[0].x_head == x0,
+              "brick: x edit undoable");
+        bm.editor_redo(20);
+        check(bm.editor_chart().notes[0].x_head == 42, "brick: x edit redo");
+        // 长条可单独改 x尾；短音拒绝改 x尾
+        const int tail_before = bm.editor_chart().notes[2].x_tail;
+        check(bm.editor_input_begin_x(2, 1, 20).empty(), "brick: long x尾 edit begins");
+        bm.editor_input_digit(L'9');
+        bm.editor_input_digit(L'9');
+        bm.editor_input_digit(L'9');
+        bm.editor_input_commit(20);
+        check(bm.editor_chart().notes[2].x_tail == 999 && tail_before != 999,
+              "brick: long x_tail updated independently");
+        check(bm.editor_input_begin_x(0, 1, 20).find(L"短音") != std::wstring::npos,
+              "brick: short note has no x尾 field");
+
+        // 轨道预览横向拖动：拖动中不改左侧数值，松手提交并显示新值，可撤销
+        bm.editor_select_row(0);
+        check(bm.preview_x_drag_begin(0), "drag: selected short note begins");
+        bm.preview_x_drag_set(100.0);
+        check(bm.preview_x_drag && bm.preview_x_drag_head > 141.9 &&
+                  bm.preview_x_drag_head < 142.1 &&
+                  bm.editor_chart().notes[0].x_head == 42,
+              "drag: preview moves while chart value stays");
+        const std::wstring dmsg = bm.preview_x_drag_commit(20);
+        check(!bm.preview_x_drag && bm.editor_chart().notes[0].x_head == 142 &&
+                  bm.editor_chart().notes[0].x_tail == 142 &&
+                  dmsg.find(L"42 → 142") != std::wstring::npos,
+              "drag: commit writes new x on release");
+        check(bm.editor_undo(20).find(L"撤销") != std::wstring::npos &&
+                  bm.editor_chart().notes[0].x_head == 42,
+              "drag: drag edit undoable");
+        check(bm.preview_x_drag_begin(0), "drag: begin again");
+        bm.preview_x_drag_set(-9999.0);
+        check(bm.preview_x_drag_head == 0.0 && bm.preview_x_drag_tail == 0.0,
+              "drag: clamps at left edge");
+        bm.preview_x_drag_cancel();
+        check(!bm.preview_x_drag && bm.editor_chart().notes[0].x_head == 42,
+              "drag: cancel leaves chart untouched");
+        bm.editor_select_row(2);
+        check(!bm.preview_x_drag_begin(0), "drag: unselected note rejected");
+        check(bm.preview_x_drag_begin(2), "drag: selected long note begins");
+        const int lh = bm.editor_chart().notes[2].x_head;
+        bm.preview_x_drag_set(10.0);
+        check(bm.preview_x_drag_head > lh + 0.9 && bm.preview_x_drag_tail == 1000.0,
+              "drag: long note shifts both ends, clamps tail at 1000");
+        bm.preview_x_drag_set(-30.0);
+        check(bm.preview_x_drag_head > lh - 30.01 && bm.preview_x_drag_head < lh - 29.99,
+              "drag: long note moves both ends together");
+        const std::wstring lmsg = bm.preview_x_drag_commit(20);
+        check(bm.editor_chart().notes[2].x_head == lh - 30 &&
+                  bm.editor_chart().notes[2].x_tail == 969 &&
+                  lmsg.find(L"x尾") != std::wstring::npos,
+              "drag: long note commit applies both ends");
+
+        // 无轨接取：输入框打开时 +/− 也可调整 x（以框内已输入值为基准，步进 10）
+        check(bm.editor_input_begin_x(2, 1, 20).empty() && bm.editor_edit_active,
+              "brick: x尾 input opened for +/-");
+        bm.editor_input_digit(L'1');
+        bm.editor_input_digit(L'2');
+        bm.editor_input_digit(L'3');
+        const std::wstring adj1 = bm.editor_adjust(1, 20);
+        check(bm.editor_chart().notes[2].x_tail == 133 && bm.editor_edit_active &&
+                  bm.editor_edit_buf == L"133" && adj1.find(L"x尾") != std::wstring::npos,
+              "brick: + adjusts typed x value by 10", std::string(adj1.begin(), adj1.end()));
+        const std::wstring adj2 = bm.editor_adjust(-1, 20);
+        check(bm.editor_chart().notes[2].x_tail == 123 && bm.editor_edit_active &&
+                  bm.editor_edit_buf == L"123" && adj2.find(L"x尾") != std::wstring::npos,
+              "brick: - adjusts x value by -10");
+        bm.editor_input_cancel();
+        check(!bm.editor_edit_active && bm.editor_chart().notes[2].x_tail == 123,
+              "brick: +/- edits stay committed after cancel");
+
+        // 保存：写回 play: brick 与 x，以及更新摘要
+        std::wstring smsg, serr;
+        check(bm.editor_save(&smsg, &serr), "brick: save succeeds", xg::to_u8(serr));
+        std::string saved;
+        check(xg::file_read_all(copyAbs, saved) &&
+                  saved.find("play: brick") != std::string::npos &&
+                  saved.find("@0 1 100 42") != std::string::npos &&
+                  saved.find("@1000 5 400 ") != std::string::npos,
+              "brick: save writes x changes with play header");
+
+        // 键位：无轨接取三键（左/右/加速）校验
+        std::wstring kerr;
+        check(bm.keys.brick_get(0) == studio::keys::kLeft &&
+                  bm.keys.brick_get(1) == studio::keys::kRight &&
+                  bm.keys.brick_get(2) == studio::keys::kShift,
+              "brick: default keys ← → Shift");
+        check(bm.brick_bind_key(0, 'Q', &kerr) && bm.keys.brick_get(0) == 'Q',
+              "brick: left key rebind");
+        check(!bm.brick_bind_key(1, 'Q', &kerr) && kerr.find(L"左移") != std::wstring::npos,
+              "brick: duplicate brick key rejected");
+        check(!bm.brick_bind_key(1, studio::keys::kEsc, &kerr),
+              "brick: unsupported key rejected");
+        check(bm.brick_bind_key(1, 'U', &kerr),
+              "brick: brick key may use a free letter key");
+        check(bm.brick_bind_key(1, studio::keys::kRight, &kerr),
+              "brick: restore right arrow");
+        check(!bm.brick_bind_key(1, 'A', &kerr),
+              "brick: brick key cannot reuse a lane key");
+        check(!bm.bind_key(0, studio::keys::kRight, &kerr),
+              "brick: lane key cannot reuse a brick key");
+        {
+            studio::KeyBindings clash = bm.keys;
+            clash.brick_set(0, 'A');
+            check(!studio::key_bindings_valid(clash),
+                  "brick: key_bindings_valid rejects brick/lane overlap");
+        }
+
+        _wunlink(origAbs.c_str());
+        _wunlink(copyAbs.c_str());
+        _wrmdir(chartsDir.c_str());
+        _wrmdir(dir.c_str());
+    }
+
+    std::printf("\n[12] 普通谱 / 折叠谱轨道预览横向拖动改轨道\n");
+    {
+        // 普通谱：拖动改键位 lane（拖动中仅预览，松手提交，可撤销）
+        StudioModel tm;
+        tm.set_base_dir(L".");
+        check(tm.new_chart(), "track drag: normal draft opens");
+        tm.editor_insert_lane(0, 20);
+        tm.editor_insert_lane(3, 20);
+        check(tm.editor_chart().notes.size() == 2 && tm.editor_chart().notes[0].lane == 0,
+              "track drag: two notes inserted");
+        tm.editor_select_row(0);
+        check(tm.preview_track_drag_begin(0), "track drag: selected note begins");
+        check(tm.preview_track_drag && !tm.preview_track_drag_view &&
+                  tm.preview_track_drag_cols == 7 && tm.preview_track_drag_col == 0,
+              "track drag: normal starts at lane 0, 7 cols");
+        tm.preview_track_drag_set_col(3);
+        check(tm.preview_track_drag_col == 3 && tm.editor_chart().notes[0].lane == 0,
+              "track drag: preview moves while chart lane stays");
+        const std::wstring tmsg = tm.preview_track_drag_commit(20);
+        check(!tm.preview_track_drag && tm.editor_chart().notes[0].lane == 3 &&
+                  tmsg.find(L"键位已改为 4") != std::wstring::npos,
+              "track drag: commit writes lane on release", std::string(tmsg.begin(), tmsg.end()));
+        check(tm.editor_undo(20).find(L"撤销") != std::wstring::npos &&
+                  tm.editor_chart().notes[0].lane == 0,
+              "track drag: lane edit undoable");
+        check(tm.preview_track_drag_begin(0), "track drag: begin again");
+        tm.preview_track_drag_set_col(99);
+        check(tm.preview_track_drag_col == 6, "track drag: clamps at right edge");
+        tm.preview_track_drag_set_col(-5);
+        check(tm.preview_track_drag_col == 0, "track drag: clamps at left edge");
+        check(tm.preview_track_drag_commit(20).empty() && tm.editor_chart().notes[0].lane == 0,
+              "track drag: unchanged lane commits nothing");
+        check(tm.preview_track_drag_begin(0), "track drag: begin for cancel");
+        tm.preview_track_drag_set_col(5);
+        tm.preview_track_drag_cancel();
+        check(!tm.preview_track_drag && tm.editor_chart().notes[0].lane == 0,
+              "track drag: cancel leaves chart untouched");
+        tm.editor_select_row(1);
+        check(!tm.preview_track_drag_begin(0), "track drag: unselected note rejected");
+    }
+    {
+        // 折叠谱：拖动改显示轨 view（原始音级 lane 不变）；合并组整组一起改
+        const std::wstring dir = L".\\test_track_drag_tmp";
+        const std::wstring chartsDir = dir + L"\\charts";
+        _wmkdir(dir.c_str());
+        _wmkdir(chartsDir.c_str());
+        const std::string foldedText =
+            "title: 拖动测试\nbpm: 120\nstep: 8\nlead: 2000ms\nmode: event\nfold: 4\n\n"
+            "@0 1 280 1 -1\n@400 2 280 2 -1\n@800 3 280 3 -1\n@1200 4 280 4 -1\n";
+        const std::wstring rel = L"charts\\拖动测试.xbgd";
+        const std::wstring abs = dir + L"\\" + rel;
+        xg::file_write_all(abs, foldedText);
+        StudioModel fm;
+        fm.set_base_dir(dir);
+        check(fm.add_chart_from_text(rel, foldedText) && fm.open_editor(0) &&
+                  fm.editor_is_folded() && fm.editor_fold_keys() == 4,
+              "track drag: folded chart opened");
+        // 模拟真实点击折叠谱预览音符：editor_reveal_row 只移动选择框并清空多选集合，
+        // 该行不在 editor_selected 里，也必须视为“已选中”允许拖动
+        fm.editor_selected.assign(1, 0);
+        fm.editor_reveal_row(1, 20);
+        check(fm.editor_selected.empty() && fm.editor_row == 1 &&
+                  fm.editor_preview_selected(1) && !fm.editor_preview_selected(0),
+              "track drag: folded revealed row counts as selected");
+        const int lane0 = fm.editor_chart().notes[1].lane;
+        const int v0 = xg::note_view(fm.editor_chart().notes[1]);
+        check(fm.preview_track_drag_begin(1), "track drag: folded note begins");
+        check(fm.preview_track_drag && fm.preview_track_drag_view &&
+                  fm.preview_track_drag_cols == 4 && fm.preview_track_drag_col == v0,
+              "track drag: folded starts at note view, 4 cols");
+        fm.preview_track_drag_set_col(3);
+        check(fm.preview_track_drag_col == 3 &&
+                  xg::note_view(fm.editor_chart().notes[1]) == v0,
+              "track drag: folded preview only, view unchanged");
+        const std::wstring vmsg = fm.preview_track_drag_commit(20);
+        check(!fm.preview_track_drag && xg::note_view(fm.editor_chart().notes[1]) == 3 &&
+                  fm.editor_chart().notes[1].lane == lane0 &&
+                  vmsg.find(L"显示轨已改为 4") != std::wstring::npos,
+              "track drag: folded commit writes view, keeps lane",
+              std::string(vmsg.begin(), vmsg.end()));
+        check(fm.editor_undo(20).find(L"撤销") != std::wstring::npos &&
+                  xg::note_view(fm.editor_chart().notes[1]) == v0,
+              "track drag: folded view edit undoable");
+
+        // 合并组：把 1 号音显示轨改到和 0 号一致后合并，再拖动其中一行 → 整组一起移动
+        check(fm.editor_set_view(1, xg::note_view(fm.editor_chart().notes[0])).find(L"显示轨") !=
+                  std::wstring::npos,
+              "track drag: align views for merge");
+        fm.editor_selected.clear();
+        fm.editor_row = 1;
+        fm.editor_toggle_select(0);
+        fm.editor_toggle_select(1);
+        const std::wstring mmsg = fm.editor_merge_selected(20);
+        const int gv0 = xg::note_view(fm.editor_chart().notes[0]);
+        const int rowg = fm.editor_view_row_of_note(0);
+        check(rowg >= 0 && fm.editor_view_rows()[(size_t)rowg].group >= 0,
+              "track drag: row 0-1 merged into group", std::string(mmsg.begin(), mmsg.end()));
+        // 选中合并行后开始拖动其中一个成员
+        fm.editor_select_row(rowg);
+        check(fm.preview_track_drag_begin(0), "track drag: merged note begins");
+        fm.preview_track_drag_set_col((gv0 + 1) % 4);
+        const std::wstring gmsg = fm.preview_track_drag_commit(20);
+        check(xg::note_view(fm.editor_chart().notes[0]) == (gv0 + 1) % 4 &&
+                  xg::note_view(fm.editor_chart().notes[1]) == (gv0 + 1) % 4 &&
+                  gmsg.find(L"显示轨") != std::wstring::npos,
+              "track drag: merged group moves together", std::string(gmsg.begin(), gmsg.end()));
+
+        _wunlink(abs.c_str());
+        _wrmdir(chartsDir.c_str());
+        _wrmdir(dir.c_str());
+    }
+
+    std::printf("\n[16] 普通 7 键谱不允许合并长按（仅折叠谱可合并；糖葫芦样式保留给折叠谱合并长条）\n");
+    {
+        StudioModel tm;
+        tm.set_base_dir(L".");
+        check(tm.new_chart(), "no plain merge: draft opens");
+        tm.editor_insert_lane(2, 20);
+        tm.editor_insert_lane(2, 20);
+        tm.editor_insert_lane(2, 20);
+        check(tm.editor_chart().notes.size() == 3 && !tm.editor_is_folded() &&
+                  !tm.editor_is_brick(),
+              "no plain merge: 3 notes in plain 7k chart");
+        tm.editor_select_row(0);
+        check(!tm.editor_toggle_select(0).empty() && tm.editor_selected == std::vector<int>({0}),
+              "no plain merge: multi-select rejected on plain chart");
+        const auto op = tm.editor_fold_op_state();
+        check(!op.usable && !op.split, "no plain merge: fold op button not usable");
+        const std::wstring mmsg = tm.editor_merge_selected(20);
+        check(mmsg.find(L"不支持合并") != std::wstring::npos &&
+                  tm.editor_chart().notes[0].merge_group == -1 &&
+                  tm.editor_chart().notes[1].merge_group == -1 &&
+                  tm.editor_chart().notes[2].merge_group == -1 &&
+                  tm.editor_view_rows().size() == 3,
+              "no plain merge: merge rejected, chart and rows unchanged",
+              std::string(mmsg.begin(), mmsg.end()));
+        check(tm.editor_unmerge_selected(20).find(L"不支持合并") != std::wstring::npos,
+              "no plain merge: split rejected too");
+
+        // 旧版写出的普通 7 键谱合并事件文件：载入后 view 与 merge_group 都归一，按独立音符显示
+        const std::string legacy =
+            "title: 旧普通合并\nbpm: 120\nstep: 8\nmode: event\n\n"
+            "@0 3 200 1 0\n@294 3 200 1 0\n@588 3 200 1 0\n";
+        xg::Chart lc;
+        xg::ParseResult lr = xg::chart_parse(legacy, lc);
+        check(lr.ok && lc.notes.size() == 3 && lc.notes[0].lane == 2 &&
+                  lc.notes[0].view == -1 && lc.notes[0].merge_group == -1 &&
+                  lc.notes[1].merge_group == -1 && lc.notes[2].merge_group == -1,
+              "no plain merge: legacy plain merged file normalized to independent notes",
+              lr.msg);
+        const std::string lser = xg::chart_serialize(lc);
+        check(lser.find("@0 3 200\n") != std::string::npos &&
+                  lser.find("@294 3 200\n") != std::string::npos,
+              "no plain merge: normalized chart writes plain 3-field events", lser);
+
+        // 折叠谱仍可合并：view 与 merge_group 原样保留（糖葫芦长条的数据来源）
+        const std::string foldedText =
+            "title: 折叠合并\nbpm: 120\nstep: 8\nfold: 4\nmode: event\n\n"
+            "@0 1 200 3 0\n@294 2 200 3 0\n@588 3 200 3 0\n";
+        xg::Chart fc;
+        xg::ParseResult fr = xg::chart_parse(foldedText, fc);
+        check(fr.ok && fc.notes.size() == 3 && fc.notes[0].view == 2 &&
+                  fc.notes[0].merge_group == 0 && fc.notes[1].merge_group == 0 &&
+                  fc.notes[2].merge_group == 0,
+              "folded merge: view & merge_group still round-trip", fr.msg);
+        const std::vector<xg::FoldUnit> units =
+            xg::fold_collect_units(fc.notes.data(), fc.notes.size());
+        check(units.size() == 1 && !units[0].empty() && units[0].views.size() == 3 &&
+                  units[0].views[0] == 2 && units[0].views[1] == 2 && units[0].views[2] == 2,
+              "folded merge: tanghulu member views preserved for merged bar");
     }
 
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);

@@ -195,7 +195,8 @@ void draw_sidebar(Ctx& c) {
     nav_item(c, ids::kNavEditor, L"谱面编辑", Icon::Editor, 188.0f, c.m.page == Page::Editor);
     nav_item(c, ids::kNavSettings, L"设置", Icon::Settings, 242.0f, c.m.page == Page::Settings);
 
-    // 底部状态卡：整卡是链接（无论是否最新都跳转 GitHub Releases 下载页）
+    // 底部状态卡：与设置「版本与状态」卡一致——有新版本时点击跳转 Releases；
+    // 其余状态（已是最新 / 检查失败 / 未检查）点击只触发一次手动检查
     const float cy = (float)c.H - 128.0f;
     const RectF card(16.0f, cy, 196.0f, 96.0f);
     const bool cardHov = hovered(c, ids::kSideUpdate);
@@ -203,14 +204,33 @@ void draw_sidebar(Ctx& c) {
     fill_circle(g, 34.0f, cy + 24.0f, 4.0f, pal::success);
     draw_text(g, c.family, L"跟弹 · 编谱", RectF(46.0f, cy + 10.0f, 150.0f, 28.0f),
               12.0f, 600, rgb(233, 238, 247), 0);
-    const bool has_update = c.m.update_available();
-    const std::wstring status =
-        has_update ? L"有新版本更新（点此跳转）" : L"当前已是最新版";
-    const Color status_col = has_update
-                                 ? (cardHov ? rgb(198, 214, 255) : pal::sidebarIconAct)
-                                 : (cardHov ? rgb(190, 201, 220) : pal::sidebarDim);
-    draw_text(g, c.family, status, RectF(28.0f, cy + 42.0f, 170.0f, 18.0f),
-              10.5f, has_update ? 600 : 400, status_col, 0);
+    std::wstring status;
+    Color status_col = cardHov ? rgb(190, 201, 220) : pal::sidebarDim;
+    int status_weight = 400;
+    switch (c.m.update_state) {
+    case UpdateState::Checking:
+        status = L"正在检查版本状态…";
+        status_col = cardHov ? rgb(214, 224, 240) : pal::sidebarText;
+        break;
+    case UpdateState::Available:
+        status = L"有新版本更新（点此跳转）";
+        status_col = cardHov ? rgb(198, 214, 255) : pal::sidebarIconAct;
+        status_weight = 600;
+        break;
+    case UpdateState::Latest:
+        status = L"当前已是最新版（点此重新检查）";
+        status_col = cardHov ? rgb(170, 224, 199) : rgb(124, 208, 166);
+        break;
+    case UpdateState::Failed:
+        status = L"检查更新失败（点此重试）";
+        status_col = cardHov ? rgb(246, 190, 120) : rgb(226, 160, 82);
+        break;
+    default:
+        status = L"点击检查版本状态";
+        break;
+    }
+    draw_text(g, c.family, status, RectF(28.0f, cy + 42.0f, 180.0f, 18.0f),
+              10.5f, status_weight, status_col, 0);
     divider(c, 28.0f, 200.0f, cy + 66.0f);
     draw_text(g, c.family, L"v" + studio::kAppVersion + L" · 简体中文", RectF(28.0f, cy + 70.0f, 170.0f, 16.0f),
               10.0f, 400, rgb(96, 110, 134), 0);
@@ -603,7 +623,31 @@ void draw_library(Ctx& c, const RectF& a) {
                       sel ? pal::accentText : pal::inkSecond, 1);
             c.hits.push_back({id, r});
         }
-        rowsTop = ty + th + 12.0f;
+
+        // 玩法模式行：无轨接取（筛选 play: brick）/ 布谷快跑（筛选 fold: 2 + horizontal）/ 3k舞台、4k防御（占位）。
+        const wchar_t* modeLabels[4] = {L"无轨接取", L"布谷快跑", L"3k舞台", L"4k防御"};
+        const float my = ty + th + 8.0f;
+        const float mw = (listR.Width - padX * 2.0f - gapT * 3.0f) / 4.0f;
+        for (int i = 0; i < 4; ++i) {
+            const int n = i + 1;
+            const RectF r(listR.X + padX + (mw + gapT) * (float)i, my, mw, th);
+            const std::wstring id = ids::kLibModePrefix + std::to_wstring(n);
+            const bool brickBtn = (n == 1);
+            const bool muse = (n == 2);
+            const bool sel = (brickBtn && c.m.fold_type() == 8) || (muse && c.m.fold_type() == 7);
+            const bool hov = hovered(c, id);
+            if (sel) {
+                round_fill(g, r, 9.0f, pal::accentSoft);
+                round_stroke(g, r, 9.0f, pal::accent, 1.4f);
+            } else {
+                round_fill(g, r, 9.0f, hov ? pal::rowHover : pal::softBg);
+                round_stroke(g, r, 9.0f, hov ? pal::borderStrong : pal::border, 1.0f);
+            }
+            draw_text(g, c.family, modeLabels[i], r, 11.5f, sel ? 600 : 500,
+                      sel ? pal::accentText : ((muse || brickBtn) ? pal::inkSecond : pal::inkDim), 1);
+            c.hits.push_back({id, r});
+        }
+        rowsTop = my + th + 12.0f;
     }
 
     if (c.m.visible().empty()) {
@@ -762,36 +806,116 @@ void draw_editor_table(Ctx& c, const RectF& card) {
               11.0f, 400, pal::inkDim, 2, true);
 
     const bool folded = c.m.editor_is_folded();
+    const bool brick = c.m.editor_is_brick();
+    const bool canMulti = folded;   // 仅折叠谱支持右侧多选与合并长按（普通 7 键谱单选）
     if (!loaded || total == 0) {
         draw_text(g, c.family, loaded ? L"还没有音符" : L"未打开谱面",
                   RectF(card.X, card.Y + card.Height * 0.42f, card.Width, 24.0f), 14.0f, 600,
                   pal::inkSecond, 1);
         draw_text(g, c.family,
                   folded ? L"折叠谱不增删音符；先「还原普通谱」或在 7 键谱面录入后再折叠"
-                         : L"按 1–7 或 A S D F J K L 在选中位置之后插入音符（1 / A = do … 7 / L = ti）",
+                  : (brick ? L"无轨接取谱不增删音符；节奏 / 音级 / 时值锁定，仅横向坐标 x 可在表格中调整"
+                           : L"按 1–7 或 A S D F J K L 在选中位置之后插入音符（1 / A = do … 7 / L = ti）"),
                   RectF(card.X + 20.0f, card.Y + card.Height * 0.42f + 28.0f, card.Width - 40.0f,
                         20.0f), 11.5f, 400, pal::inkDim, 1, true);
         return;
     }
 
-    // 表头
+    // 表头：无轨接取谱为 6 列（# / 键位 / 起始 / 按下 / x头 / x尾），时值列只读，x 列可编辑；
+    // 其余谱面保持 5 列（间隔列折叠谱可多选）。
     const float headY = card.Y + 50.0f;
     round_fill(g, RectF(ix, headY, iw, 30.0f), 8.0f, pal::tableHead);
-    const float colX[5] = {ix + 12.0f, ix + 44.0f, ix + 178.0f, ix + 282.0f, ix + 368.0f};
-    // 折叠谱在「间隔 ms」表头旁标注多选区域（该列及其右侧）；普通谱无多选。
-    const std::wstring heads[5] = {
+    std::wstring heads[6] = {
         L"#", L"键位", L"起始 ms", L"按下 ms",
-        folded ? L"间隔 ms（点此区域实现多选）" : L"间隔 ms"};
-    for (int i = 0; i < 5; ++i) {
-        const float w = (i < 4 ? colX[i + 1] - colX[i] - 6.0f : ix + iw - colX[i] - 4.0f);
-        draw_text(g, c.family, heads[i], RectF(colX[i], headY, w, 30.0f), 11.0f, 600,
-                  pal::inkDim, 0, i == 4);
+        canMulti ? std::wstring(L"间隔 ms（点此多选）") : std::wstring(L"间隔 ms"), L""};
+    if (brick) {
+        heads[4] = L"x头";
+        heads[5] = L"x尾（长条）";
+    }
+    const int ncols = brick ? 6 : 5;
+
+    // 时间值输入框固定按 8 个数字的宽度（绘制与点击判定共用，不随窗口 / 列宽拉伸）
+    const float editBoxW8 = text_w(g, c.family, L"00000000", 12.0f, 600) + 18.0f;
+    const float editBoxW4 = text_w(g, c.family, L"0000", 12.0f, 600) + 18.0f;
+
+    // 自适应列宽：窗口够宽时保持原固定列位；变窄时按优先级腾出空间：
+    //   1) 先压缩列间距（大间距先压，下限 8px / 6px）；
+    //   2) 折叠谱再压缩「按下 ms」列，其次「起始 ms」列（只读列，下限为 6 位数字宽度）；
+    //   3) 仍不足时压缩「键位」列；「间隔 ms（点此多选）」与多选框始终完整留在卡片内。
+    const float preW = text_w(g, c.family, L"间隔 ms", 11.0f, 600);
+    const float tailW = canMulti ? text_w(g, c.family, L"（点此多选）", 11.0f, 600) : 0.0f;
+    const float numMin = std::max(text_w(g, c.family, L"000000", 12.0f, 500),
+                                  text_w(g, c.family, L"按下 ms", 11.0f, 600)) + 6.0f;
+    const float keyMin = 58.0f + 6.0f +
+                         (folded ? text_w(g, c.family, L"原7", 10.0f, 500)
+                                 : std::max(text_w(g, c.family, L"A", 11.5f, 600),
+                                            text_w(g, c.family, L"F#", 11.5f, 600))) + 6.0f;
+    const int last = ncols - 1;
+    float colW[6] = {0}, minW[6] = {0}, gaps[6] = {0}, gapMin[6] = {0};
+    int order[6] = {3, 2, 1, 4, 5, 0};   // 列压缩优先级：按下 → 起始 → 键位（末列自动伸缩不参与）
+    if (brick) {
+        colW[0] = minW[0] = 28.0f;
+        colW[1] = 88.0f;   minW[1] = keyMin;
+        colW[2] = 70.0f;   minW[2] = numMin;
+        colW[3] = 70.0f;   minW[3] = numMin;
+        colW[4] = std::max(70.0f, editBoxW4 + 10.0f); minW[4] = editBoxW4 + 8.0f;
+        minW[5] = editBoxW4 + 8.0f;
+        const float gn[5] = {4.0f, 36.0f, 24.0f, 14.0f, 14.0f};
+        const float gm[5] = {4.0f, 8.0f, 8.0f, 8.0f, 8.0f};
+        for (int i = 0; i < 5; ++i) { gaps[i] = gn[i]; gapMin[i] = gm[i]; }
+    } else {
+        colW[0] = minW[0] = 28.0f;
+        colW[1] = 90.0f;   minW[1] = keyMin;
+        colW[2] = 78.0f;   minW[2] = folded ? numMin : std::max(numMin, editBoxW8);
+        colW[3] = 78.0f;   minW[3] = folded ? numMin : std::max(numMin, editBoxW8);
+        minW[4] = preW + tailW + 6.0f;
+        const float gn[4] = {4.0f, 44.0f, 26.0f, 8.0f};
+        const float gm[4] = {4.0f, 8.0f, 8.0f, 6.0f};
+        for (int i = 0; i < 4; ++i) { gaps[i] = gn[i]; gapMin[i] = gm[i]; }
+    }
+    colW[last] = minW[last];
+    const float padL = 12.0f, padR = 4.0f;
+    auto layoutTotal = [&]() {
+        float s = padL + padR + colW[last];
+        for (int i = 0; i < last; ++i) s += colW[i] + gaps[i];
+        return s;
+    };
+    // 1) 先压缩列间距（每次压可压缩量最大的间距）
+    while (layoutTotal() > iw) {
+        int best = -1;
+        float bestRoom = 0.0f;
+        for (int i = 0; i < last; ++i) {
+            const float room = gaps[i] - gapMin[i];
+            if (room > bestRoom) { bestRoom = room; best = i; }
+        }
+        if (best < 0) break;
+        gaps[best] -= std::min(bestRoom, layoutTotal() - iw);
+    }
+    // 2) 再按优先级压缩列宽（折叠谱：按下 → 起始 → 键位）
+    for (int k = 0; k < ncols && layoutTotal() > iw; ++k) {
+        const int i = order[k];
+        if (i == last) continue;
+        const float room = colW[i] - minW[i];
+        if (room <= 0.0f) continue;
+        colW[i] -= std::min(room, layoutTotal() - iw);
+    }
+    // 3) 余量全部给末列（间隔 ms / x尾 自适应）
+    colW[last] += std::max(0.0f, iw - layoutTotal());
+    float colX[6] = {0};
+    colX[0] = ix + padL;
+    for (int i = 1; i < ncols; ++i) colX[i] = colX[i - 1] + colW[i - 1] + gaps[i - 1];
+    for (int i = 0; i < ncols; ++i) {
+        const float w = (i + 1 < ncols ? colW[i] + gaps[i] - 6.0f : colW[i]);
+        draw_text(g, c.family, heads[i], RectF(colX[i], headY, std::max(10.0f, w), 30.0f), 11.0f,
+                  600, pal::inkDim, 0, i == ncols - 1);
     }
 
     const float rowStart = headY + 36.0f;
     const float rowH = 32.0f;
-    // 时间值输入框固定按 8 个数字的宽度（绘制与点击判定共用，不随窗口 / 列宽拉伸）
-    const float editBoxW8 = text_w(g, c.family, L"00000000", 12.0f, 600) + 18.0f;
+    // 多选框列（仅折叠谱）：固定在「（点此多选）」表头正下方（由固定字号文本宽度推算，不随卡片宽度/界面缩放漂移）
+    const float cbS = 20.0f;
+    float multiCbX = 0.0f;
+    if (canMulti) multiCbX = colX[4] + preW + (tailW - cbS) * 0.5f - 2.0f;
     const int maxRows = std::max(1, (int)((card.GetBottom() - 14.0f - rowStart) / rowH));
     const int selRow = std::max(0, std::min(total - 1, c.m.editor_row));
     int first = std::max(0, c.m.editor_scroll);
@@ -803,6 +927,8 @@ void draw_editor_table(Ctx& c, const RectF& card) {
         const StudioModel::EditorViewRow& vr = vrows[(size_t)i];
         const RectF rr(ix, rowStart + r * rowH, iw, rowH);
         const std::wstring rid = ids::kEditorRowPrefix + std::to_wstring(i);
+        const std::wstring multiId =
+            canMulti ? (ids::kEditorMultiPrefix + std::to_wstring(i)) : std::wstring();
         const bool selected = c.m.editor_is_selected(i);
         const bool active = (i == selRow);
         const bool hov = hovered(c, rid);
@@ -828,9 +954,11 @@ void draw_editor_table(Ctx& c, const RectF& card) {
                              : (L"轨 " + std::to_wstring(viewLane + 1)))
             : (std::to_wstring(lane + 1) + L"  " + lane_solfege_w(lane));
         const RectF kp(colX[1], rr.Y + 5.0f, 58.0f, 22.0f);
-        const std::wstring pillId = folded ? (ids::kEditorViewPrefix + std::to_wstring(i))
-                                           : (ids::kEditorLanePrefix + std::to_wstring(i));
-        const bool pillHov = hovered(c, pillId);
+        const std::wstring pillId =
+            brick ? std::wstring()
+                  : (folded ? (ids::kEditorViewPrefix + std::to_wstring(i))
+                            : (ids::kEditorLanePrefix + std::to_wstring(i)));
+        const bool pillHov = !pillId.empty() && hovered(c, pillId);
         const Color lc = folded ? pal::lane[xg::fold_view_color(viewLane, c.m.editor_fold_keys())]
                                 : pal::lane[lane];   // 折叠谱按显示轨（对应按键色）统一着色
         draw_pill(g, c.family, kp, keyLabel, mixc(lc, pal::white, 0.15f),
@@ -841,7 +969,7 @@ void draw_editor_table(Ctx& c, const RectF& card) {
             draw_text(g, c.family, L"原" + std::to_wstring(lane + 1),
                       RectF(kp.GetRight() + 6.0f, rr.Y, 32.0f, rowH), 10.0f, 500, pal::inkDim, 0);
         } else {
-            draw_text(g, c.family, lane_key_w(lane), RectF(kp.GetRight() + 8.0f, rr.Y, 22.0f, rowH),
+            draw_text(g, c.family, lane_key_w(lane), RectF(kp.GetRight() + 8.0f, rr.Y, 36.0f, rowH),
                       11.5f, 600, pal::inkDim, 0);
         }
 
@@ -856,17 +984,17 @@ void draw_editor_table(Ctx& c, const RectF& card) {
             RectF(colX[3], rr.Y, colX[4] - colX[3] - 6.0f, rowH),
             RectF(colX[4], rr.Y, ix + iw - colX[4] - 4.0f, rowH),
         };
-        const int64_t gap = (i + 1 < total)
-                                ? (vrows[(size_t)i + 1].at - vrows[(size_t)i].end)
-                                : -1;
+        const int64_t gap = (brick || i + 1 >= total)
+                                ? -1
+                                : (vrows[(size_t)i + 1].at - vrows[(size_t)i].end);
         std::wstring vals[3] = {ms_text_us(vrows[(size_t)i].at), ms_text_us(vrows[(size_t)i].hold),
                                 gap == -1 ? std::wstring(L"—") : ms_text_us(gap)};
-        if (gap != -1 && gap < 0) vals[2] = L"重叠";
+        if (!brick && gap != -1 && gap < 0) vals[2] = L"重叠";
         const bool editing = c.m.editor_edit_active && active && vrows[(size_t)i].group < 0;
         const int editField = editing ? c.m.editor_field : -1;
-        if (editing) vals[editField] = c.m.editor_edit_buf;
+        if (editing && editField < 3) vals[editField] = c.m.editor_edit_buf;
 
-        for (int f = 0; f < 3; ++f) {
+        for (int f = 0; f < (brick ? 2 : 3); ++f) {
             // 仅明确点中数值格进入行内输入时才显示输入框；点行其它区域只选中事件
             if (editing && editField == f && !(f == 2 && gap == -1)) {
                 const RectF box(cells[f].X, cells[f].Y, std::min(cells[f].Width, editBoxW8),
@@ -874,7 +1002,7 @@ void draw_editor_table(Ctx& c, const RectF& card) {
                 round_fill(g, box, 6.0f, pal::white);
                 round_stroke(g, box, 6.0f, pal::accent, 1.4f);
             }
-            const Color col = (f == 2 && gap < 0) ? pal::danger : ink;
+            const Color col = (f == 2 && gap != -1 && gap < 0) ? pal::danger : ink;
             draw_text(g, c.family, vals[f], texts[f], 12.0f, f == editField ? 600 : 500,
                       col, 0);
             if (f == editField && ((int)(c.now_ms / 530.0) % 2 == 0)) {
@@ -884,21 +1012,76 @@ void draw_editor_table(Ctx& c, const RectF& card) {
             }
         }
 
+        // 无轨接取：x头 / x尾（长条显示两列，短音只有 x头）；点格进入行内输入
+        if (brick) {
+            const bool longNote = vr.hold > xg::kLongHoldUs;
+            const int xv[2] = {vr.x_head, vr.x_tail};
+            for (int w = 0; w < (longNote ? 2 : 1); ++w) {
+                const float cx = colX[4 + w] - 6.0f;
+                const float cw2 = (w == 0 ? colX[5] - 6.0f : ix + iw) - cx - 2.0f;
+                const bool xediting = editing && editField == 3 + w;
+                std::wstring txt = std::to_wstring(xv[w] < 0 ? 0 : xv[w]);
+                if (xediting) txt = c.m.editor_edit_buf;
+                const RectF box(cx, rr.Y + 4.0f, std::min(cw2, editBoxW4), rowH - 8.0f);
+                if (xediting) {
+                    round_fill(g, box, 6.0f, pal::white);
+                    round_stroke(g, box, 6.0f, pal::accent, 1.4f);
+                }
+                draw_text(g, c.family, txt,
+                          RectF(cx + 6.0f, rr.Y, std::max(10.0f, cw2 - 8.0f), rowH), 12.0f,
+                          xediting ? 600 : 500, xediting ? pal::ink : ink, 0);
+                if (xediting && ((int)(c.now_ms / 530.0) % 2 == 0)) {
+                    const float ccx = cx + 6.0f + text_w(g, c.family, txt, 12.0f, 600) + 2.0f;
+                    Pen pen(pal::accent, 1.5f);
+                    g.DrawLine(&pen, ccx, rr.Y + 8.0f, ccx, rr.GetBottom() - 8.0f);
+                }
+            }
+        }
+
+        // 折叠谱：右侧多选框（选中 = 蓝底白勾；未选 = 白底浅蓝描边；悬停高亮）
+        if (canMulti) {
+            const RectF cb(multiCbX, rr.Y + (rowH - cbS) * 0.5f, cbS, cbS);
+            const bool multiHov = hovered(c, multiId);
+            if (selected) {
+                round_fill(g, cb, 5.0f, multiHov ? pal::accentHover : pal::accent);
+                draw_icon(g, Icon::Check, cb, pal::white, 2.4f);
+            } else {
+                round_fill(g, cb, 5.0f, multiHov ? pal::accentSoft : pal::white);
+                round_stroke(g, cb, 5.0f, multiHov ? pal::accent : pal::accentSoftB, 1.6f);
+            }
+        }
+
         c.hits.push_back({rid, rr});   // 整行：普通谱单选该行；折叠谱移动选择框并清空多选
         // 命中后进先出：数值格 / 多选区与键位胶囊优先于整行。
+        // 无轨接取：起始 / 按下只读不注册命中；仅 x头（所有行）与 x尾（长条）可点格输入。
         // 折叠谱的时值列只读供参考，不注册数值格命中；仅「间隔 ms」列及右侧区域
         // 切换多选，点其余区域（序号 / 键位 / 起始 / 按下）移动选择框并清空多选。
-        if (!folded) {
-            const wchar_t* cell_ids[3] = {ids::kEditorAtPrefix, ids::kEditorHoldPrefix, ids::kEditorGapPrefix};
-            for (int f = 0; f < 3; ++f)
-                c.hits.push_back({std::wstring(cell_ids[f]) + std::to_wstring(i),
-                                  RectF(cells[f].X, cells[f].Y, std::min(cells[f].Width, editBoxW8),
-                                        cells[f].Height)});
+        if (brick) {
+            const bool longNote = vr.hold > xg::kLongHoldUs;
+            for (int w = 0; w < (longNote ? 2 : 1); ++w) {
+                const float cx = colX[4 + w] - 6.0f;
+                const float cw2 = (w == 0 ? colX[5] - 6.0f : ix + iw) - cx - 2.0f;
+                const std::wstring xid =
+                    (w == 0 ? std::wstring(ids::kEditorXHeadPrefix)
+                            : std::wstring(ids::kEditorXTailPrefix)) + std::to_wstring(i);
+                c.hits.push_back({xid, RectF(cx, rr.Y + 4.0f, std::min(cw2, editBoxW4),
+                                             rowH - 8.0f)});
+            }
         } else {
-            c.hits.push_back({ids::kEditorMultiPrefix + std::to_wstring(i),
-                              RectF(colX[4] - 6.0f, rr.Y, ix + iw - colX[4] + 6.0f, rowH)});
+            if (!folded) {
+                // 普通谱：起始 / 按下 / 间隔数值格可点击进入行内输入；无多选框
+                const wchar_t* cell_ids[3] = {ids::kEditorAtPrefix, ids::kEditorHoldPrefix, ids::kEditorGapPrefix};
+                for (int f = 0; f < 3; ++f)
+                    c.hits.push_back({std::wstring(cell_ids[f]) + std::to_wstring(i),
+                                      RectF(cells[f].X, cells[f].Y, std::min(cells[f].Width, editBoxW8),
+                                            cells[f].Height)});
+            } else {
+                // 折叠谱多选区：覆盖「间隔 ms」列及右侧多选框，整块均可切换该行多选
+                c.hits.push_back({multiId, RectF(colX[4] - 6.0f, rr.Y, ix + iw - colX[4] + 6.0f, rowH)});
+            }
         }
-        c.hits.push_back({pillId, kp});   // 折叠谱=循环改显示轨；普通谱=循环改键位
+        if (!pillId.empty())
+            c.hits.push_back({pillId, kp});   // 折叠谱=循环改显示轨；普通谱=循环改键位
     }
 
     // 滚动条：行数超出可视区时显示，可拖动滑块 / 点击轨道快速滑动
@@ -949,10 +1132,10 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
         draw_text(g, c.family, label, r, 12.0f, 600, enabled ? pal::inkSecond : pal::inkDim, 1);
         if (enabled) c.hits.push_back({id, r});
     };
-    const double zoom = std::max(1.0, std::min(16.0, c.m.preview_zoom));
+    const double zoom = std::max(1.0, std::min(20.0, c.m.preview_zoom));
     mini_btn(ids::kEditorZoomOut, minusR, L"−", zoom > 1.001);
-    mini_btn(ids::kEditorZoomIn, plusR, L"+", zoom < 15.999);
-    mini_btn(ids::kEditorZoomFit, fitR, L"适应", zoom > 1.001);
+    mini_btn(ids::kEditorZoomIn, plusR, L"+", zoom < 19.999);
+    mini_btn(ids::kEditorZoomFit, fitR, L"适应", std::fabs(zoom - 2.0) > 0.001);
     {
         wchar_t zbuf[24];
         swprintf(zbuf, 24, L"%.1f×", zoom);
@@ -969,9 +1152,11 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
 
     // 头部副标题：缩放时显示判定线上方的可见时间窗，否则显示说明
     {
-        std::wstring sub = !c.m.editor_is_folded() ? std::wstring(L"7 键 · 垂直时间轴")
-                           : (c.m.editor_fold_horizontal() ? std::wstring(L"折叠谱 · 横向2K · 编辑时间轴")
-                                                           : std::wstring(L"折叠谱 · 垂直时间轴"));
+        std::wstring sub = c.m.editor_is_brick()
+                           ? std::wstring(L"无轨接取 · 落点按横向 x 显示")
+                           : (!c.m.editor_is_folded() ? std::wstring(L"7 键 · 垂直时间轴")
+                           : (c.m.editor_fold_horizontal() ? std::wstring(L"折叠谱 · 布谷快跑 · 编辑时间轴")
+                                                           : std::wstring(L"折叠谱 · 垂直时间轴")));
         if (zoom > 1.001 && total_us > 1.0) {
             const int64_t t0 = (int64_t)std::llround(std::min(total_us, now_us));
             const int64_t t1 = (int64_t)std::llround(std::min(total_us, now_us + win * total_us));
@@ -992,16 +1177,40 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
     round_fill(g, cv, 10.0f, pal::softBg);
 
     const bool foldedView = c.m.editor_is_folded();
+    const bool brickView = c.m.editor_is_brick();
     const int nkeys = foldedView ? c.m.editor_fold_keys() : 7;
     const float laneW = cv.Width / (float)nkeys;
-    for (int i = 1; i < nkeys; ++i) {
-        Pen pen(rgb(233, 237, 246), 1.0f);
-        g.DrawLine(&pen, cv.X + laneW * i, cv.Y + 8.0f, cv.X + laneW * i, cv.GetBottom() - 8.0f);
-    }
-    for (int i = 0; i < nkeys; ++i) {
-        draw_text(g, c.family, foldedView ? (L"轨" + std::to_wstring(i + 1)) : lane_key_w(i),
-                  RectF(cv.X + laneW * i, cv.Y + 4.0f, laneW, 14.0f), 8.5f, 600,
-                  rgb(176, 184, 198), 1);
+    // 无轨接取预览：横轴是归一化 x（0..1000）而非按键列，改为 0 / 250 / 500 / 750 / 1000 刻度。
+    const float brickPadX = 7.0f;                      // 与音符横向映射共用的左右留边
+    const float brickX0 = cv.X + brickPadX;
+    const float brickX1 = cv.GetRight() - brickPadX;
+    auto brickX = [&](float xv) {
+        const float u = std::max(0.0f, std::min(1000.0f, xv)) / 1000.0f;
+        return brickX0 + (brickX1 - brickX0) * u;
+    };
+    if (brickView) {
+        for (int i = 1; i < 4; ++i) {
+            const float gx = brickX0 + (brickX1 - brickX0) * (float)i / 4.0f;
+            Pen pen(rgb(233, 237, 246), 1.0f);
+            g.DrawLine(&pen, gx, cv.Y + 8.0f, gx, cv.GetBottom() - 8.0f);
+        }
+        static const wchar_t* const kXTicks[5] = {L"0", L"250", L"500", L"750", L"1000"};
+        for (int i = 0; i < 5; ++i) {
+            const float tx = brickX0 + (brickX1 - brickX0) * (float)i / 4.0f;
+            const int al = i == 0 ? 0 : (i == 4 ? 2 : 1);
+            draw_text(g, c.family, kXTicks[i], RectF(tx - 24.0f, cv.Y + 4.0f, 48.0f, 14.0f),
+                      8.5f, 600, rgb(176, 184, 198), al);
+        }
+    } else {
+        for (int i = 1; i < nkeys; ++i) {
+            Pen pen(rgb(233, 237, 246), 1.0f);
+            g.DrawLine(&pen, cv.X + laneW * i, cv.Y + 8.0f, cv.X + laneW * i, cv.GetBottom() - 8.0f);
+        }
+        for (int i = 0; i < nkeys; ++i) {
+            draw_text(g, c.family, foldedView ? (L"轨" + std::to_wstring(i + 1)) : lane_key_w(i),
+                      RectF(cv.X + laneW * i, cv.Y + 4.0f, laneW, 14.0f), 8.5f, 600,
+                      rgb(176, 184, 198), 1);
+        }
     }
 
     const float topY = cv.Y + 22.0f;
@@ -1012,7 +1221,8 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
                   RectF(cv.X, cv.Y + cv.Height * 0.42f, cv.Width, 22.0f), 13.0f, 600,
                   pal::inkSecond, 1);
         draw_text(g, c.family, foldedView ? L"方块位置=操作轨，颜色=对应按键色；点「折叠」面板可改轨 / 合并"
-                                          : L"按 1–7 或 A S D F J K L 录入后这里会显示轨道分布",
+                                          : (brickView ? L"圆点=短音、线条=长音；横向=x 坐标 / 1000，颜色=原始音级色；点「折叠」面板可查看玩法选项"
+                                                       : L"按 1–7 或 A S D F J K L 录入后这里会显示轨道分布"),
                   RectF(cv.X + 10.0f, cv.Y + cv.Height * 0.42f + 24.0f, cv.Width - 20.0f, 18.0f),
                   10.5f, 400, pal::inkDim, 1);
         return;
@@ -1029,15 +1239,88 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
     for (int pass = 0; pass < 2; ++pass) {
         for (int i = 0; i < (int)ch.notes.size(); ++i) {
             const int rowOfNote = c.m.editor_view_row_of_note(i);
-            const bool sel = rowOfNote >= 0 && c.m.editor_is_selected(rowOfNote);
+            const bool sel = rowOfNote >= 0 && c.m.editor_preview_selected(rowOfNote);
             if ((pass == 1) != sel) continue;
             const xg::Note& n = ch.notes[i];
             if (n.lane < 0 || n.lane >= 7) continue;
-            const int posLane = foldedView ? std::max(0, std::min(nkeys - 1, xg::note_view(n)))
-                                           : n.lane;
+            int posLane = foldedView ? std::max(0, std::min(nkeys - 1, xg::note_view(n)))
+                                     : n.lane;
+            // 普通谱 / 折叠谱轨道拖动：拖动中的音符（折叠谱合并组整组）预览移向鼠标所在列
+            bool trackDragging = false;
+            if (c.m.preview_track_drag && !brickView &&
+                c.m.preview_track_drag_view == foldedView) {
+                const int dragNote = c.m.preview_track_drag_note;
+                trackDragging = (dragNote == i);
+                if (!trackDragging && dragNote >= 0 && dragNote < (int)ch.notes.size()) {
+                    const int g = ch.notes[(size_t)dragNote].merge_group;
+                    trackDragging = (g >= 0 && n.merge_group == g);
+                }
+                if (trackDragging)
+                    posLane = std::max(0, std::min(c.m.preview_track_drag_cols - 1,
+                                                   c.m.preview_track_drag_col));
+            }
             const double t0 = (double)lead_us + (double)n.at;
             const double t1 = t0 + (double)std::max<int64_t>(0, n.hold);
             const float bottomY = judgeY - (float)((t0 - now_us) * ppu);
+            const std::wstring noteId = ids::kEditorNotePrefix + std::to_wstring(i);
+            if (brickView) {
+                // 无轨接取：横向=x 坐标（0..1000），纵向=时间（上远下近）。
+                // 短音只画一个圆点；长音由头部 (x头, at) 到尾端 (x尾, at+hold) 连成一条线。
+                const Color col = pal::lane[n.lane % 7];
+                const bool dragging = c.m.preview_x_drag && c.m.preview_x_drag_note == i;
+                const float xhRaw = dragging
+                                        ? (float)std::llround(c.m.preview_x_drag_head)
+                                        : (n.x_head < 0 ? (n.x_tail < 0 ? 500 : n.x_tail) : n.x_head);
+                const float xh = std::max(0.0f, std::min(1000.0f, xhRaw));
+                const float hx = brickX(xh);
+                if (!(n.hold > xg::kLongHoldUs)) {
+                    const float cy = bottomY;
+                    const float r = 4.2f;
+                    if (cy + r < topY || cy - r > judgeY) continue;
+                    if (sel) {
+                        Pen ring(pal::ink, 1.6f);
+                        g.DrawEllipse(&ring, hx - r - 2.8f, cy - r - 2.8f,
+                                      (r + 2.8f) * 2.0f, (r + 2.8f) * 2.0f);
+                    } else if (hovered(c, noteId)) {
+                        Pen ring(rgb(31, 38, 51, 90), 1.2f);
+                        g.DrawEllipse(&ring, hx - r - 2.4f, cy - r - 2.4f,
+                                      (r + 2.4f) * 2.0f, (r + 2.4f) * 2.0f);
+                    }
+                    fill_circle(g, hx, cy, r, col);
+                    // 点击热区：圆点外扩几像素，夹到画布可见区（点圆点可反查事件表）
+                    const float hp = r + 5.0f;
+                    const float hitTop = std::max(cy - hp, topY);
+                    const float hitBottom = std::min(cy + hp, judgeY);
+                    if (hitBottom > hitTop)
+                        c.hits.push_back({noteId, RectF(hx - hp, hitTop, hp * 2.0f, hitBottom - hitTop)});
+                    continue;
+                }
+                const float xtRaw = dragging ? (float)std::llround(c.m.preview_x_drag_tail)
+                                             : (n.x_tail < 0 ? xhRaw : (float)n.x_tail);
+                const float xt = std::max(0.0f, std::min(1000.0f, xtRaw));
+                const float tx = brickX(xt);
+                const float headY = bottomY;                             // 头部时刻 at
+                const float tailY = bottomY - (float)((t1 - t0) * ppu);  // 尾部时刻 at + hold
+                const float lw = 3.2f;
+                if (tailY > judgeY + lw || headY < topY - lw) continue;  // 整条线在可见区之外
+                auto seg = [&](const Color& cc, float w) {
+                    Pen pen(cc, w);
+                    pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
+                    g.DrawLine(&pen, hx, headY, tx, tailY);
+                };
+                if (sel) seg(rgb(31, 38, 51, 64), lw + 5.0f);
+                else if (hovered(c, noteId)) seg(rgb(31, 38, 51, 36), lw + 4.0f);
+                seg(col, lw);
+                // 点击热区：包围线段的矩形（外扩几像素），夹到画布可见区
+                const float hp = lw * 0.5f + 5.0f;
+                const float hx0 = std::min(hx, tx) - hp;
+                const float hx1 = std::max(hx, tx) + hp;
+                const float hitTop = std::max(std::min(headY, tailY) - hp, topY);
+                const float hitBottom = std::min(std::max(headY, tailY) + hp, judgeY);
+                if (hitBottom > hitTop && hx1 > hx0)
+                    c.hits.push_back({noteId, RectF(hx0, hitTop, hx1 - hx0, hitBottom - hitTop)});
+                continue;
+            }
             const float bh = std::max(5.0f, (float)((t1 - t0) * ppu));
             const float by = bottomY - bh;
             if (by >= judgeY || bottomY <= topY) continue;   // 已越过判定线或仍在画布上方
@@ -1045,10 +1328,9 @@ void draw_editor_preview(Ctx& c, const RectF& card) {
             const float bx = cv.X + (posLane + 0.5f) * laneW - bw * 0.5f;
             const RectF blk(bx, by, bw, bh);
             round_fill(g, blk, 5.0f,
-                       pal::lane[(foldedView ? xg::fold_view_color(posLane, nkeys) : n.lane) % 7]);
+                       pal::lane[(foldedView ? xg::fold_view_color(posLane, nkeys) : posLane) % 7]);
             if (sel) round_stroke(g, blk, 5.0f, pal::ink, 1.8f);
             if (foldedView && xg::note_merged(n)) round_stroke(g, blk, 5.0f, pal::accent, 1.2f);
-            const std::wstring noteId = ids::kEditorNotePrefix + std::to_wstring(i);
             if (!sel && hovered(c, noteId)) round_stroke(g, blk, 5.0f, pal::ink, 1.2f);
             // 点击音符可反查左侧事件表；命中矩形裁到画布内，避免压到顶部轨名区域
             const float hitTop = std::max(by, topY);
@@ -1233,21 +1515,50 @@ std::wstring editor_hint_text(const Ctx& c) {
     if (foldedEdit)
         return L"折叠谱只调整显示轨与合并组（节奏 / 原始音级不变） · 点胶囊改显示轨 · 点间隔列及右侧多选 · "
                L"点行移动选择框并清空多选 · 工具栏合并/拆分 · Ctrl+Z/Y 撤销重做 · Ctrl+S 保存";
+    if (c.m.editor_is_brick())
+        return L"无轨接取谱只调整横向坐标 x（0–1000） · 点 x头 / x尾 格输入（Enter 确认 / Esc 取消） · "
+               L"输入框内 +/− 调整 x（±10） · 长条分别改头尾，短音只有一个 x · 节奏 / 音级 / 时值锁定 · "
+               L"Ctrl+Z/Y 撤销重做 · Ctrl+S 保存";
     return L"1–7 / ASDFJKL 插入 · 点数值格输入（Enter 确认 / Esc 取消） · "
-           L"输入框内 +/− 调整 1ms · Del 删除 · Ctrl+Z/Y 撤销重做 · "
-           L"Ctrl+S 保存 · F2 按键记录";
+           L"输入框内 +/− 调整 1ms · Del 删除 · "
+           L"Ctrl+Z/Y 撤销重做 · Ctrl+S 保存 · F2 按键记录";
+}
+
+// 编辑页状态胶囊文案与配色（绘制在页头右上角，取代旧「编谱器 · 事件表」角标）。
+// 返回 true 表示有状态可显示；记录中 / 已保存 / 未保存修改 / 草稿。
+bool editor_status_pill(const Ctx& c, std::wstring& pill, Color& bg, Color& fg) {
+    bg = pal::accentSoft;
+    fg = pal::accentText;
+    if (c.m.recording) {
+        pill = L"记录中 " + std::to_wstring(c.m.record_notes) + L" 音 · " +
+               clock_tenths_us((int64_t)c.m.record_elapsed_ms * 1000);
+        bg = pal::dangerSoft;
+        fg = pal::danger;
+        return true;
+    }
+    if (!c.m.editor_loaded()) return false;
+    const ChartSummary* ed = c.m.editing_summary();
+    if (c.m.editor_dirty()) {
+        pill = L"未保存修改";
+        bg = pal::warningSoft;
+        fg = pal::warning;
+    } else if (ed && ed->draft) {
+        pill = L"草稿";
+    } else {
+        pill = L"已保存";
+        bg = pal::successSoft;
+        fg = pal::success;
+    }
+    return true;
 }
 
 void draw_editor(Ctx& c, const RectF& a) {
     Graphics& g = c.g;
-    const ChartSummary* ed = c.m.editing_summary();
-
-    // 工具栏
     const float ty = a.Y;
+
+    // 工具栏左侧：返回谱面库（原位置）；右侧操作：从右往左依次排布按钮
     const RectF backR(a.X, ty + 4.0f, 128.0f, 38.0f);
     icon_button(c, ids::kEditorBack, backR, Icon::Back, L"返回谱面库", style_secondary(), 12.0f);
-
-    // 右侧操作：先算位置，谱名按剩余宽度截断（窄窗口下也不压到按钮）
     float rx = a.GetRight();
     const RectF saveR(rx - 84.0f, ty + 5.0f, 84.0f, 36.0f);
     rx = saveR.X - 8.0f;
@@ -1255,14 +1566,17 @@ void draw_editor(Ctx& c, const RectF& a) {
     const bool prev_paused = !c.m.preview_playing && c.m.preview_pos > 0.0 && c.m.preview_pos < 1.0;
     const std::wstring prevLabel = c.m.preview_playing ? L"暂停" : (prev_paused ? L"继续" : L"预览播放");
     // 折叠谱只做折叠布局微调：不提供按键记录 / 量化 / 清空，只留折叠、撤销重做、保存与预览
+    // 无轨接取谱沿用该形态：只改 x 头/尾，同样不提供记录 / 量化 / 清空与合并长按
     const bool foldedEdit = c.m.editor_is_folded();
+    const bool brickEdit = c.m.editor_is_brick();
+    const bool readonlyTiming = foldedEdit || brickEdit;
     const float prevW = std::max(104.0f, text_w(g, c.family, prevLabel, 12.0f, 600) + 46.0f);
     const RectF prevR(rx - prevW, ty + 5.0f, prevW, 36.0f);
     rx = prevR.X - 8.0f;
     std::wstring recLabel;
     float recW = 0.0f;
     RectF recR(0.0f, 0.0f, 0.0f, 0.0f);
-    if (!foldedEdit) {
+    if (!readonlyTiming) {
         recLabel = c.m.recording ? L"停止记录" : L"按键记录";
         recW = std::max(112.0f, text_w(g, c.family, recLabel, 12.0f, 600) + 46.0f);
         recR = RectF(rx - recW, ty + 5.0f, recW, 36.0f);
@@ -1271,7 +1585,7 @@ void draw_editor(Ctx& c, const RectF& a) {
     const RectF foldR(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
     rx = foldR.X - 2.0f;
     RectF quantR(0.0f, 0.0f, 0.0f, 0.0f);
-    if (!foldedEdit) {
+    if (!readonlyTiming) {
         quantR = RectF(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
         rx = quantR.X - 2.0f;
     }
@@ -1279,69 +1593,31 @@ void draw_editor(Ctx& c, const RectF& a) {
     rx = redoR.X - 2.0f;
     const RectF undoR(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
     rx = undoR.X - 2.0f;
-    // 「撤销」左侧：普通谱是「清空」，折叠谱是单按钮「合并长按 / 拆分单元」
+    // 「撤销」左侧：折叠谱放单按钮「合并长按 / 拆分单元」，普通 7 键谱放「清空」；无轨接取都不放
     RectF clearR(0.0f, 0.0f, 0.0f, 0.0f);
     RectF foldOpR(0.0f, 0.0f, 0.0f, 0.0f);
-    float buttonsLeftX = undoR.X;
+    const float foldOpW = std::max(84.0f, text_w(g, c.family, L"合并长按", 12.0f, 600) + 28.0f);
     if (foldedEdit) {
-        const float opW = std::max(84.0f, text_w(g, c.family, L"合并长按", 12.0f, 600) + 28.0f);
-        foldOpR = RectF(rx - opW, ty + 6.0f, opW, 34.0f);
-        buttonsLeftX = foldOpR.X;
-    } else {
+        foldOpR = RectF(rx - foldOpW, ty + 6.0f, foldOpW, 34.0f);
+    } else if (!brickEdit) {
         clearR = RectF(rx - 54.0f, ty + 6.0f, 54.0f, 34.0f);
-        buttonsLeftX = clearR.X;
     }
-
-    // 当前编辑谱名 + 状态胶囊
-    float lx = backR.GetRight() + 14.0f;
-    std::wstring title;
-    if (c.m.editor_loaded()) title = xg::from_u8(c.m.editor_chart().title);
-    if (title.empty() && ed) title = ed->title;
-    if (title.empty()) title = L"未命名";
-    std::wstring pill;
-    Color pillBg = pal::accentSoft, pillFg = pal::accentText;
-    if (c.m.recording) {
-        pill = L"记录中 " + std::to_wstring(c.m.record_notes) + L" 音 · " +
-               clock_tenths_us((int64_t)c.m.record_elapsed_ms * 1000);
-        pillBg = pal::dangerSoft;
-        pillFg = pal::danger;
-    } else if (c.m.editor_loaded()) {
-        if (c.m.editor_dirty()) {
-            pill = L"未保存修改";
-            pillBg = pal::warningSoft;
-            pillFg = pal::warning;
-        } else if (ed && ed->draft) {
-            pill = L"草稿";
-        } else {
-            pill = L"已保存";
-            pillBg = pal::successSoft;
-            pillFg = pal::success;
-        }
-    }
-    const float pw = pill.empty() ? 0.0f : pill_w(g, c.family, pill, 10.5f, 500);
-    const float titleRoom = std::max(40.0f, buttonsLeftX - 12.0f - lx - pw - (pw > 0 ? 8.0f : 0.0f));
-    const float tw = std::min(text_w(g, c.family, title, 13.5f, 600), std::min(170.0f, titleRoom));
-    draw_text(g, c.family, title, RectF(lx, ty + 4.0f, tw + 8.0f, 38.0f), 13.5f, 600,
-              pal::ink, 0, true);
-    lx += tw + 12.0f;
-    if (!pill.empty())
-        draw_pill(g, c.family, RectF(lx, ty + 13.0f, pw, 22.0f), pill, pillBg, pillFg, 10.5f, 500);
 
     button(c, ids::kEditorSave, saveR, L"保存", style_primary(), 12.5f, 9.0f);
     ButtonStyle prevStyle = c.m.preview_playing ? style_soft() : style_secondary();
     if (!can_prev && !c.m.preview_playing) prevStyle.text = pal::inkDim;
     icon_button(c, ids::kEditorPreview, prevR, c.m.preview_playing ? Icon::Pause : Icon::Play,
                 prevLabel, prevStyle, 12.0f);
-    if (!foldedEdit) {
+    if (!readonlyTiming) {
         ButtonStyle recStyle = c.m.recording ? style_danger() : style_secondary();
         if (!c.m.editor_loaded()) recStyle.text = pal::inkDim;
         icon_button(c, ids::kEditorRecord, recR, c.m.recording ? Icon::Close : Icon::Dot,
                     recLabel, recStyle, 12.0f);
     }
-    ButtonStyle foldStyle = c.m.editor_is_folded() ? style_soft() : style_ghost();
+    ButtonStyle foldStyle = (c.m.editor_is_folded() || brickEdit) ? style_soft() : style_ghost();
     if (!c.m.editor_loaded()) foldStyle.text = pal::inkDim;
     button(c, ids::kEditorFold, foldR, L"折叠", foldStyle, 12.0f, 8.0f);
-    if (!foldedEdit) {
+    if (!readonlyTiming) {
         ButtonStyle quantStyle = style_ghost();
         if (!can_prev) quantStyle.text = pal::inkDim;
         button(c, ids::kEditorQuantize, quantR, L"量化", quantStyle, 12.0f, 8.0f);
@@ -1352,11 +1628,12 @@ void draw_editor(Ctx& c, const RectF& a) {
     ButtonStyle undoStyle = style_ghost();
     if (!c.m.editor_can_undo()) undoStyle.text = pal::inkDim;
     button(c, ids::kEditorUndo, undoR, L"撤销", undoStyle, 12.0f, 8.0f);
-    if (!foldedEdit) {
+    if (!readonlyTiming) {
         ButtonStyle clearStyle = style_ghost();
         if (!can_prev) clearStyle.text = pal::inkDim;
         button(c, ids::kEditorClear, clearR, L"清空", clearStyle, 12.0f, 8.0f);
-    } else {
+    }
+    if (foldedEdit) {
         const auto op = c.m.editor_fold_op_state();
         const wchar_t* opLabel = op.split ? L"拆分单元" : L"合并长按";
         ButtonStyle opStyle = op.usable ? style_secondary() : style_ghost();
@@ -1816,6 +2093,7 @@ float draw_settings_sponsor(Ctx& c, float ix, float iw, float y) {
 
 // 改键捕获目标显示名：普通绑定项用 binding_name，键组槽位（编码 >= kKeyCaptureHorizBase）用组名
 std::wstring key_capture_name(int cap) {
+    if (cap >= kKeyCaptureBrickBase) return brick_binding_name(cap - kKeyCaptureBrickBase);
     if (cap >= kKeyCaptureHorizBase) {
         const int flat = cap - kKeyCaptureHorizBase;
         return group_binding_name(flat / keys::MaxGroupKeys);
@@ -1907,6 +2185,22 @@ float draw_settings_keys(Ctx& c, float ix, float iw, float y) {
         divider(c, ix, ix + iw, ry + rh - 1.0f);
     };
 
+    auto draw_brick_row = [&](int b, float ry) {
+        const float rh = 44.0f;
+        const bool cap = (c.capturing == kKeyCaptureBrickBase + b);
+        if (cap)
+            round_fill(c.g, RectF(ix - 10.0f, ry + 2.0f, iw + 20.0f, rh - 4.0f), 9.0f,
+                       pal::accentSoft);
+        draw_text(c.g, c.family, brick_binding_name(b),
+                  RectF(ix + (cap ? 6.0f : 0.0f), ry, iw - 150.0f, rh),
+                  13.0f, cap ? 600 : 500, cap ? pal::accentText : pal::ink, 0, true);
+        const std::wstring id = ids::kBrickKeyPrefix + std::to_wstring(b);
+        const RectF br(ix + iw - 112.0f, ry + 6.0f, 112.0f, 32.0f);
+        button(c, id, br, cap ? L"按下新按键…" : key_label(c.m.keys.brick_get(b)),
+               cap ? style_soft() : style_secondary(), 12.5f, 8.0f);
+        divider(c, ix, ix + iw, ry + rh - 1.0f);
+    };
+
     if (c.m.settings_keys_detail) {
         // 详情页：返回按钮 + 7 条轨道键
         button(c, ids::kSetKeysBack, RectF(ix, y, 96.0f, 32.0f), L"← 返回",
@@ -1918,6 +2212,43 @@ float draw_settings_keys(Ctx& c, float ix, float iw, float y) {
             draw_row(i, y);
             y += 44.0f;
         }
+    } else if (c.m.settings_more_keys_detail) {
+        // 二级页：更多玩法键位设置（1K 折叠键组 / 2K 键组 / 无轨接取三键 / 预留）
+        button(c, ids::kSetMoreKeysBack, RectF(ix, y, 96.0f, 32.0f), L"← 返回",
+               style_secondary(), 12.0f, 8.0f);
+        draw_text(c.g, c.family, L"更多玩法键位设置",
+                  RectF(ix + 112.0f, y + 2.0f, iw - 112.0f, 28.0f), 13.5f, 600, pal::ink, 0, true);
+        y += 44.0f;
+        auto section = [&](const wchar_t* head, const wchar_t* tip) {
+            draw_text(c.g, c.family, head, RectF(ix, y, 200.0f, 24.0f), 12.5f, 600, pal::ink, 0, true);
+            if (tip && tip[0]) {
+                const float tw = text_w(c.g, c.family, head, 12.5f, 600);
+                draw_text(c.g, c.family, tip,
+                          RectF(ix + tw + 12.0f, y, std::max(0.0f, iw - tw - 12.0f), 24.0f),
+                          10.5f, 400, pal::inkDim, 0, true);
+            }
+            y += 26.0f;
+        };
+        section(L"① 1K 折叠谱键组", L"1K 折叠谱面下组内任意键都判定为该轨 · 1–8 键");
+        draw_group_row(keys::Group1K, y);
+        y += 46.0f;
+        y += 6.0f;
+        section(L"② 2K 键组（F 轨 / J 轨）", L"2K（横向 / 竖向）每组最多 4 键，两组 2K 之间不可重复");
+        draw_group_row(keys::Group2KF, y);
+        y += 46.0f;
+        draw_group_row(keys::Group2KJ, y);
+        y += 46.0f;
+        y += 6.0f;
+        section(L"③ 无轨接取键组", L"无轨接取玩法：左移 / 右移 / 加速（三键互不重复，按住状态轮询）");
+        for (int b = 0; b < keys::BrickKeyCount; ++b) {
+            draw_brick_row(b, y);
+            y += 44.0f;
+        }
+        y += 6.0f;
+        section(L"④ 后续玩法键组（预留）", L"3k舞台 / 4k防御：开发中，键组位置已预留");
+        draw_text(c.g, c.family, L"3k舞台 · 待开放    4k防御 · 待开放",
+                  RectF(ix, y, iw, 28.0f), 11.5f, 400, pal::inkDim, 0, true);
+        y += 30.0f;
     } else {
         // 入口卡：整卡可点，显示当前 7 个轨道键
         const float rh = 60.0f;
@@ -1943,20 +2274,26 @@ float draw_settings_keys(Ctx& c, float ix, float iw, float y) {
             draw_row(i, y);
             y += 44.0f;
         }
-        // 键组：2K（横向 / 竖向通用）F 轨 / J 轨各最多 4 键，1K 单轨最多 8 键
-        y += 6.0f;
-        const wchar_t* grpHead = L"2K / 1K 按键绑定";
-        draw_text(c.g, c.family, grpHead,
-                  RectF(ix, y, 140.0f, 24.0f), 12.5f, 600, pal::ink, 0, true);
-        const float tw = text_w(c.g, c.family, grpHead, 12.5f, 600);
-        draw_text(c.g, c.family,
-                  L"2K（横向 / 竖向）与 1K 谱面下组内任意键都判定为该轨 · 2K 每组最多 4 键，1K 最多 8 键",
-                  RectF(ix + tw + 12.0f, y, std::max(0.0f, iw - tw - 12.0f), 24.0f),
-                  10.5f, 400, pal::inkDim, 0, true);
-        y += 26.0f;
-        for (int g = 0; g < keys::GroupCount; ++g) {
-            draw_group_row(g, y);
-            y += 46.0f;
+        // 更多玩法键位设置入口卡：1K 折叠键组 / 2K 键组 / 无轨接取三键 / 预留
+        {
+            const float rh2 = 60.0f;
+            const RectF r2(ix, y, iw, rh2);
+            const bool hov2 = hovered(c, ids::kSetMoreKeysCard);
+            round_fill(c.g, r2, 12.0f, hov2 ? pal::accentSoft : pal::softBg);
+            round_stroke(c.g, r2, 12.0f, hov2 ? pal::accent : pal::border, 1.0f);
+            draw_text(c.g, c.family, L"更多玩法键位设置",
+                      RectF(ix + 16.0f, y + 9.0f, iw - 80.0f, 22.0f), 13.5f, 600, pal::ink, 0, true);
+            std::wstring cur2 = L"1K / 2K 键组 · 无轨接取：左移 " +
+                                key_label(c.m.keys.brick_get(keys::BrickLeft)) + L" / 右移 " +
+                                key_label(c.m.keys.brick_get(keys::BrickRight)) + L" / 加速 " +
+                                key_label(c.m.keys.brick_get(keys::BrickBoost));
+            draw_text(c.g, c.family, cur2, RectF(ix + 16.0f, y + 33.0f, iw - 80.0f, 18.0f),
+                      11.5f, 400, pal::inkDim, 0, true);
+            draw_icon(c.g, Icon::ChevronRight,
+                      RectF(ix + iw - 34.0f, y + rh2 * 0.5f - 9.0f, 18.0f, 18.0f),
+                      pal::inkDim, 1.8f);
+            c.hits.push_back({ids::kSetMoreKeysCard, r2});
+            y += rh2 + 10.0f;
         }
     }
     y += 8.0f;
@@ -1964,7 +2301,7 @@ float draw_settings_keys(Ctx& c, float ix, float iw, float y) {
         draw_text(c.g, c.family,
                   L"正在为「" + key_capture_name(c.capturing) + L"」改键：按下新按键，Esc 取消",
                   RectF(ix, y + 2.0f, iw - 130.0f, 28.0f), 11.5f, 600, pal::accentText, 0, true);
-    } else if (c.m.settings_keys_detail) {
+    } else if (c.m.settings_keys_detail || c.m.settings_more_keys_detail) {
         draw_text(c.g, c.family,
                   L"点击按键块改绑：游戏固定 A S D F J K L，改绑后按新键即向游戏发送该轨固定键（轨道 1 改 Z → 按 Z 发 A）；改动即时保存，Esc 取消",
                   RectF(ix, y + 2.0f, iw - 130.0f, 28.0f), 11.0f, 400, pal::inkDim, 0, true);
@@ -2012,7 +2349,7 @@ void draw_settings(Ctx& c, const RectF& a) {
 
     const wchar_t* descs[kSettingsTabCount] = {
         L"演奏悬浮层的判定档位、偏移与显示开关；改动即时保存，下次开始跟弹生效。",
-        L"轨道键改绑=按新键发游戏固定键 A–L（属截获输入，须先完成风险告知授权）；另有 4 个动作键与 2K / 1K 键组。",
+        L"轨道键改绑=按新键发游戏固定键 A–L（属截获输入，须先完成风险告知授权）；另有 5 个动作键与 2K / 1K 键组。",
         L"赞助完全自愿，不影响任何功能；外链用系统默认浏览器打开。也在此鸣谢《布谷小调》与所有谱面创作者。",
         L"目标窗口不写死；自动对齐失败时回退设计尺寸，或在跟弹层按「手动对齐」微调按键大小 / 位置 / 间距并保存。",
         L"编辑页轨道预览、配置与日志入口、格式转换、恢复默认；生效项以 settings.ini 原子替换写入程序目录。",
@@ -2260,7 +2597,7 @@ void draw_fold_panel(Ctx& c) {
     g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
 
     const float w = std::min(620.0f, (float)c.W - 64.0f);
-    const float cardH = 230.0f;
+    const float cardH = 292.0f;
     const float x = ((float)c.W - w) * 0.5f;
     const float y = ((float)c.H - cardH) * 0.5f;
     const RectF card(x, y, w, cardH);
@@ -2276,30 +2613,32 @@ void draw_fold_panel(Ctx& c) {
               10.5f, 400, pal::inkDim, 2);
 
     const bool folded = c.m.editor_is_folded();
+    const bool brick = c.m.editor_is_brick();
     const bool horiz = c.m.editor_fold_horizontal();
-    const std::wstring status = folded
-        ? (horiz ? std::wstring(L"当前：折叠谱 · 横向2K")
-                 : L"当前：折叠谱 · " + std::to_wstring(c.m.editor_fold_keys()) + L" 键")
-        : L"当前：普通 7 键谱";
+    const std::wstring status = brick
+        ? std::wstring(L"当前：无轨接取谱")
+        : (folded
+            ? (horiz ? std::wstring(L"当前：折叠谱 · 布谷快跑")
+                     : L"当前：折叠谱 · " + std::to_wstring(c.m.editor_fold_keys()) + L" 键")
+            : L"当前：普通 7 键谱");
     draw_text(g, c.family, status, RectF(ix, y + 50.0f, iw, 20.0f), 12.0f, 600,
-              folded ? pal::accentText : pal::inkSecond, 0, true);
+              (folded || brick) ? pal::accentText : pal::inkSecond, 0, true);
     draw_text(g, c.family,
-              folded ? (horiz ? L"横向2K：左侧两键竖排、音符从右向左横向滚动；可改显示轨 / 合并长按，节奏与原始音级不变。"
-                              : L"折叠谱只微调折叠布局：改显示轨 / 合并长按，节奏与原始音级不变；改节奏请到 7 键原谱。")
-                     : L"复制新谱（原名-Nk）并保存，原谱不动；按按键频率生成 交互 / 楼梯 / 纵连 / 散键；横向2K 为横移 2 键谱。",
+              brick ? L"无轨接取：盘子接住下落音符，软件自动按原音级发键；副本可改 x 头 / 尾，节奏与原始音级不变。"
+                    : (folded ? (horiz ? L"布谷快跑：左侧两键竖排、音符从右向左横向滚动；可改显示轨 / 合并长按，节奏与原始音级不变。"
+                                       : L"折叠谱只微调折叠布局：改显示轨 / 合并长按，节奏与原始音级不变；改节奏请到 7 键原谱。")
+                              : L"复制新谱（原名-Nk）并保存，原谱不动；按按键频率生成 交互 / 楼梯 / 纵连 / 散键；「布谷快跑」为横移 2 键谱；「无轨接取」为独立无轨玩法。"),
               RectF(ix, y + 72.0f, iw, 20.0f), 11.0f, 400, pal::inkSecond, 0, true);
 
-    draw_text(g, c.family, L"转换为折叠谱（选键数 / 横向2K）", RectF(ix, y + 100.0f, iw, 20.0f),
+    // 键数行：1 键 ~ 6 键（2 键 = 竖向 2K，保持不变）
+    draw_text(g, c.family, L"转换为折叠谱（选键数）", RectF(ix, y + 100.0f, iw, 20.0f),
               12.0f, 600, pal::ink, 0);
-    const wchar_t* labels[7] = {L"1 键", L"2 键", L"3 键", L"4 键", L"5 键", L"6 键", L"横向2K"};
-    const float kw = (iw - 6.0f * 6.0f) / 7.0f;
-    for (int i = 0; i < 7; ++i) {
+    const float kw = (iw - 5.0f * 6.0f) / 6.0f;
+    for (int i = 0; i < 6; ++i) {
         const RectF r(ix + i * (kw + 6.0f), y + 124.0f, kw, 36.0f);
-        const bool is_horiz = (i == 6);
-        const std::wstring id = is_horiz ? ids::kFoldHoriz2K
-                                         : ids::kFoldKeysPrefix + std::to_wstring(i + 1);
-        const bool sel = is_horiz ? c.m.fold_panel_horiz
-                                  : (!c.m.fold_panel_horiz && c.m.fold_panel_keys == i + 1);
+        const std::wstring id = ids::kFoldKeysPrefix + std::to_wstring(i + 1);
+        const bool sel = !c.m.fold_panel_brick && !c.m.fold_panel_horiz &&
+                         c.m.fold_panel_keys == i + 1;
         if (sel) {
             round_fill(g, r, 8.0f, pal::accentSoft);
             round_stroke(g, r, 8.0f, pal::accent, 1.4f);
@@ -2307,8 +2646,33 @@ void draw_fold_panel(Ctx& c) {
             round_fill(g, r, 8.0f, hovered(c, id) ? pal::softHover : pal::fieldBg);
             round_stroke(g, r, 8.0f, pal::border, 1.0f);
         }
-        draw_text(g, c.family, labels[i], r, is_horiz ? 11.5f : 12.0f, sel ? 600 : 500,
+        draw_text(g, c.family, std::to_wstring(i + 1) + L" 键", r, 12.0f, sel ? 600 : 500,
                   sel ? pal::accentText : pal::inkSecond, 1);
+        c.hits.push_back({id, r});
+    }
+
+    // 玩法模式行：无轨接取独立新玩法；布谷快跑 = 2 键横移折叠；3k舞台 / 4k防御 先占位（点击提示开发中）
+    draw_text(g, c.family, L"玩法模式（无轨接取 / 布谷快跑已实现；3k舞台 / 4k防御 开发中占位）",
+              RectF(ix, y + 172.0f, iw, 20.0f), 12.0f, 600, pal::ink, 0);
+    const wchar_t* modeLabels[4] = {L"无轨接取", L"布谷快跑", L"3k舞台", L"4k防御"};
+    const float mw = (iw - 3.0f * 6.0f) / 4.0f;
+    for (int i = 0; i < 4; ++i) {
+        const RectF r(ix + i * (mw + 6.0f), y + 196.0f, mw, 36.0f);
+        const int n = i + 1;
+        const bool muse = (n == 2);
+        const bool brickBtn = (n == 1);
+        const std::wstring id = muse ? ids::kFoldHoriz2K
+                                     : ids::kFoldModePrefix + std::to_wstring(n);
+        const bool sel = brickBtn ? c.m.fold_panel_brick : (muse && c.m.fold_panel_horiz && !c.m.fold_panel_brick);
+        if (sel) {
+            round_fill(g, r, 8.0f, pal::accentSoft);
+            round_stroke(g, r, 8.0f, pal::accent, 1.4f);
+        } else {
+            round_fill(g, r, 8.0f, hovered(c, id) ? pal::softHover : pal::fieldBg);
+            round_stroke(g, r, 8.0f, pal::border, 1.0f);
+        }
+        draw_text(g, c.family, modeLabels[i], r, 12.0f, sel ? 600 : 500,
+                  sel ? pal::accentText : ((muse || brickBtn) ? pal::inkSecond : pal::inkDim), 1);
         c.hits.push_back({id, r});
     }
 
@@ -2643,17 +3007,10 @@ void draw_shell(Ctx& c) {
         sub = L"挑选一首谱面开始练习，或进入编辑继续打磨。";
         break;
     case Page::Editor: {
-        title = L"谱面编辑";
-        const ChartSummary* ed = c.m.editing_summary();
-        if (ed) {
-            std::wstring st;
-            if (c.m.editor_dirty()) st = L"  ·  未保存修改";
-            else if (ed->draft) st = L"  ·  草稿";
-            else if (!ed->chart_file.empty()) st = L"  ·  " + ed->chart_file;
-            sub = L"正在编辑：" + ed->title + st;
-        } else {
-            sub = L"尚未选择谱面";
-        }
+        // 编辑页页头为复合布局：左上角标题行「正在编辑：<谱名>（与返回键同字号）+ 目录（小字）」，
+        // 右上角状态胶囊；副标题行留空，快捷键提示行紧随标题行；返回键在工具栏左侧原位置。
+        title = L"";
+        sub.clear();
         break;
     }
     case Page::Settings:
@@ -2661,26 +3018,65 @@ void draw_shell(Ctx& c) {
         sub = L"玩法判定、按键绑定、目标窗口与高级选项；改动即时写入 settings.ini，下次开始跟弹生效。";
         break;
     }
-    draw_text(g, c.family, title, RectF(area.X, 22.0f, 420.0f, 30.0f), 22.0f, 600,
-              pal::ink, 0);
+    if (title && title[0])
+        draw_text(g, c.family, title, RectF(area.X, 22.0f, 420.0f, 30.0f), 22.0f, 600,
+                  pal::ink, 0);
     draw_text(g, c.family, sub, RectF(area.X, 57.0f, area.Width - 210.0f, 20.0f), 12.0f, 400,
               pal::inkSecond, 0, true);
     if (c.m.page == Page::Editor)
-        // 提示行位于状态胶囊下方，可使用整行宽度（不再为右上角胶囊预留 210px）
-        draw_text(g, c.family, editor_hint_text(c), RectF(area.X, 78.0f, area.Width - 4.0f, 16.0f),
+        // 快捷键提示行紧随标题行（原副标题位），可使用整行宽度
+        draw_text(g, c.family, editor_hint_text(c), RectF(area.X, 56.0f, area.Width - 4.0f, 18.0f),
                   10.5f, 400, pal::inkDim, 0, true);
 
-    // 右上角状态胶囊
-    std::wstring pill = L"charts 目录 · " + std::to_wstring(c.m.charts().size()) + L" 首谱面";
-    if (c.m.page == Page::Editor) pill = L"编谱器 · 事件表";
-    else if (c.m.page == Page::Settings) pill = L"设置即时保存";
-    const float pw = text_w(g, c.family, pill, 11.0f, 500) + 36.0f;
-    const RectF pr(area.GetRight() - pw, 32.0f, pw, 28.0f);
-    round_fill(g, pr, 14.0f, pal::card);
-    round_stroke(g, pr, 14.0f, pal::border, 1.0f);
-    fill_circle(g, pr.X + 13.0f, pr.Y + 14.0f, 3.0f, pal::accent);
-    draw_text(g, c.family, pill, RectF(pr.X + 22.0f, pr.Y, pw - 26.0f, 28.0f), 11.0f, 500,
-              pal::inkSecond, 0, false);
+    if (c.m.page == Page::Editor) {
+        // 页头右上角（原「编谱器 · 事件表」角标位）：已保存 / 未保存修改 / 草稿 / 记录中
+        std::wstring spin;
+        Color sbg = pal::accentSoft, sfg = pal::accentText;
+        const bool hasPill = editor_status_pill(c, spin, sbg, sfg);
+        float spw = 0.0f;
+        if (hasPill) {
+            spw = pill_w(g, c.family, spin, 10.5f, 500);
+            draw_pill(g, c.family, RectF(area.GetRight() - spw, 22.0f, spw, 26.0f), spin,
+                      sbg, sfg, 10.5f, 500);
+        }
+        // 页头左上角（原「谱面编辑」大标题位）：正在编辑 + 谱名（与「返回谱面库」同字号 12px / 600），
+        // 其后跟随目录位置（10.5px 小字，灰色）；空间不足时标题截断、目录以省略号截断。
+        const ChartSummary* ed = c.m.editing_summary();
+        const std::wstring editTitle =
+            L"正在编辑：" + (ed ? ed->title : std::wstring(L"未选择谱面"));
+        const std::wstring editPath = ed ? ed->chart_file : L"";
+        const float avail = area.Width - (hasPill ? spw + 16.0f : 0.0f);
+        const float tw = text_w(g, c.family, editTitle, 12.0f, 600);
+        const float pathW = editPath.empty() ? 0.0f : text_w(g, c.family, editPath, 10.5f, 400);
+        float titleBoxW = std::min(tw, avail);
+        if (pathW > 0.0f && titleBoxW + 8.0f + pathW > avail) {
+            const float pathRoom = std::min(pathW, std::max(80.0f, (avail - 8.0f) * 0.5f));
+            titleBoxW = std::min(tw, std::max(60.0f, avail - 8.0f - pathRoom));
+        }
+        const float drawnTitleW = std::min(tw, titleBoxW);
+        // 截断时为省略号留 6px 余量，避免文字贴边
+        draw_text(g, c.family, editTitle,
+                  RectF(area.X, 22.0f, titleBoxW + (titleBoxW < tw ? 6.0f : 0.0f), 30.0f),
+                  12.0f, 600, pal::ink, 0, true);
+        if (pathW > 0.0f) {
+            const float pathX = area.X + drawnTitleW + 8.0f;
+            const float pathRoom = avail - drawnTitleW - 8.0f;
+            if (pathRoom >= 40.0f)
+                draw_text(g, c.family, editPath, RectF(pathX, 22.0f, pathRoom, 30.0f),
+                          10.5f, 400, pal::inkSecond, 0, true);
+        }
+    } else {
+        // 右上角角标（谱面库 / 设置页）
+        std::wstring pill = L"charts 目录 · " + std::to_wstring(c.m.charts().size()) + L" 首谱面";
+        if (c.m.page == Page::Settings) pill = L"设置即时保存";
+        const float pw = text_w(g, c.family, pill, 11.0f, 500) + 36.0f;
+        const RectF pr(area.GetRight() - pw, 32.0f, pw, 28.0f);
+        round_fill(g, pr, 14.0f, pal::card);
+        round_stroke(g, pr, 14.0f, pal::border, 1.0f);
+        fill_circle(g, pr.X + 13.0f, pr.Y + 14.0f, 3.0f, pal::accent);
+        draw_text(g, c.family, pill, RectF(pr.X + 22.0f, pr.Y, pw - 26.0f, 28.0f), 11.0f, 500,
+                  pal::inkSecond, 0, false);
+    }
 
     switch (c.m.page) {
     case Page::Library:  draw_library(c, area); break;

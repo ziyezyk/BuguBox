@@ -131,6 +131,21 @@ struct JsonReader {
     }
 };
 
+// 匹配 JSON 字面量 true / false / null，并校验词边界（后接字母 / 数字 / _ 视为非法 token）
+bool match_literal(JsonReader& r, const char* lit, size_t n) {
+    const std::string& s = r.s;
+    if (s.compare(r.p, n, lit) != 0) return false;
+    const size_t end = r.p + n;
+    if (end < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[end]);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_')
+            return false;
+    }
+    r.p = end;
+    return true;
+}
+
 bool skip_number(JsonReader& r) {
     const std::string& s = r.s;
     size_t p = r.p;
@@ -217,9 +232,9 @@ bool skip_value(JsonReader& r, int depth) {
             return false;
         }
     }
-    if (s.compare(r.p, 4, "true") == 0) { r.p += 4; return true; }
-    if (s.compare(r.p, 5, "false") == 0) { r.p += 5; return true; }
-    if (s.compare(r.p, 4, "null") == 0) { r.p += 4; return true; }
+    if (match_literal(r, "true", 4)) return true;
+    if (match_literal(r, "false", 5)) return true;
+    if (match_literal(r, "null", 4)) return true;
     if (ch == '-' || (ch >= '0' && ch <= '9')) return skip_number(r);
     return false;
 }
@@ -379,12 +394,10 @@ UpdateCheckResult evaluate_latest_release_json(const std::string& json,
             } else if (key == "draft" || key == "prerelease") {
                 bool val = false;
                 bool parsed = false;
-                if (json.compare(rd.p, 4, "true") == 0) {
+                if (match_literal(rd, "true", 4)) {
                     val = true;
-                    rd.p += 4;
                     parsed = true;
-                } else if (json.compare(rd.p, 5, "false") == 0) {
-                    rd.p += 5;
+                } else if (match_literal(rd, "false", 5)) {
                     parsed = true;
                 }
                 if (parsed) {

@@ -51,7 +51,6 @@ struct LaneSound::Impl {
     };
 
     Instrument inst = Instrument::Recorder;
-    const std::vector<int16_t>* pcm = nullptr;   // 指向静态缓存的采样 PCM
 
     CRITICAL_SECTION cs{};
     Voice voice[kLaneSoundKeys];
@@ -73,7 +72,7 @@ struct LaneSound::Impl {
         return static_cast<Impl*>(param)->audio_loop();
     }
 
-    int read_sample(int key, long long cursor) const {
+    int read_sample(int key, long long cursor, const std::vector<int16_t>* pcm) const {
         return pcm ? sample_at(inst, *pcm, key, cursor) : 0;
     }
 
@@ -137,12 +136,14 @@ struct LaneSound::Impl {
 
     void fill_block(int16_t* dst, int frames) {
         EnterCriticalSection(&cs);
+        // 采样 PCM 为线程安全静态缓存，锁内取一次即可（inst 的读写都在锁内）
+        const std::vector<int16_t>* pcm = sample_pcm(inst);
         for (int i = 0; i < frames; ++i) {
             double sum = 0.0;
             for (int k = 0; k < kLaneSoundKeys; ++k) {
                 Voice& v = voice[k];
                 if (v.active) {
-                    sum += (double)read_sample(k, v.cursor) * v.gain;
+                    sum += (double)read_sample(k, v.cursor, pcm) * v.gain;
                     ++v.cursor;
                     if (sample_finished(inst, v.cursor)) {
                         v.active = false;   // 吉他：2.8s 单次采样自然播完
@@ -159,7 +160,7 @@ struct LaneSound::Impl {
                 }
                 Tail& t = tail[k];
                 if (t.active) {
-                    sum += (double)read_sample(k, t.cursor) * t.gain;
+                    sum += (double)read_sample(k, t.cursor, pcm) * t.gain;
                     ++t.cursor;
                     t.gain -= t.step;
                     if (t.gain <= 0.0 || sample_finished(inst, t.cursor)) {
@@ -234,7 +235,6 @@ void LaneSound::set_instrument(Instrument instrument) {
         }
         im.mask = 0;
         im.inst = instrument;
-        im.pcm = sample_pcm(instrument);
         if (im.wave_out == nullptr) {
             im.tried = false;
             im.open_ok = false;
@@ -256,8 +256,12 @@ bool LaneSound::open() {
     if (im.tried && !im.open_ok) { LeaveCriticalSection(&im.cs); return false; }
     LeaveCriticalSection(&im.cs);
 
-    if (!im.pcm) im.pcm = sample_pcm(im.inst);
-    if (!im.pcm) {
+    // im.inst 只在临界区内读写；采样缓存由 sample_pcm 自身静态初始化的线程安全保证。
+    const std::vector<int16_t>* pcm = nullptr;
+    EnterCriticalSection(&im.cs);
+    pcm = sample_pcm(im.inst);
+    LeaveCriticalSection(&im.cs);
+    if (!pcm) {
         EnterCriticalSection(&im.cs);
         im.tried = true;
         im.open_ok = false;

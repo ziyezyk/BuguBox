@@ -113,12 +113,15 @@ int main() {
               std::string(studio::kRiskDocHash.begin(), studio::kRiskDocHash.end()));
     }
 
-    // [7] 音符流速 0.1–5.0 秒（十分之一秒整数）：默认 2.4 秒、输入解析/一位小数过滤、ini 往返
+    // [7] 音符流速 0.1–5.0 秒（十分之一秒整数）：默认 1.0 秒、输入解析/一位小数过滤、ini 往返
     {
-        check(studio::kNoteSpeedDefault == 24 &&
-                  studio::note_speed_travel_ms(24) == 2400.0 &&
-                  studio::note_speed_seconds(24) == 2.4,
-              "note speed default 2.4s equals legacy 2400ms");
+        check(studio::kNoteSpeedDefault == 10 &&
+                  studio::note_speed_travel_ms(10) == 1000.0 &&
+                  studio::note_speed_seconds(10) == 1.0 &&
+                  studio::SettingsState{}.note_speed == 10,
+              "note speed default 1.0s");
+        check(studio::note_speed_seconds(studio::kNoteSpeedDefault) == 1.0,
+              "default note speed formats as 1.0s");
         check(studio::note_speed_travel_ms(1) == 100.0 &&
                   studio::note_speed_travel_ms(50) == 5000.0,
               "note speed 0.1s/5.0s travel ms bounds");
@@ -587,6 +590,79 @@ int main() {
         KeyBindings act = def;   // 仅改动作键不算截获轨道键
         act.play_pause = 'P';
         check(!studio::lane_remap_custom(act), "action key change does not mark lane remap");
+    }
+
+    // [13] 重新开始键：默认 F2、可改绑、settings.ini 往返，旧版 ini 的 restart 字段仍按播放/暂停兼容
+    {
+        KeyBindings def;
+        check(def.restart == studio::keys::kF2 && def.get(studio::keys::Restart) == studio::keys::kF2 &&
+                  studio::key_bindings_valid(def),
+              "restart defaults to F2 and key bindings stay valid");
+        check(studio::binding_name(studio::keys::Restart) == L"重新开始",
+              "restart binding label");
+        studio::StudioModel m;
+        std::wstring err;
+        check(m.bind_key(studio::keys::Restart, 'R', &err) && m.keys.restart == 'R' &&
+                  m.keys.get(studio::keys::Restart) == 'R',
+              "restart key rebindable");
+        err.clear();
+        check(!m.bind_key(studio::keys::PlayPause, 'R', &err) &&
+                  err.find(L"重新开始") != std::wstring::npos,
+              "restart key occupies its key for other actions");
+        err.clear();
+        check(!m.bind_key(studio::keys::Restart, studio::keys::kSpace, &err),
+              "restart cannot take play/pause key");
+
+        const std::wstring rp = L"build-test\\test_restart_settings.ini";
+        SettingsState s;
+        ManualAlign ma;
+        KeyBindings kb;
+        kb.restart = 'Q';
+        check(studio::save_settings_ini(rp, s, kb, ma), "save custom restart key");
+        KeyBindings back;
+        SettingsState s2;
+        ManualAlign ma2;
+        check(studio::load_settings_ini(rp, s2, back, ma2) &&
+                  back.restart == 'Q' && back.play_pause == studio::keys::kSpace,
+              "restart key round-trips through settings.ini");
+
+        auto load_text = [&](const char* txt) {
+            FILE* f = _wfopen(rp.c_str(), L"wb");
+            if (f) { std::fwrite(txt, 1, std::strlen(txt), f); std::fclose(f); }
+            KeyBindings r;
+            SettingsState ss;
+            ManualAlign mm;
+            studio::load_settings_ini(rp, ss, r, mm);
+            return r;
+        };
+        {
+            KeyBindings r = load_text("[keys]\r\nplay_pause=Q\r\nrestart_song=P\r\n");
+            check(r.play_pause == 'Q' && r.restart == 'P' && studio::key_bindings_valid(r),
+                  "hand-edited restart_song loaded");
+        }
+        {
+            KeyBindings r = load_text("[keys]\r\nrestart=Q\r\n");
+            check(r.play_pause == 'Q' && r.restart == studio::keys::kF2 &&
+                      studio::key_bindings_valid(r),
+                  "legacy restart ini field still maps to play/pause");
+        }
+        {
+            KeyBindings r = load_text("[keys]\r\nrestart=F2\r\nrestart_song=P\r\n");
+            check(r.play_pause == studio::keys::kF2 && r.restart == 'P' &&
+                      studio::key_bindings_valid(r),
+                  "legacy restart compared with final restart_song (order independent)");
+            KeyBindings r2 = load_text("[keys]\r\nrestart_song=P\r\nrestart=F2\r\n");
+            check(r2.play_pause == studio::keys::kF2 && r2.restart == 'P' &&
+                      studio::key_bindings_valid(r2),
+                  "legacy restart after restart_song yields same result");
+        }
+        {
+            KeyBindings r = load_text("[keys]\r\nrestart=F2\r\n");
+            check(r.play_pause == studio::keys::kSpace && r.restart == studio::keys::kF2 &&
+                      studio::key_bindings_valid(r),
+                  "legacy restart=F2 does not collide with default restart binding");
+        }
+        _wunlink(rp.c_str());
     }
 
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);

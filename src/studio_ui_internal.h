@@ -83,6 +83,8 @@ struct Hit {
 // （0/1 = 2K F/J 轨，2 = 1K），offset = kKeyCaptureHorizBase + group * keys::MaxGroupKeys + slot
 // （slot == count 表示追加新键）。
 constexpr int kKeyCaptureHorizBase = 64;
+// 无轨接取三键捕获编码：kKeyCaptureBrickBase + which（keys::BrickLeft/Right/Boost）
+constexpr int kKeyCaptureBrickBase = 128;
 
 struct Ctx {
     Gdiplus::Graphics& g;

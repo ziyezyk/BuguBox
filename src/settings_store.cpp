@@ -124,6 +124,15 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
     bool h_ok[keys::GroupCount] = {false, false, false};
     int  h_keys[keys::GroupCount][keys::MaxGroupKeys] = {};
     int  h_count[keys::GroupCount] = {0, 0, 0};
+    // [keys] brick_left / brick_right / brick_boost：无轨接取三键，先收集再整体校验
+    bool b_seen[keys::BrickKeyCount] = {false, false, false};
+    int  b_val[keys::BrickKeyCount] = {0, 0, 0};
+    bool b_ok[keys::BrickKeyCount] = {false, false, false};
+    // 旧版 restart 字段（现 play/pause）先暂存，读完整个 [keys] 再与最终 restart_song 比较，
+    // 避免结果依赖文件里 restart 与 restart_song 的行顺序。
+    bool pp_explicit = false;
+    bool legacy_restart_seen = false;
+    int  legacy_restart_vk = 0;
 
     std::wstring section;
     size_t pos = 0;
@@ -246,10 +255,34 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
                         h_ok[g] = true;
                     }
                 }
-            } else if (key == L"play_pause" || key == L"restart") {
-                // restart 是上一版 ini 的旧名（那个键当时是「重新开始」），读进来沿用
+            } else if (key == L"brick_left" || key == L"brick_right" || key == L"brick_boost") {
+                const int bi = (key == L"brick_left") ? keys::BrickLeft
+                               : (key == L"brick_right") ? keys::BrickRight : keys::BrickBoost;
+                b_seen[bi] = true;
                 const int v = key_from_token(val);
-                if (v && key_supported(v)) kb.play_pause = v;
+                if (v && key_supported_brick(v)) {
+                    b_val[bi] = v;
+                    b_ok[bi] = true;
+                } else {
+                    b_ok[bi] = false;
+                }
+            } else if (key == L"play_pause") {
+                const int v = key_from_token(val);
+                if (v && key_supported(v)) {
+                    kb.play_pause = v;
+                    pp_explicit = true;
+                }
+            } else if (key == L"restart") {
+                // restart 是上一版 ini 的旧名（那个键当时是「重新开始」即现在的播放 / 暂停），
+                // 先暂存，读完整个 [keys] 再应用（若与新版 restart_song 同键则忽略，避免碰撞）。
+                const int v = key_from_token(val);
+                if (v && key_supported(v)) {
+                    legacy_restart_vk = v;
+                    legacy_restart_seen = true;
+                }
+            } else if (key == L"restart_song") {
+                const int v = key_from_token(val);
+                if (v && key_supported(v)) kb.restart = v;
             } else if (key == L"realign") {
                 const int v = key_from_token(val);
                 if (v && key_supported(v)) kb.realign = v;
@@ -291,6 +324,9 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
             }
         }
     }
+    // 旧版 restart 字段按播放 / 暂停兼容：显式 play_pause 优先，其余以最终 restart_song 为准。
+    if (!pp_explicit && legacy_restart_seen && legacy_restart_vk != kb.restart)
+        kb.play_pause = legacy_restart_vk;
     // 键组（2K F / J 轨各 1..4 键，1K 1..8 键）：只写其中一组时其余用默认值；整体校验
     // （每组 1..上限、组内不重复、两组 2K 之间不重复、1K 与 2K 可重叠、不与动作键冲突）
     // 通过才写入，任一坏档三组都保留默认，避免半截覆盖。
@@ -333,6 +369,30 @@ bool load_settings_ini(const std::wstring& path, SettingsState& s, KeyBindings& 
                 for (int j = 0; j < maxK; ++j) kb.group_set(g, j, 0);
                 for (int j = 0; j < cnt[g]; ++j) kb.group_set(g, j, cand[g][j]);
             }
+        }
+    }
+    // 无轨接取三键（左移 / 右移 / 加速）：任一出现即整体校验（未写的取默认值）；
+    // 要求受支持、互不重复、不与动作键冲突；坏档三键全部保留默认。
+    if (b_seen[0] || b_seen[1] || b_seen[2]) {
+        const KeyBindings def;
+        int cand[keys::BrickKeyCount] = {def.brick_get(0), def.brick_get(1), def.brick_get(2)};
+        bool ok = true;
+        for (int b = 0; b < keys::BrickKeyCount; ++b) {
+            if (!b_seen[b]) continue;
+            if (!b_ok[b]) { ok = false; break; }
+            cand[b] = b_val[b];
+        }
+        if (ok) {
+            for (int b = 0; b < keys::BrickKeyCount && ok; ++b) {
+                if (!key_supported_brick(cand[b])) ok = false;
+                for (int b2 = b + 1; b2 < keys::BrickKeyCount && ok; ++b2)
+                    if (cand[b2] == cand[b]) ok = false;
+                for (int a = keys::LaneCount; a < keys::Count && ok; ++a)
+                    if (kb.get(a) == cand[b]) ok = false;
+            }
+        }
+        if (ok) {
+            for (int b = 0; b < keys::BrickKeyCount; ++b) kb.brick_set(b, cand[b]);
         }
     }
     if (ma_flag && ma_have_cx0 && ma_have_cy && ma_have_sp && ma_have_r) {
@@ -401,7 +461,11 @@ bool save_settings_ini(const std::wstring& path, const SettingsState& s, const K
                 g == keys::Group2KF ? "horiz_f" : (g == keys::Group2KJ ? "horiz_j" : "one"),
                 hg.c_str());
     }
+    fprintf(f, "brick_left=%s\r\n", xg::to_u8(key_token(kb.brick_get(keys::BrickLeft))).c_str());
+    fprintf(f, "brick_right=%s\r\n", xg::to_u8(key_token(kb.brick_get(keys::BrickRight))).c_str());
+    fprintf(f, "brick_boost=%s\r\n", xg::to_u8(key_token(kb.brick_get(keys::BrickBoost))).c_str());
     fprintf(f, "play_pause=%s\r\n", xg::to_u8(key_token(kb.play_pause)).c_str());
+    fprintf(f, "restart_song=%s\r\n", xg::to_u8(key_token(kb.restart)).c_str());
     fprintf(f, "realign=%s\r\n", xg::to_u8(key_token(kb.realign)).c_str());
     fprintf(f, "manual_align=%s\r\n", xg::to_u8(key_token(kb.manual_align)).c_str());
     fprintf(f, "exit=%s\r\n", xg::to_u8(key_token(kb.exit)).c_str());

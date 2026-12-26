@@ -240,6 +240,10 @@ int main() {
         check(!r5.ok, "lane 8 rejected", r5.msg);
         ParseResult r6 = chart_parse("@100 1 200 2 0 extra\n", c);
         check(!r6.ok, "extra event token rejected", r6.msg);
+        ParseResult r6b = chart_parse("mode: event\n@100 1~2abc 200\n", c);
+        check(!r6b.ok, "tail garbage in hold slots rejected", r6b.msg);
+        ParseResult r6c = chart_parse("fold: 4\nmode: event\n@100 1 200 1 -2147483649\n", c);
+        check(!r6c.ok, "merge_group below INT_MIN rejected", r6c.msg);
         ParseResult r7 = chart_parse("@100 1 200 9 0\n", c);
         check(!r7.ok, "out-of-range view rejected", r7.msg);
         Chart fv;
@@ -260,11 +264,32 @@ int main() {
                   "folded default view and max view accepted", r11.msg);
             Chart f7;
             ParseResult r12 = chart_parse("fold: 7\nmode: event\n@100 7 200 7\n", f7);
-            check(r12.ok && f7.notes.size() == 1 && f7.notes[0].view == 6,
-                  "fold 7 view 7 accepted", r12.msg);
+            check(r12.ok && f7.notes.size() == 1 && f7.notes[0].lane == 6 &&
+                      f7.notes[0].view == -1,
+                  "fold 7 (plain 7k) ignores view, normalizes to lane", r12.msg);
+            // 普通 7 键谱不支持显示轨与合并长按：旧文件里残留的第 4/5 段（view / merge_group）
+            // 解析时一律忽略并归一为缺省，避免遮蔽改键位或让普通谱出现合并长条。
+            Chart nm;
+            ParseResult r13 = chart_parse(
+                "fold: 7\nmode: event\n@100 3 200 1 0\n@400 3 200 1 0\n", nm);
+            check(r13.ok && nm.notes.size() == 2 && nm.notes[0].lane == 2 &&
+                      nm.notes[0].view == -1 && nm.notes[0].merge_group == -1 &&
+                      nm.notes[1].lane == 2 && nm.notes[1].view == -1 &&
+                      nm.notes[1].merge_group == -1,
+                  "plain 7k event: stale view/merge_group ignored and normalized to -1",
+                  r13.msg);
+            const std::string nser = chart_serialize(nm);
+            check(nser.find("@100 3 200\n") != std::string::npos &&
+                      nser.find("@400 3 200\n") != std::string::npos,
+                  "plain 7k event: writer emits only 3 fields per note", nser);
+            Chart nrt;
+            ParseResult r14 = chart_parse(nser, nrt);
+            check(r14.ok && nrt.notes.size() == 2 && nrt.notes[0].view == -1 &&
+                      nrt.notes[0].lane == 2 && nrt.notes[0].merge_group == -1,
+                  "plain 7k event: serialize round-trip stays plain", r14.msg);
         }
         {
-            // 横向2K：fold: 2 + fold_style: horizontal
+            // 布谷快跑：fold: 2 + fold_style: horizontal
             Chart h2;
             ParseResult rh = chart_parse(
                 "fold: 2\nfold_style: horizontal\nmode: event\n@100 1 200 1\n", h2);
@@ -317,8 +342,9 @@ int main() {
         {
             Chart gok;
             ParseResult rg = chart_parse("@0 1 200 1 1\n@500 2 200 1 1\n", gok);
-            check(rg.ok && gok.notes.size() == 2 && gok.notes[0].merge_group == 1,
-                  "merge group < note count accepted", rg.msg);
+            check(rg.ok && gok.notes.size() == 2 && gok.notes[0].merge_group == -1 &&
+                      gok.notes[1].merge_group == -1,
+                  "plain 7k ignores merge group < note count", rg.msg);
         }
         {
             Chart badg;
@@ -485,6 +511,52 @@ int main() {
             prefer);
         check(pr8.ok && prefer.instrument == Instrument::Recorder,
               "instrument header overrides legacy comment", pr8.msg);
+    }
+
+    // 无轨接取（play: brick）：事件行 4–5 段、互斥与合法性校验、保存往返
+    {
+        const std::string brick =
+            "title: 无轨测试\nbpm: 120\nstep: 8\nplay: brick\nmode: event\n\n"
+            "@0 1 200 0\n@500 1 200 137 137\n@1000 5 800 700 500\n";
+        Chart b;
+        ParseResult r = chart_parse(brick, b);
+        check(r.ok && b.play_brick && b.notes.size() == 3, "brick: parse ok", r.msg);
+        check(b.notes[0].x_head == 0 && b.notes[0].x_tail == 0 && b.notes[0].view == -1 &&
+                  b.notes[0].merge_group == -1,
+              "brick: omitted x_tail equals x_head");
+        check(b.notes[1].x_head == 137 && b.notes[1].x_tail == 137, "brick: explicit x头/x尾");
+        check(b.notes[2].hold == 800000 && b.notes[2].x_head == 700 && b.notes[2].x_tail == 500,
+              "brick: long note head/tail x");
+        check(chart_uses_event_format(b), "brick: forces event format");
+        const std::string ser = chart_serialize(b);
+        check(ser.find("play: brick") != std::string::npos &&
+                  ser.find("mode: event") != std::string::npos,
+              "brick: serialize writes play/mode headers");
+        check(ser.find("@0 1 200 0\n") != std::string::npos &&
+                  ser.find("@1000 5 800 700 500\n") != std::string::npos,
+              "brick: serialize writes 4/5-segment lines", ser);
+        Chart back;
+        ParseResult pr2 = chart_parse(ser, back);
+        check(pr2.ok && back.play_brick && back.notes.size() == 3 && back.notes[2].x_head == 700 &&
+                  back.notes[2].x_tail == 500,
+              "brick: round-trip", pr2.msg);
+
+        Chart bad;
+        ParseResult e1 = chart_parse(
+            "title: t\nbpm: 120\nstep: 8\nplay: brick\nmode: event\n\n@0 1 200 1500\n", bad);
+        check(!e1.ok && e1.line == 7, "brick: x>1000 rejected with line", e1.msg);
+        Chart bad2;
+        ParseResult e2 = chart_parse(
+            "title: t\nbpm: 120\nstep: 8\nplay: brick\nmode: event\n\n@0 1 200\n", bad2);
+        check(!e2.ok, "brick: missing x rejected", e2.msg);
+        Chart bad3;
+        ParseResult e3 = chart_parse(
+            "title: t\nbpm: 120\nstep: 8\nplay: brick\nfold: 2\nmode: event\n\n@0 1 200 100\n", bad3);
+        check(!e3.ok, "brick: fold conflict rejected", e3.msg);
+        Chart bad4;
+        ParseResult e4 = chart_parse(
+            "title: t\nbpm: 120\nstep: 8\nplay: piano\nmode: event\n\n@0 1 200 100\n", bad4);
+        check(!e4.ok, "brick: unknown play value rejected", e4.msg);
     }
 
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);

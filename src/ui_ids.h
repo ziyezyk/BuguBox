@@ -39,6 +39,8 @@ inline constexpr const wchar_t* kEditorSplit = L"editor.split";
 inline constexpr const wchar_t* kEditorTrack = L"editor.track";
 inline constexpr const wchar_t* kEditorUndo = L"editor.undo";
 inline constexpr const wchar_t* kEditorViewPrefix = L"editor.view.";
+inline constexpr const wchar_t* kEditorXHeadPrefix = L"editor.xh.";   // 无轨接取：x头（可编辑）
+inline constexpr const wchar_t* kEditorXTailPrefix = L"editor.xt.";   // 无轨接取：x尾（长条可编辑）
 inline constexpr const wchar_t* kEditorZoomPrefix = L"editor.zoom.";
 inline constexpr const wchar_t* kEditorZoomFit = L"editor.zoom.fit";
 inline constexpr const wchar_t* kEditorZoomIn = L"editor.zoom.in";
@@ -50,7 +52,8 @@ inline constexpr const wchar_t* kFoldApply = L"fold.apply";
 inline constexpr const wchar_t* kFoldCancel = L"fold.cancel";
 inline constexpr const wchar_t* kFoldClose = L"fold.close";
 inline constexpr const wchar_t* kFoldKeysPrefix = L"fold.keys.";
-inline constexpr const wchar_t* kFoldHoriz2K = L"fold.horiz2k";
+inline constexpr const wchar_t* kFoldHoriz2K = L"fold.horiz2k";   // 布谷快跑（2 键横移折叠）
+inline constexpr const wchar_t* kFoldModePrefix = L"fold.mode.";   // 玩法模式占位按钮（1/3/4）
 inline constexpr const wchar_t* kFoldUnfold = L"fold.unfold";
 
 // import
@@ -63,6 +66,7 @@ inline constexpr const wchar_t* kKeyBindPrefix = L"key.bind.";
 inline constexpr const wchar_t* kHorizKeyPrefix = L"key.horiz.";       // 键组（2K F/J 轨、1K）：已有键块（点击改绑）
 inline constexpr const wchar_t* kHorizDelPrefix = L"key.horiz_del.";   // 键组：键块右侧 ×（移除）
 inline constexpr const wchar_t* kHorizAddPrefix = L"key.horiz_add.";   // 键组：＋ 添加
+inline constexpr const wchar_t* kBrickKeyPrefix = L"key.brick.";       // 无轨接取键组：左移 / 右移 / 加速 改键块
 
 // lib
 inline constexpr const wchar_t* kLibConvertJson = L"lib.convert_json";
@@ -72,6 +76,7 @@ inline constexpr const wchar_t* kLibEdit = L"lib.edit";
 inline constexpr const wchar_t* kLibFavorite = L"lib.favorite";
 inline constexpr const wchar_t* kLibFilterPrefix = L"lib.filter.";
 inline constexpr const wchar_t* kLibFoldtypePrefix = L"lib.foldtype.";
+inline constexpr const wchar_t* kLibModePrefix = L"lib.mode.";   // 折叠库玩法模式按钮（无轨接取 / 布谷快跑 / 3k舞台 / 4k防御）
 inline constexpr const wchar_t* kLibImport = L"lib.import";
 inline constexpr const wchar_t* kLibList = L"lib.list";
 inline constexpr const wchar_t* kLibNew = L"lib.new";
@@ -122,6 +127,8 @@ inline constexpr const wchar_t* kSetJudgePlus = L"set.judge.plus";
 inline constexpr const wchar_t* kSetKeysCard = L"set.keys_card";
 inline constexpr const wchar_t* kSetKeysBack = L"set.keys_back";
 inline constexpr const wchar_t* kSetKeysReset = L"set.keys_reset";
+inline constexpr const wchar_t* kSetMoreKeysCard = L"set.more_keys_card";   // 更多玩法键位设置入口卡
+inline constexpr const wchar_t* kSetMoreKeysBack = L"set.more_keys_back";   // 更多玩法键位设置返回
 inline constexpr const wchar_t* kSetMeasureSave = L"set.measure.save";
 inline constexpr const wchar_t* kSetOpenCharts = L"set.open_charts";
 inline constexpr const wchar_t* kSetOpenDir = L"set.open_dir";

@@ -32,7 +32,17 @@ struct Note {
     int     merge_group = -1;  // 手动合并的长按单元 id；-1 = 独立音符。
                                // 同 view 且同 merge_group 的若干音符视为一个长按单元：
                                // 玩家按住一次，程序按各成员 lane/at 依次注入原始游戏键。
+
+    // 无轨接取（play: brick）：每个音符的横向坐标，0–1000 归一化（0 = 最左，1000 = 最右），
+    // 映射到盘子中心可移动区间。短音只有 x_head（x_tail 等同 x_head）；长条两端各一个 x，
+    // 头部到尾部随时间线性横移。-1 = 未设置（普通谱 / 折叠谱恒为 -1）。
+    int     x_head = -1;
+    int     x_tail = -1;
 };
+
+inline bool note_has_x(const Note& n) {
+    return n.x_head >= 0 && n.x_head <= 1000 && n.x_tail >= 0 && n.x_tail <= 1000;
+}
 
 inline int  note_view(const Note& n) { return n.view >= 0 ? n.view : n.lane; }
 inline bool note_merged(const Note& n) { return n.merge_group >= 0; }
@@ -56,7 +66,8 @@ struct Chart {
                                          // bpm 只记录首段，网格量化不适用于后半段（文件头 tempo: multi）
 
     int     fold_keys = 7;      // 多键折叠键数：7 = 普通谱（未折叠）；1..6 = 折叠谱，显示轨数
-    bool    fold_horizontal = false;  // 仅 fold_keys == 2 有意义：横向2K（键在左侧竖排，音符横向滚动）
+    bool    fold_horizontal = false;  // 仅 fold_keys == 2 有意义：布谷快跑（键在左侧竖排，音符横向滚动）
+    bool    play_brick = false; // 无轨接取（头部 play: brick）；与 fold 互斥
     std::vector<std::string> preamble;   // 文件头注释块，原样保留
     std::vector<std::string> meta_extra; // 未识别的头部行，原样保留
     std::vector<Note> notes;             // 按 at 升序
