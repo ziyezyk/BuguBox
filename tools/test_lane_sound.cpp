@@ -5,14 +5,11 @@
 
 #include "instrument_sample.h"
 #include "lane_sound.h"
+#include "test_common.h"
+
+using namespace testutil;
 
 using namespace xg;
-
-static int g_fail = 0;
-static void check(bool ok, const char* what, const std::string& detail = std::string()) {
-    if (ok) std::printf("  PASS  %s\n", what);
-    else { std::printf("  FAIL  %s  %s\n", what, detail.c_str()); ++g_fail; }
-}
 
 int main() {
     std::printf("[1] key index -> game recorder sample pitch\n");
@@ -268,6 +265,5 @@ int main() {
         }
     }
 
-    std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

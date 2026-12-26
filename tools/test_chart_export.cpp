@@ -9,19 +9,11 @@
 #include "json_chart.h"
 #include "midi_import.h"
 #include "score.h"
+#include "test_common.h"
+
+using namespace testutil;
 
 using namespace xg;
-
-static int g_fail = 0;
-
-static void check(bool ok, const char* what, const std::string& detail = std::string()) {
-    if (ok) {
-        std::printf("  PASS  %s\n", what);
-    } else {
-        std::printf("  FAIL  %s  %s\n", what, detail.c_str());
-        ++g_fail;
-    }
-}
 
 static bool has(const std::string& s, const std::string& sub) {
     return s.find(sub) != std::string::npos;
@@ -364,6 +356,5 @@ int main() {
         check(!rm.ok && out.empty(), "failed export clears output buffer");
     }
 
-    std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

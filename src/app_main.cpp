@@ -36,6 +36,7 @@
 #include "studio_model.h"
 #include "settings_store.h"
 #include "target_finder.h"
+#include "common_util.h"
 
 // WIN32_LEAN_AND_MEAN 把 mmsystem 排除掉了，计时器精度这两只单独声明
 extern "C" {
@@ -519,7 +520,6 @@ void design_layout() {
     g_L.bottom_y = (float)g_L.win_h - 80.0f;
 }
 
-std::wstring exe_dir();
 
 // 把抓到的客户区存成 BMP，用来核对"C++ 抓到的像素"和截图工具是否一致
 bool g_dump_grab = false;
@@ -591,7 +591,7 @@ bool align_to_game(GameGeom& gg, std::string* why) {
         if (why) *why = "抓游戏客户区失败";
         return false;
     }
-    if (g_dump_grab) dump_bmp(exe_dir() + L"\\grab.bmp", px, gg.w, gg.h);
+    if (g_dump_grab) dump_bmp(module_dir() + L"\\grab.bmp", px, gg.w, gg.h);
     return tf::detect_keys(px, gg, why);
 }
 
@@ -2548,15 +2548,25 @@ void draw_brick_plate(Graphics& g, float cx, float jy, float w, float h) {
                rgba(255, 248, 228, 240));
 }
 
-void draw_brick_circle(Graphics& g, float cx, float cy, float r, int colorIdx, int num) {
-    if (g_L.aligned) stroke_circle(g, cx, cy, r + 3.0f, 2.0f, rgba(90, 34, 14, 120));
-    fill_circle(g, cx, cy, r + 5.0f * g_L.k, lane_color(colorIdx, 40));
-    fill_circle(g, cx, cy, r - 1.0f - 2.0f * g_L.k, lane_color(colorIdx, 80));
-    stroke_circle(g, cx, cy, r - 2.4f * g_L.k, 3.6f * g_L.k, rgba(245, 252, 248, 238));
+// 音符圆圈：对齐后外侧暗描边 + 半透明外圈光晕 + 内芯 + 奶白圆环 + 编号文本。
+// k 为尺寸缩放；inner_extra 控制内芯额外内缩（无轨接取用 2k 露出更多光晕）；
+// text_scale 为编号文本框缩放（与半径 / 字号体系对应）。
+void draw_note_circle(Graphics& g, float cx, float cy, float r, float k, float inner_extra,
+                      int colorIdx, Font* fnum, int num, float text_scale) {
+    if (g_L.aligned) stroke_circle(g, cx, cy, r + 3.0f * k, 2.0f * k, rgba(90, 34, 14, 120));
+    fill_circle(g, cx, cy, r + 5.0f * k, lane_color(colorIdx, 40));
+    fill_circle(g, cx, cy, r - 1.0f - inner_extra * k, lane_color(colorIdx, 80));
+    stroke_circle(g, cx, cy, r - 2.4f * k, 3.6f * k, rgba(245, 252, 248, 238));
     wchar_t buf[4];
     swprintf(buf, 4, L"%d", num);
-    put_text(g, buf, RectF(cx - r, cy - 14.0f * g_L.k * (r / 22.0f), r * 2.0f, 28.0f * g_L.k * (r / 22.0f)),
-             *g_app.f_note, rgba(255, 255, 252, 244), StringAlignmentCenter, StringAlignmentCenter);
+    const float th = 28.0f * text_scale;
+    put_text(g, buf, RectF(cx - r, cy - th * 0.5f, r * 2.0f, th), *fnum,
+             rgba(255, 255, 252, 244), StringAlignmentCenter, StringAlignmentCenter);
+}
+
+void draw_brick_circle(Graphics& g, float cx, float cy, float r, int colorIdx, int num) {
+    draw_note_circle(g, cx, cy, r, g_L.k, 2.0f, colorIdx, g_app.f_note, num,
+                     g_L.k * (r / 22.0f));
 }
 
 void draw_brick_playfield(Graphics& g, i64 now, i64 s_draw) {
@@ -2939,20 +2949,20 @@ void draw_static(Graphics& g) {
     // 底板：对齐游戏时只压住轨道带，不糊住整个画面
     if (g_app.panel) {
         if (horiz) {
-        // 布谷快跑：对齐游戏后是居中的紧凑卡片（深色 150）；未对齐时活动显示带
-        // 仍用 150，另加整窗 100 的半透明背景底板（原为全透明）
-        if (g_L.aligned) {
-            fill_round(g, RectF(hg.panel_l, hg.panel_t, hg.panel_r - hg.panel_l,
-                                hg.panel_b - hg.panel_t),
-                       hg.card ? std::max(8.0f, 14.0f * hg.k) : 14.0f,
-                       rgba(150, 14, 16, 22));
-        } else {
-            fill_round(g, RectF(0.0f, 0.0f, (float)g_L.win_w, (float)g_L.win_h), 18.0f,
-                       rgba(100, 14, 16, 22));
-            fill_round(g, RectF(hg.panel_l, hg.panel_t, hg.panel_r - hg.panel_l,
-                                hg.panel_b - hg.panel_t), 14.0f,
-                       rgba(150, 14, 16, 22));
-        }
+            // 布谷快跑：对齐游戏后是居中的紧凑卡片（深色 150）；未对齐时活动显示带
+            // 仍用 150，另加整窗 100 的半透明背景底板（原为全透明）
+            if (g_L.aligned) {
+                fill_round(g, RectF(hg.panel_l, hg.panel_t, hg.panel_r - hg.panel_l,
+                                    hg.panel_b - hg.panel_t),
+                           hg.card ? std::max(8.0f, 14.0f * hg.k) : 14.0f,
+                           rgba(150, 14, 16, 22));
+            } else {
+                fill_round(g, RectF(0.0f, 0.0f, (float)g_L.win_w, (float)g_L.win_h), 18.0f,
+                           rgba(100, 14, 16, 22));
+                fill_round(g, RectF(hg.panel_l, hg.panel_t, hg.panel_r - hg.panel_l,
+                                    hg.panel_b - hg.panel_t), 14.0f,
+                           rgba(150, 14, 16, 22));
+            }
         } else {
             const float pt = g_L.aligned ? g_L.panel_t : 0.0f;
             const float pb = g_L.aligned ? g_L.panel_b : (float)g_L.win_h;
@@ -3179,20 +3189,8 @@ void draw_dynamic(Graphics& g, i64 now) {
                                           g_app.f_note_s_h);
                 }
             }
-            if (g_L.aligned)
-                stroke_circle(g, (float)xc, ky, hnr + 3.0f * hg.k, 2.0f * hg.k,
-                              rgba(90, 34, 14, 120));
-            fill_circle(g, (float)xc, ky, hnr + 5.0f * hg.k, lane_color(colorIdx, 40));
-            fill_circle(g, (float)xc, ky, hnr - 1.0f, lane_color(colorIdx, 80));
-            stroke_circle(g, (float)xc, ky, hnr - 2.4f * hg.k, 3.6f * hg.k,
-                          rgba(245, 252, 248, 238));
-
-            wchar_t num[4];
-            swprintf(num, 4, L"%d", disp + 1);
-            put_text(g, num, RectF((float)xc - hnr, ky - 14.0f * hg.k, hnr * 2.0f,
-                                   28.0f * hg.k),
-                     *g_app.f_note_h, rgba(255, 255, 252, 244), StringAlignmentCenter,
-                     StringAlignmentCenter);
+            draw_note_circle(g, (float)xc, ky, hnr, hg.k, 0.0f, colorIdx, g_app.f_note_h,
+                             disp + 1, hg.k);
         }
 
         for (int l = 0; l < display_keys(); ++l) {
@@ -3293,20 +3291,9 @@ void draw_dynamic(Graphics& g, i64 now) {
         }
 
         // 对齐游戏后键帽是奶白的，音符环也是奶白的——加一层暗描边，
-        // 让环在键面上仍然有边界（否则落到键上就"消失"了）。
-        if (g_L.aligned) {
-            stroke_circle(g, cx, (float)yc, nr + 3.0f, 2.0f, rgba(90, 34, 14, 120));
-        }
-        fill_circle(g, cx, (float)yc, nr + 5.0f, lane_color(colorIdx, 40));
-        fill_circle(g, cx, (float)yc, nr - 1.0f, lane_color(colorIdx, 80));
-        stroke_circle(g, cx, (float)yc, nr - 2.4f, 3.6f, rgba(245, 252, 248, 238));
-
-        wchar_t num[4];
-        // 编号跟颜色一起走显示轨（折叠谱 1 号轨全显示 1，不再显示原始音级号）
-        swprintf(num, 4, L"%d", disp + 1);
-        put_text(g, num, RectF(cx - nr, (float)yc - 14.0f * g_L.k, nr * 2.0f, 28.0f * g_L.k),
-                 *g_app.f_note, rgba(255, 255, 252, 244), StringAlignmentCenter,
-                 StringAlignmentCenter);
+        // 让环在键面上仍然有边界（否则落到键上就"消失"了），统一由 draw_note_circle 处理。
+        draw_note_circle(g, cx, (float)yc, nr, 1.0f, 0.0f, colorIdx, g_app.f_note, disp + 1,
+                         g_L.k);
     }
 
     // 正在按住的轨道：键帽外圈常亮一圈（判定环是闪的，这个是"按着呢"的持续状态）
@@ -3976,7 +3963,7 @@ int run_probe() {
 
     auto* px = (const BYTE*)bits;
     auto at = [&](int x, int y, int ch) { return (int)px[((size_t)y * 64 + x) * 4 + ch]; };
-    FILE* f = _wfopen((exe_dir() + L"\\render-probe.txt").c_str(), L"wb");
+    FILE* f = _wfopen((module_dir() + L"\\render-probe.txt").c_str(), L"wb");
     if (f) {
         fprintf(f, "white a=128 -> b=%d g=%d r=%d a=%d\n", at(4, 4, 0), at(4, 4, 1), at(4, 4, 2),
                 at(4, 4, 3));
@@ -3993,14 +3980,6 @@ int run_probe() {
     DeleteObject(dib);
     DeleteDC(dc);
     return 0;
-}
-
-std::wstring exe_dir() {
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
-    std::wstring p(buf, n);
-    size_t pos = p.find_last_of(L"\\/");
-    return pos == std::wstring::npos ? std::wstring(L".") : p.substr(0, pos);
 }
 
 int run_gui(const std::wstring& chart_path) {
@@ -4128,7 +4107,7 @@ int run_gui(const std::wstring& chart_path) {
     g_app.start = qpc_us();   // 墙钟起点：--exit-after / --key-at 按它计时（重开不重置）
     reset_session();
 
-    FILE* log = _wfopen((exe_dir() + L"\\app-run.log").c_str(), L"wb");
+    FILE* log = _wfopen((module_dir() + L"\\app-run.log").c_str(), L"wb");
     g_log = log;
     if (log) {
         write_cli_warnings(log);
@@ -4444,7 +4423,7 @@ int run_gui(const std::wstring& chart_path) {
                         g_app.count[kPerfect], g_app.count[kGreat], g_app.count[kGood],
                         g_app.count[kMiss]);
                     if (rg != chart_rating::Grade::None)
-                        rating_saved = chart_rating::record(exe_dir(), g_app.rating_key, rg);
+                        rating_saved = chart_rating::record(module_dir(), g_app.rating_key, rg);
                 }
                 if (log) {
                     fprintf(log, "finish: score=%d combo_max=%d perfect=%d great=%d good=%d "
@@ -4554,14 +4533,6 @@ int run_gui(const std::wstring& chart_path) {
 } // namespace
 
 namespace {
-
-// `--name=value` 取前缀之后的值（前缀长度自动计算，避免手写魔法偏移）。
-bool opt_value(const std::wstring& a, const wchar_t* prefix, std::wstring* out) {
-    const size_t n = std::wcslen(prefix);
-    if (a.size() < n || a.compare(0, n, prefix) != 0) return false;
-    if (out) *out = a.substr(n);
-    return true;
-}
 
 // 解析毫秒偏移：必须整串是有限数字，夹紧到与设置页/设置文件一致的 ±100ms。
 bool parse_ms_offset(const std::wstring& v, double* out) {
@@ -4917,11 +4888,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     }
 
     int rc = 0;
-    xg::ensure_directory(exe_dir() + L"\\charts");   // 程序目录缺少 charts 时自动创建
+    xg::ensure_directory(module_dir() + L"\\charts");   // 程序目录缺少 charts 时自动创建
     if (studio_mode) {
         // 主界面不经过跟弹层日志链路：命令行告警追加写入同一份 app-run.log，保证可见
         if (!g_cli_warnings.empty()) {
-            if (FILE* f = _wfopen((exe_dir() + L"\\app-run.log").c_str(), L"ab")) {
+            if (FILE* f = _wfopen((module_dir() + L"\\app-run.log").c_str(), L"ab")) {
                 write_cli_warnings(f);
                 fclose(f);
             }
@@ -4941,7 +4912,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                 return 0;               // 交给提权后的自己跑
             }
         }
-        if (path.empty()) path = exe_dir() + L"\\charts\\小星星.xbgd";
+        if (path.empty()) path = module_dir() + L"\\charts\\小星星.xbgd";
         rc = run_gui(path);
     }
 

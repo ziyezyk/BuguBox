@@ -14,6 +14,7 @@
 #include "target_finder.h"
 #include "chart_export.h"
 #include "update_check.h"
+#include "common_util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -38,10 +39,8 @@ using ui::RectF;
 constexpr UINT_PTR kTimerId = 1;
 constexpr UINT kTimerMs = 50;
 
-bool starts_with(const std::wstring& s, const wchar_t* prefix) {
-    const size_t n = wcslen(prefix);
-    return s.size() >= n && s.compare(0, n, prefix) == 0;
-}
+using xg::module_dir;
+using xg::starts_with;
 
 // 取动态 id 里 prefix 后的十进制下标；前缀长度自动计算，非纯数字/空/过大返回 -1。
 int id_number(const std::wstring& id, const wchar_t* prefix) {
@@ -56,14 +55,6 @@ int id_number(const std::wstring& id, const wchar_t* prefix) {
         v = v * 10 + d;
     }
     return v;
-}
-
-std::wstring module_dir() {
-    wchar_t exe[MAX_PATH] = {};
-    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return L".";
-    std::wstring dir(exe);
-    const size_t slash = dir.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? std::wstring(L".") : dir.substr(0, slash);
 }
 
 bool path_exists(const std::wstring& p) {
@@ -295,25 +286,24 @@ struct Shell {
     // Delete 删字符 / Ctrl+A 全选 / Ctrl+C 复制。调用方负责 invalidate 与返回 0。
     void handle_text_edit_key(int vk, const TextEditOps& ops) {
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        if (vk == VK_RETURN) {
-            ops.commit();
-        } else if (vk == VK_ESCAPE) {
-            ops.cancel();
-        } else if (vk == VK_LEFT) {
-            ops.caret_left();
-        } else if (vk == VK_RIGHT) {
-            ops.caret_right();
-        } else if (vk == VK_HOME) {
-            ops.caret_home();
-        } else if (vk == VK_END) {
-            ops.caret_end();
-        } else if (vk == VK_DELETE) {
-            ops.erase();
-        } else if (vk == 'A' && ctrl) {
-            ops.select_all();
-        } else if (vk == 'C' && ctrl) {
-            const std::wstring sel = ops.selection();
-            if (!sel.empty()) copy_text_to_clipboard(sel);
+        switch (vk) {
+        case VK_RETURN: ops.commit(); break;
+        case VK_ESCAPE: ops.cancel(); break;
+        case VK_LEFT:   ops.caret_left(); break;
+        case VK_RIGHT:  ops.caret_right(); break;
+        case VK_HOME:   ops.caret_home(); break;
+        case VK_END:    ops.caret_end(); break;
+        case VK_DELETE: ops.erase(); break;
+        case 'A':
+            if (ctrl) ops.select_all();
+            break;
+        case 'C':
+            if (ctrl) {
+                const std::wstring sel = ops.selection();
+                if (!sel.empty()) copy_text_to_clipboard(sel);
+            }
+            break;
+        default: break;
         }
     }
 
@@ -329,15 +319,13 @@ struct Shell {
         return false;
     }
 
-    // 离开编辑页 / 关闭窗口前的未保存拦截：是=保存并离开，否=放弃修改，取消=留下
-    bool maybe_leave_editor() {
+    // 编辑页未保存拦截的共用骨架：是=保存，否=放弃修改并重载磁盘版本，取消=留下。
+    // 调用方只提供提示文案与标题（离开页 / 折叠转换等不同场景）。
+    bool confirm_unsaved_editor(const wchar_t* prompt, const wchar_t* title) {
         if (model.recording) rec_finish();   // 录制先落盘，再走未保存拦截
         if (model.page != Page::Editor || !model.editor_dirty()) return true;
         if (model.preview_playing) stop_preview_audio();   // 模态框期间不让声音继续跑
-        const int r = MessageBoxW(
-            hwnd,
-            L"当前谱面有未保存的修改。\n\n是：保存并离开\n否：放弃修改离开\n取消：继续编辑",
-            L"谱面编辑", MB_YESNOCANCEL | MB_ICONQUESTION);
+        const int r = MessageBoxW(hwnd, prompt, title, MB_YESNOCANCEL | MB_ICONQUESTION);
         if (r == IDYES) return save_editor();
         if (r == IDNO) {
             model.editor_reload();
@@ -346,23 +334,33 @@ struct Shell {
         return false;
     }
 
+    // 离开编辑页 / 关闭窗口前的未保存拦截：是=保存并离开，否=放弃修改，取消=留下
+    bool maybe_leave_editor() {
+        return confirm_unsaved_editor(
+            L"当前谱面有未保存的修改。\n\n是：保存并离开\n否：放弃修改离开\n取消：继续编辑",
+            L"谱面编辑");
+    }
+
     // 折叠转换前处理未保存修改：转换会复制内存谱面并切到新副本，不能让原谱的
     // 未保存修改被静默搁置。是=保存原谱后转换；否=放弃修改重载磁盘版本再转换；
     // 取消=留在编辑器继续编辑。
     bool confirm_fold_convert() {
-        if (model.recording) rec_finish();
-        if (model.page != Page::Editor || !model.editor_dirty()) return true;
-        if (model.preview_playing) stop_preview_audio();
-        const int r = MessageBoxW(
-            hwnd,
+        return confirm_unsaved_editor(
             L"当前谱面有未保存的修改。\n\n是：保存原谱后再转换\n否：放弃修改并转换\n取消：继续编辑",
-            L"折叠转换", MB_YESNOCANCEL | MB_ICONQUESTION);
-        if (r == IDYES) return save_editor();
-        if (r == IDNO) {
-            model.editor_reload();
-            return true;
+            L"折叠转换");
+    }
+
+    // 未授权提示的统一出口：弹出风险提示，确认后跳到「设置 → 玩法与判定」。
+    // 返回 true 表示已提示并中断当前启动流程。
+    bool require_consent(const std::wstring& msg, const wchar_t* title) {
+        const int r = MessageBoxW(hwnd, msg.c_str(), title, MB_YESNO | MB_ICONWARNING);
+        if (r == IDYES) {
+            search_focus = false;
+            model.settings_tab = SettingsTab::Gameplay;
+            model.go(Page::Settings);
+            invalidate();
         }
-        return false;
+        return true;
     }
 
     // 停止预览与声音（保留播放头位置；手动停止 / 离开页面 / 改谱前调用）
@@ -1733,14 +1731,7 @@ struct Shell {
                 L"尚未完成风险告知授权：此时按下的折叠键无法转换为原谱按键发送给游戏，"
                 L"只能在本机判定，无法正常跟弹。\n\n"
                 L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
-            const int r = MessageBoxW(hwnd, msg.c_str(), L"折叠谱面需要授权",
-                                      MB_YESNO | MB_ICONWARNING);
-            if (r == IDYES) {
-                search_focus = false;
-                model.settings_tab = SettingsTab::Gameplay;
-                model.go(Page::Settings);
-                invalidate();
-            }
+            require_consent(msg, L"折叠谱面需要授权");
             return;
         }
 
@@ -1751,14 +1742,7 @@ struct Shell {
                 L"尚未完成风险告知授权：此时软件不会把原始音级键发送给游戏，"
                 L"只能在本机判定与计分，无法让游戏端参与判定。\n\n"
                 L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
-            const int r = MessageBoxW(hwnd, msg.c_str(), L"无轨接取谱面需要授权",
-                                      MB_YESNO | MB_ICONWARNING);
-            if (r == IDYES) {
-                search_focus = false;
-                model.settings_tab = SettingsTab::Gameplay;
-                model.go(Page::Settings);
-                invalidate();
-            }
+            require_consent(msg, L"无轨接取谱面需要授权");
             return;
         }
 
@@ -1770,14 +1754,7 @@ struct Shell {
                 L"尚未完成风险告知授权：此时不会拦截自定义按键，按键按键盘原生输入发送，"
                 L"游戏收不到固定键，只能在本机判定，无法正常跟弹。\n\n"
                 L"是否前往「设置 → 玩法与判定」阅读风险告知并授权？";
-            const int r = MessageBoxW(hwnd, msg.c_str(), L"自定义键位需要授权",
-                                      MB_YESNO | MB_ICONWARNING);
-            if (r == IDYES) {
-                search_focus = false;
-                model.settings_tab = SettingsTab::Gameplay;
-                model.go(Page::Settings);
-                invalidate();
-            }
+            require_consent(msg, L"自定义键位需要授权");
             return;
         }
 

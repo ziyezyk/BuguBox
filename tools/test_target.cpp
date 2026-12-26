@@ -8,17 +8,14 @@
 
 #include "settings_store.h"
 #include "target_finder.h"
+#include "test_common.h"
+
+using namespace testutil;
 
 using studio::SettingsState;
 using studio::KeyBindings;
 using studio::ManualAlign;
 using studio::TargetEntry;
-
-static int g_fail = 0;
-static void check(bool ok, const char* what, const std::string& detail = std::string()) {
-    if (ok) std::printf("  PASS  %s\n", what);
-    else { std::printf("  FAIL  %s  %s\n", what, detail.c_str()); ++g_fail; }
-}
 
 int main() {
     const std::wstring path = L"build-test\\test_target_settings.ini";
@@ -170,6 +167,5 @@ int main() {
         }
     }
 
-    std::printf("\n%s\n", g_fail == 0 ? "ALL PASS (0 failures)" : "FAILED");
-    return g_fail ? 1 : 0;
+    return finish();
 }

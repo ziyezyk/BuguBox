@@ -5,19 +5,11 @@
 #include <string>
 
 #include "update_check.h"
+#include "test_common.h"
+
+using namespace testutil;
 
 using namespace studio;
-
-static int g_fail = 0;
-
-static void check(bool ok, const char* what) {
-    if (ok) {
-        std::printf("  PASS  %s\n", what);
-    } else {
-        std::printf("  FAIL  %s\n", what);
-        ++g_fail;
-    }
-}
 
 static bool same_tag(const UpdateCheckResult& r, const wchar_t* tag) {
     return r.latest_tag == tag;
@@ -164,6 +156,5 @@ int main() {
         check(!r.ok, "overly deep JSON rejected");
     }
 
-    std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }

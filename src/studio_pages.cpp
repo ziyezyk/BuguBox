@@ -66,6 +66,47 @@ std::wstring meta_line(const ChartSummary& ch) {
            L" BPM · " + format_duration(ch.duration_sec);
 }
 
+// 两处更新状态展示（侧栏底部卡 / 设置页「版本与状态」）共用文案与字重，
+// 颜色由各自主题按 tone 映射，避免同一状态在两处写出不同措辞。
+enum class UpdateTone { Idle, Checking, Available, Latest, Failed };
+struct UpdateStatusView {
+    std::wstring text;
+    int weight;
+    UpdateTone tone;
+};
+
+UpdateStatusView update_status_view(UpdateState st) {
+    switch (st) {
+    case UpdateState::Checking:  return {L"正在检查版本状态…", 400, UpdateTone::Checking};
+    case UpdateState::Available: return {L"有新版本更新（点此跳转）", 600, UpdateTone::Available};
+    case UpdateState::Latest:    return {L"当前已是最新版（点此重新检查）", 400, UpdateTone::Latest};
+    case UpdateState::Failed:    return {L"检查更新失败（点此重试）", 400, UpdateTone::Failed};
+    default:                     return {L"点击检查版本状态", 400, UpdateTone::Idle};
+    }
+}
+
+// 模态弹窗骨架：压暗背景 + 居中圆角卡片（阴影 / 描边），返回卡片矩形。
+// 保留 dim / 阴影参数以便各弹窗沿用原有色调，其余布局由调用方按返回矩形展开。
+struct ModalCardStyle {
+    Color dim = Color(132, 15, 21, 35);
+    float shadow_dx = 4.0f;
+    float shadow_dy = 6.0f;
+    Color shadow = Color(56, 10, 15, 26);
+};
+
+RectF modal_card(Ctx& c, float w, float cardH, const ModalCardStyle& st = ModalCardStyle()) {
+    Graphics& g = c.g;
+    SolidBrush dim(st.dim);
+    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
+    const float x = ((float)c.W - w) * 0.5f;
+    const float y = ((float)c.H - cardH) * 0.5f;
+    const RectF card(x, y, w, cardH);
+    round_fill(g, RectF(x + st.shadow_dx, y + st.shadow_dy, w, cardH), 16.0f, st.shadow);
+    round_fill(g, card, 16.0f, pal::card);
+    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+    return card;
+}
+
 void divider(Ctx& c, float x1, float x2, float y) {
     Pen pen(pal::border, 1.0f);
     c.g.DrawLine(&pen, x1, y, x2, y);
@@ -204,33 +245,26 @@ void draw_sidebar(Ctx& c) {
     fill_circle(g, 34.0f, cy + 24.0f, 4.0f, pal::success);
     draw_text(g, c.family, L"跟弹 · 编谱", RectF(46.0f, cy + 10.0f, 150.0f, 28.0f),
               12.0f, 600, rgb(233, 238, 247), 0);
-    std::wstring status;
+    const UpdateStatusView uv = update_status_view(c.m.update_state);
     Color status_col = cardHov ? rgb(190, 201, 220) : pal::sidebarDim;
-    int status_weight = 400;
-    switch (c.m.update_state) {
-    case UpdateState::Checking:
-        status = L"正在检查版本状态…";
+    switch (uv.tone) {
+    case UpdateTone::Checking:
         status_col = cardHov ? rgb(214, 224, 240) : pal::sidebarText;
         break;
-    case UpdateState::Available:
-        status = L"有新版本更新（点此跳转）";
+    case UpdateTone::Available:
         status_col = cardHov ? rgb(198, 214, 255) : pal::sidebarIconAct;
-        status_weight = 600;
         break;
-    case UpdateState::Latest:
-        status = L"当前已是最新版（点此重新检查）";
+    case UpdateTone::Latest:
         status_col = cardHov ? rgb(170, 224, 199) : rgb(124, 208, 166);
         break;
-    case UpdateState::Failed:
-        status = L"检查更新失败（点此重试）";
+    case UpdateTone::Failed:
         status_col = cardHov ? rgb(246, 190, 120) : rgb(226, 160, 82);
         break;
     default:
-        status = L"点击检查版本状态";
         break;
     }
-    draw_text(g, c.family, status, RectF(28.0f, cy + 42.0f, 180.0f, 18.0f),
-              10.5f, status_weight, status_col, 0);
+    draw_text(g, c.family, uv.text, RectF(28.0f, cy + 42.0f, 180.0f, 18.0f),
+              10.5f, uv.weight, status_col, 0);
     divider(c, 28.0f, 200.0f, cy + 66.0f);
     draw_text(g, c.family, L"v" + studio::kAppVersion + L" · 简体中文", RectF(28.0f, cy + 70.0f, 170.0f, 16.0f),
               10.0f, 400, rgb(96, 110, 134), 0);
@@ -2017,32 +2051,17 @@ float draw_settings_advanced(Ctx& c, float ix, float iw, float y) {
     const bool ackValid = studio::consent_valid(s.consent);
     const std::wstring ack = !s.consent.granted ? L"未授权"
                              : (ackValid ? L"有效（" + s.consent.date + L"）" : L"已失效（需重读告知）");
-    std::wstring status;
+    const UpdateStatusView uv = update_status_view(c.m.update_state);
     Color status_col = pal::inkDim;
-    int status_weight = 500;
-    switch (c.m.update_state) {
-    case UpdateState::Checking:
-        status = L"正在检查版本状态…";
-        status_col = pal::inkSecond;
-        break;
-    case UpdateState::Available:
-        status = L"有新版本更新（点此跳转）";
-        status_col = pal::accentText;
-        status_weight = 600;
-        break;
-    case UpdateState::Latest:
-        status = L"当前已是最新版（点此重新检查）";
-        status_col = pal::success;
-        break;
-    case UpdateState::Failed:
-        status = L"检查更新失败（点此重试）";
-        status_col = pal::warning;
-        break;
-    default:
-        status = L"点击检查版本状态";
-        break;
+    switch (uv.tone) {
+    case UpdateTone::Checking:  status_col = pal::inkSecond; break;
+    case UpdateTone::Available: status_col = pal::accentText; break;
+    case UpdateTone::Latest:    status_col = pal::success; break;
+    case UpdateTone::Failed:    status_col = pal::warning; break;
+    default:                    status_col = pal::inkDim; break;
     }
-    draw_about_box(c, ix, y, iw, L"版本与状态", status, status_col, status_weight,
+    const int status_weight = uv.tone == UpdateTone::Idle ? 500 : uv.weight;
+    draw_about_box(c, ix, y, iw, L"版本与状态", uv.text, status_col, status_weight,
                    L"布谷音盒（BuguBox）v" + studio::kAppVersion + L" · 告知文案 " + studio::kRiskDocHash,
                    L"自动弹奏授权：" + ack + L" · 跟弹层从 settings.ini 读取同一套设置与键位。",
                    L"配置：" + iniPath);
@@ -2109,19 +2128,24 @@ std::wstring key_capture_name(int cap) {
 // 折叠谱面下按组内任意键都判定为该轨。点击键块进入捕获态（外壳把下一次
 // WM_KEYDOWN 交给 bind_key / group_bind_key 校验），键块右侧 × 移除，满员后不可再添加。
 float draw_settings_keys(Ctx& c, float ix, float iw, float y) {
-    auto draw_row = [&](int i, float ry) {
+    // 普通绑定行与无轨接取三键行只差名称、取值与动态 id 前缀，共用同一行绘制。
+    auto draw_key_row = [&](const std::wstring& name, int vk, const std::wstring& id, bool cap,
+                            float ry) {
         const float rh = 44.0f;
-        const bool cap = (c.capturing == i);
         if (cap)
             round_fill(c.g, RectF(ix - 10.0f, ry + 2.0f, iw + 20.0f, rh - 4.0f), 9.0f,
                        pal::accentSoft);
-        draw_text(c.g, c.family, binding_name(i), RectF(ix + (cap ? 6.0f : 0.0f), ry, iw - 150.0f, rh),
+        draw_text(c.g, c.family, name, RectF(ix + (cap ? 6.0f : 0.0f), ry, iw - 150.0f, rh),
                   13.0f, cap ? 600 : 500, cap ? pal::accentText : pal::ink, 0, true);
-        const std::wstring id = ids::kKeyBindPrefix + std::to_wstring(i);
         const RectF br(ix + iw - 112.0f, ry + 6.0f, 112.0f, 32.0f);
-        button(c, id, br, cap ? L"按下新按键…" : key_label(c.m.keys.get(i)),
+        button(c, id, br, cap ? L"按下新按键…" : key_label(vk),
                cap ? style_soft() : style_secondary(), 12.5f, 8.0f);
         divider(c, ix, ix + iw, ry + rh - 1.0f);
+    };
+
+    auto draw_row = [&](int i, float ry) {
+        draw_key_row(binding_name(i), c.m.keys.get(i),
+                     ids::kKeyBindPrefix + std::to_wstring(i), c.capturing == i, ry);
     };
 
     auto draw_group_row = [&](int g, float ry) {
@@ -2186,19 +2210,9 @@ float draw_settings_keys(Ctx& c, float ix, float iw, float y) {
     };
 
     auto draw_brick_row = [&](int b, float ry) {
-        const float rh = 44.0f;
-        const bool cap = (c.capturing == kKeyCaptureBrickBase + b);
-        if (cap)
-            round_fill(c.g, RectF(ix - 10.0f, ry + 2.0f, iw + 20.0f, rh - 4.0f), 9.0f,
-                       pal::accentSoft);
-        draw_text(c.g, c.family, brick_binding_name(b),
-                  RectF(ix + (cap ? 6.0f : 0.0f), ry, iw - 150.0f, rh),
-                  13.0f, cap ? 600 : 500, cap ? pal::accentText : pal::ink, 0, true);
-        const std::wstring id = ids::kBrickKeyPrefix + std::to_wstring(b);
-        const RectF br(ix + iw - 112.0f, ry + 6.0f, 112.0f, 32.0f);
-        button(c, id, br, cap ? L"按下新按键…" : key_label(c.m.keys.brick_get(b)),
-               cap ? style_soft() : style_secondary(), 12.5f, 8.0f);
-        divider(c, ix, ix + iw, ry + rh - 1.0f);
+        draw_key_row(brick_binding_name(b), c.m.keys.brick_get(b),
+                     ids::kBrickKeyPrefix + std::to_wstring(b),
+                     c.capturing == kKeyCaptureBrickBase + b, ry);
     };
 
     if (c.m.settings_keys_detail) {
@@ -2433,10 +2447,6 @@ void draw_import_report(Ctx& c) {
     if (!rep.visible) return;
     Graphics& g = c.g;
 
-    // 压暗背景，卡片居中
-    SolidBrush dim(Color(132, 15, 21, 35));
-    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
-
     const float w = std::min(720.0f, (float)c.W - 64.0f);
     const float innerW = w - 52.0f;
     const std::vector<std::wstring> headLines =
@@ -2447,13 +2457,9 @@ void draw_import_report(Ctx& c) {
     const float moreH = more ? 24.0f : 0.0f;
     const float headH = (float)headLines.size() * 21.0f;
     const float cardH = 22.0f + 26.0f + 22.0f + headH + 12.0f + listH + moreH + 58.0f;
-    const float x = ((float)c.W - w) * 0.5f;
-    const float y = ((float)c.H - cardH) * 0.5f;
-    const RectF card(x, y, w, cardH);
-
-    round_fill(g, RectF(x + 4.0f, y + 6.0f, w, cardH), 16.0f, Color(56, 10, 15, 26));
-    round_fill(g, card, 16.0f, pal::card);
-    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+    const RectF card = modal_card(c, w, cardH);
+    const float x = card.X;
+    const float y = card.Y;
 
     const float ix = x + 26.0f;
     // 标题行
@@ -2517,17 +2523,11 @@ void draw_import_report(Ctx& c) {
 void draw_quantize_panel(Ctx& c) {
     if (!c.m.quantize_panel_visible || c.m.page != Page::Editor || c.m.editor_is_folded()) return;
     Graphics& g = c.g;
-    SolidBrush dim(Color(132, 15, 21, 35));
-    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
-
     const float w = std::min(560.0f, (float)c.W - 64.0f);
     const float cardH = 316.0f;
-    const float x = ((float)c.W - w) * 0.5f;
-    const float y = ((float)c.H - cardH) * 0.5f;
-    const RectF card(x, y, w, cardH);
-    round_fill(g, RectF(x + 4.0f, y + 6.0f, w, cardH), 16.0f, Color(56, 10, 15, 26));
-    round_fill(g, card, 16.0f, pal::card);
-    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+    const RectF card = modal_card(c, w, cardH);
+    const float x = card.X;
+    const float y = card.Y;
 
     const float ix = x + 26.0f;
     const float iw = w - 52.0f;
@@ -2593,17 +2593,11 @@ void draw_quantize_panel(Ctx& c) {
 void draw_fold_panel(Ctx& c) {
     if (!c.m.fold_panel_visible || c.m.page != Page::Editor) return;
     Graphics& g = c.g;
-    SolidBrush dim(Color(132, 15, 21, 35));
-    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
-
     const float w = std::min(620.0f, (float)c.W - 64.0f);
     const float cardH = 292.0f;
-    const float x = ((float)c.W - w) * 0.5f;
-    const float y = ((float)c.H - cardH) * 0.5f;
-    const RectF card(x, y, w, cardH);
-    round_fill(g, RectF(x + 4.0f, y + 6.0f, w, cardH), 16.0f, Color(56, 10, 15, 26));
-    round_fill(g, card, 16.0f, pal::card);
-    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+    const RectF card = modal_card(c, w, cardH);
+    const float x = card.X;
+    const float y = card.Y;
 
     const float ix = x + 26.0f;
     const float iw = w - 52.0f;
@@ -2689,17 +2683,11 @@ void draw_fold_panel(Ctx& c) {
 void draw_target_picker(Ctx& c) {
     if (!c.m.target_picker_visible || c.m.page != Page::Settings) return;
     Graphics& g = c.g;
-    SolidBrush dim(Color(132, 15, 21, 35));
-    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
-
     const float w = std::min(660.0f, (float)c.W - 64.0f);
     const float cardH = std::min(560.0f, (float)c.H - 80.0f);
-    const float x = ((float)c.W - w) * 0.5f;
-    const float y = ((float)c.H - cardH) * 0.5f;
-    const RectF card(x, y, w, cardH);
-    round_fill(g, RectF(x + 4.0f, y + 6.0f, w, cardH), 16.0f, Color(56, 10, 15, 26));
-    round_fill(g, card, 16.0f, pal::card);
-    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+    const RectF card = modal_card(c, w, cardH);
+    const float x = card.X;
+    const float y = card.Y;
 
     const float ix = x + 24.0f;
     const float iw = w - 48.0f;
@@ -2829,17 +2817,16 @@ void sync_risk_scroll(Ctx& c) {
 void draw_risk_dialog(Ctx& c) {
     if (!c.m.risk_dialog_visible) return;
     Graphics& g = c.g;
-    SolidBrush dim(Color(150, 12, 18, 32));
-    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
-
     const float w = std::min(760.0f, (float)c.W - 56.0f);
     const float cardH = std::min(588.0f, (float)c.H - 56.0f);
-    const float x = ((float)c.W - w) * 0.5f;
-    const float y = ((float)c.H - cardH) * 0.5f;
-    const RectF card(x, y, w, cardH);
-    round_fill(g, RectF(x + 5.0f, y + 7.0f, w, cardH), 16.0f, Color(60, 10, 15, 26));
-    round_fill(g, card, 16.0f, pal::card);
-    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+    ModalCardStyle cardStyle;
+    cardStyle.dim = Color(150, 12, 18, 32);
+    cardStyle.shadow_dx = 5.0f;
+    cardStyle.shadow_dy = 7.0f;
+    cardStyle.shadow = Color(60, 10, 15, 26);
+    const RectF card = modal_card(c, w, cardH, cardStyle);
+    const float x = card.X;
+    const float y = card.Y;
 
     const float ix = x + 28.0f;
     const float iw = w - 56.0f;
@@ -2929,17 +2916,16 @@ void draw_risk_dialog(Ctx& c) {
 void draw_welcome(Ctx& c) {
     if (!c.m.welcome_visible) return;
     Graphics& g = c.g;
-    SolidBrush dim(Color(170, 18, 24, 36));
-    g.FillRectangle(&dim, 0.0f, 0.0f, (float)c.W, (float)c.H);
-
     const float w = std::min(560.0f, (float)c.W - 56.0f);
     const float h = std::min(396.0f, (float)c.H - 56.0f);
-    const float x = ((float)c.W - w) * 0.5f;
-    const float y = ((float)c.H - h) * 0.5f;
-    const RectF card(x, y, w, h);
-    round_fill(g, RectF(x + 5.0f, y + 7.0f, w, h), 16.0f, Color(60, 10, 15, 26));
-    round_fill(g, card, 16.0f, pal::card);
-    round_stroke(g, card, 16.0f, pal::border, 1.0f);
+    ModalCardStyle cardStyle;
+    cardStyle.dim = Color(170, 18, 24, 36);
+    cardStyle.shadow_dx = 5.0f;
+    cardStyle.shadow_dy = 7.0f;
+    cardStyle.shadow = Color(60, 10, 15, 26);
+    const RectF card = modal_card(c, w, h, cardStyle);
+    const float x = card.X;
+    const float y = card.Y;
 
     const float ix = x + 30.0f;
     const float iw = w - 60.0f;

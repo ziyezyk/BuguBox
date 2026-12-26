@@ -6,16 +6,24 @@
 
 #include "settings_store.h"
 #include "auto_play_notice.h"
+#include "test_common.h"
+
+using namespace testutil;
 
 using studio::SettingsState;
 using studio::KeyBindings;
 using studio::ManualAlign;
 using studio::AutoPlayConsent;
 
-static int g_fail = 0;
-static void check(bool ok, const char* what, const std::string& detail = std::string()) {
-    if (ok) std::printf("  PASS  %s\n", what);
-    else { std::printf("  FAIL  %s  %s\n", what, detail.c_str()); ++g_fail; }
+// 把 [keys] 文本写入临时 ini 后加载并返回解析出的键位（多组用例共用）。
+static KeyBindings load_keys_text(const std::wstring& path, const char* txt) {
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (f) { std::fwrite(txt, 1, std::strlen(txt), f); std::fclose(f); }
+    KeyBindings r;
+    SettingsState ss;
+    ManualAlign mm;
+    studio::load_settings_ini(path, ss, r, mm);
+    return r;
 }
 
 int main() {
@@ -316,15 +324,7 @@ int main() {
               "2K and 1K groups round-trip through ini");
         check(studio::key_bindings_valid(back), "loaded group bindings valid");
 
-        auto load_text = [&](const char* txt) {
-            FILE* f = _wfopen(hp.c_str(), L"wb");
-            if (f) { std::fwrite(txt, 1, std::strlen(txt), f); std::fclose(f); }
-            KeyBindings r;
-            SettingsState ss;
-            ManualAlign mm;
-            studio::load_settings_ini(hp, ss, r, mm);
-            return r;
-        };
+        auto load_text = [&](const char* txt) { return load_keys_text(hp, txt); };
         {
             KeyBindings r = load_text("[keys]\r\nhoriz_f=F,D,S,A,Q\r\nhoriz_j=J,K,L,SEMICOLON\r\n");
             check(r.group_count(0) == 4 && r.horiz[0][3] == 'A' && r.group_count(1) == 4 &&
@@ -489,15 +489,7 @@ int main() {
                   back.play_pause == studio::keys::kEquals &&
                   back.horiz[0][3] == studio::keys::kComma,
               "punctuation bindings round-trip through ini");
-        auto load_text = [&](const char* txt) {
-            FILE* f = _wfopen(hp.c_str(), L"wb");
-            if (f) { std::fwrite(txt, 1, std::strlen(txt), f); std::fclose(f); }
-            KeyBindings r;
-            SettingsState ss;
-            ManualAlign mm;
-            studio::load_settings_ini(hp, ss, r, mm);
-            return r;
-        };
+        auto load_text = [&](const char* txt) { return load_keys_text(hp, txt); };
         {
             KeyBindings r = load_text("[keys]\r\nhoriz_f=[,COMMA,-,.\r\n");
             check(r.horiz_count(0) == 4 && r.horiz[0][0] == studio::keys::kLBracket &&
@@ -626,15 +618,7 @@ int main() {
                   back.restart == 'Q' && back.play_pause == studio::keys::kSpace,
               "restart key round-trips through settings.ini");
 
-        auto load_text = [&](const char* txt) {
-            FILE* f = _wfopen(rp.c_str(), L"wb");
-            if (f) { std::fwrite(txt, 1, std::strlen(txt), f); std::fclose(f); }
-            KeyBindings r;
-            SettingsState ss;
-            ManualAlign mm;
-            studio::load_settings_ini(rp, ss, r, mm);
-            return r;
-        };
+        auto load_text = [&](const char* txt) { return load_keys_text(rp, txt); };
         {
             KeyBindings r = load_text("[keys]\r\nplay_pause=Q\r\nrestart_song=P\r\n");
             check(r.play_pause == 'Q' && r.restart == 'P' && studio::key_bindings_valid(r),
@@ -665,6 +649,5 @@ int main() {
         _wunlink(rp.c_str());
     }
 
-    std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILED", g_fail);
-    return g_fail == 0 ? 0 : 1;
+    return finish();
 }
