@@ -99,7 +99,7 @@ std::vector<FoldUnit> fold_collect_units(const Note* notes, size_t count);
 // 下一个未被占用的 merge_group id（用于编辑页"合并为长按"分配组号）。
 int fold_next_group(const Note* notes, size_t count);
 
-// ---- 无轨接取横向坐标自动生成（见 docs/无轨接取玩法设计方案.md 第 4 节） ----
+// ---- 无轨接取横向坐标自动生成 ----
 // 按相邻起点间隔（IOI，>300ms 切组、≤300ms 留组，且每组最多 10 个音符）分组：组头按原始音级线性映射到 0..1000，
 // 组内按阶梯累加（方向由组头决定：1/2 向右、6/7 向左、3/4/5 参考上一组少侧、相等/无上一组向右；
 // 步长 = 归一化按键宽度 × IOI/500ms；长条尾部用 hold 替 IOI），越界按边界折返并反向，
