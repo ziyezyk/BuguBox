@@ -1,0 +1,29 @@
+# 构建产物
+*.exe
+*.lib
+*.res
+*.obj
+*.pdb
+build/
+build-test/
+
+# 运行期状态（不入库）
+settings.ini
+settings.ini.tmp
+favorites.txt
+ratings.txt
+*.log
+render-probe.txt
+# --dump-grab 的抓图（调试产物，含屏幕内容）
+grab.bmp
+
+# 本地发行打包输出（发布时单独生成，不入库）
+release/
+
+# 变更日志（本次公开源码包不包含）
+CHANGELOG.md
+
+# 内部设计稿（不进入公开仓库 / 发布包 / 公开 docs）
+3k舞台玩法实现方案.md
+# 第三方曲目衍生的本地测试谱（不进入公开仓库 / 发布包）
+charts/反乌托邦,OK-4k防御.xbgd
